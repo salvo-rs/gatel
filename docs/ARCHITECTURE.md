@@ -916,6 +916,11 @@ Changing `rate-limit max-keys` rebuilds its state with the new capacity and
 resets existing counts. Diff reports an incompatible restart; a failed or stale
 candidate does not replace the active state's counters or capacity.
 
+At a fixed capacity, a new client takes one slot. A completely refilled
+bucket can be reused without changing its client's allowance. When every
+bucket still has outstanding usage, the least recently used client gives up
+its slot. Requests that spend or are denied a token both count as recent use.
+
 For upstream pools, `max-per-endpoint` limits physical connections for both
 HTTP/1 and HTTP/2. HTTP/2 also has two independent local reservation bounds:
 `max-h2-streams-per-connection` and `max-h2-streams-per-endpoint`, both defaulting

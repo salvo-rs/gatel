@@ -6,7 +6,7 @@
 //! client's current allowance, and changing what is counted does not.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -204,27 +204,69 @@ impl Directive for RateLimit {
 /// never be refused.
 #[derive(Debug)]
 struct Bucket {
-    /// Tokens scaled by `SCALE`, so refill is exact without floating point.
+    key: Arc<str>,
+    /// Available allowance in millionths of a token.
     tokens: u64,
     last: Instant,
+    indexed_refill: Option<Instant>,
 }
 
 const SCALE: u64 = 1_000_000;
 
+impl Bucket {
+    /// The first instant at which forgetting this bucket cannot change its allowance.
+    fn full_at(&self, capacity: u64, window: Duration) -> Option<Instant> {
+        let missing = u128::from(capacity.saturating_sub(self.tokens));
+        let capacity = u128::from(capacity);
+        let window = window.as_nanos();
+        // Divide before multiplying so even Duration::MAX fits.
+        let nanos = (window / capacity) * missing + ((window % capacity) * missing).div_ceil(capacity);
+        let delay = Duration::new((nanos / 1_000_000_000) as u64, (nanos % 1_000_000_000) as u32);
+        self.last.checked_add(delay)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Table {
+    clients: HashMap<Arc<str>, usize>,
+    buckets: Vec<Bucket>,
+    by_use: BTreeSet<(Instant, usize)>,
+    by_refill: BTreeSet<(Instant, usize)>,
+    refill_policy: Option<(u64, Duration)>,
+}
+
+impl Table {
+    fn index(&mut self, slot: usize, capacity: u64, window: Duration) {
+        let bucket = &mut self.buckets[slot];
+        self.by_use.insert((bucket.last, slot));
+        bucket.indexed_refill = bucket.full_at(capacity, window);
+        if let Some(full_at) = bucket.indexed_refill {
+            self.by_refill.insert((full_at, slot));
+        }
+    }
+
+    fn unindex(&mut self, slot: usize) {
+        let bucket = &self.buckets[slot];
+        self.by_use.remove(&(bucket.last, slot));
+        if let Some(full_at) = bucket.indexed_refill {
+            self.by_refill.remove(&(full_at, slot));
+        }
+    }
+}
+
 /// Every client's allowance, bounded in size.
 #[derive(Debug)]
 pub struct Buckets {
-    inner: Mutex<HashMap<String, Bucket>>,
+    inner: Mutex<Table>,
     max_keys: usize,
-    /// How many times the table was cleared because it filled up, so an
-    /// operator can tell a limit is being defeated by key churn.
+    /// Number of active allowances evicted to admit a new client.
     evictions: AtomicU64,
 }
 
 impl Buckets {
     fn new(max_keys: usize) -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(Table::default()),
             max_keys,
             evictions: AtomicU64::new(0),
         }
@@ -232,45 +274,84 @@ impl Buckets {
 
     /// Take one token. Returns how long to wait when there is none.
     fn take(&self, key: &str, max: u32, window: Duration) -> Result<u32, Duration> {
-        let now = Instant::now();
+        let mut table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.take_at(&mut table, key, max, window, Instant::now())
+    }
+
+    fn take_at(
+        &self,
+        table: &mut Table,
+        key: &str,
+        max: u32,
+        window: Duration,
+        now: Instant,
+    ) -> Result<u32, Duration> {
         let capacity = max as u64 * SCALE;
         let per_nano = capacity as f64 / window.as_nanos().max(1) as f64;
-
-        let mut buckets = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-
-        if !buckets.contains_key(key) && buckets.len() >= self.max_keys {
-            // Drop everything that has refilled completely: those entries mean
-            // nothing. If that frees nothing, the table is genuinely full and
-            // the oldest entries go.
-            buckets.retain(|_, bucket| {
-                let elapsed = now.duration_since(bucket.last).as_nanos() as f64;
-                (bucket.tokens as f64 + elapsed * per_nano) < capacity as f64
-            });
-            if buckets.len() >= self.max_keys {
-                buckets.clear();
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
+        // Overlapping generations can use different allowances for the same table. Only
+        // rebuild the refill ordering when an eviction actually needs the new policy.
+        let policy = (capacity, window);
+        let mut indexed = *table.refill_policy.get_or_insert(policy);
+        let existing = table.clients.get(key).copied();
+        if indexed != policy && table.buckets.len() == self.max_keys && existing.is_none() {
+            table.by_refill = table
+                .buckets
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(slot, bucket)| {
+                    bucket.indexed_refill = bucket.full_at(capacity, window);
+                    bucket.indexed_refill.map(|at| (at, slot))
+                })
+                .collect();
+            indexed = policy;
+            table.refill_policy = Some(policy);
         }
-
-        let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
-            tokens: capacity,
-            last: now,
-        });
+        let slot = if let Some(slot) = existing {
+            table.unindex(slot);
+            slot
+        } else {
+            let key: Arc<str> = Arc::from(key);
+            let bucket = Bucket {
+                key: key.clone(),
+                tokens: capacity,
+                last: now,
+                indexed_refill: None,
+            };
+            let slot = if table.buckets.len() == self.max_keys {
+                let refilled = table.by_refill.first().filter(|(at, _)| *at <= now);
+                let &(_, slot) = refilled.unwrap_or_else(|| table.by_use.first().expect("full table"));
+                if refilled.is_none() {
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+                table.unindex(slot);
+                table.clients.remove(&table.buckets[slot].key);
+                table.buckets[slot] = bucket;
+                slot
+            } else {
+                table.buckets.push(bucket);
+                table.buckets.len() - 1
+            };
+            table.clients.insert(key, slot);
+            slot
+        };
+        let bucket = &mut table.buckets[slot];
         let elapsed = now.duration_since(bucket.last).as_nanos() as f64;
         bucket.tokens = (bucket.tokens as f64 + elapsed * per_nano).min(capacity as f64) as u64;
         bucket.last = now;
 
-        if bucket.tokens >= SCALE {
+        let result = if bucket.tokens >= SCALE {
             bucket.tokens -= SCALE;
             Ok((bucket.tokens / SCALE) as u32)
         } else {
             let missing = (SCALE - bucket.tokens) as f64;
             Err(Duration::from_nanos((missing / per_nano).ceil() as u64))
-        }
+        };
+        table.index(slot, indexed.0, indexed.1);
+        result
     }
 
     pub fn tracked(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).clients.len()
     }
 
     pub fn evictions(&self) -> u64 {
@@ -470,6 +551,74 @@ mod tests {
         }
         assert!(buckets.tracked() <= 8, "tracked {}", buckets.tracked());
         assert!(buckets.evictions() > 0, "filling the table should be visible");
+    }
+
+    #[test]
+    fn a_full_table_evicts_only_the_least_recently_used_active_client() {
+        let buckets = Buckets::new(3);
+        let mut table = buckets.inner.lock().unwrap();
+        let start = Instant::now();
+        let mut take = |key, ms| {
+            buckets.take_at(
+                &mut table,
+                key,
+                1,
+                Duration::from_secs(60),
+                start + Duration::from_millis(ms),
+            )
+        };
+        assert!(take("a", 0).is_ok());
+        assert!(take("b", 1).is_ok());
+        assert!(take("c", 2).is_ok());
+        assert!(take("a", 3).is_err());
+        assert!(take("new", 4).is_ok());
+        assert!(take("a", 5).is_err());
+        assert!(take("c", 6).is_err());
+        assert!(!table.clients.contains_key("b"));
+        assert_eq!(buckets.evictions(), 1);
+        assert_eq!(
+            (table.clients.len(), table.by_use.len(), table.by_refill.len()),
+            (3, 3, 3)
+        );
+    }
+
+    #[test]
+    fn a_refilled_client_is_reclaimed_before_an_older_active_client() {
+        let buckets = Buckets::new(2);
+        let mut table = buckets.inner.lock().unwrap();
+        let start = Instant::now();
+        let window = Duration::from_secs(4);
+        let mut take =
+            |key, ms| buckets.take_at(&mut table, key, 4, window, start + Duration::from_millis(ms));
+        for _ in 0..4 {
+            assert!(take("busy", 0).is_ok());
+        }
+        assert!(take("idle", 1).is_ok());
+        assert!(take("new", 1001).is_ok());
+        assert!(table.clients.contains_key("busy"));
+        assert!(!table.clients.contains_key("idle"));
+        assert_eq!(buckets.evictions(), 0);
+    }
+
+    #[test]
+    fn a_compatible_allowance_change_recomputes_refill_deadlines() {
+        let buckets = Buckets::new(2);
+        let mut table = buckets.inner.lock().unwrap();
+        let start = Instant::now();
+        let window = Duration::from_secs(4);
+        for _ in 0..4 {
+            buckets.take_at(&mut table, "busy", 4, window, start).unwrap();
+        }
+        buckets
+            .take_at(&mut table, "idle", 4, window, start + Duration::from_millis(1))
+            .unwrap();
+        // With a capacity of eight, the newer client's three tokens need 2.5 seconds to refill.
+        buckets
+            .take_at(&mut table, "new", 8, window, start + Duration::from_secs(2))
+            .unwrap();
+        assert!(!table.clients.contains_key("busy"));
+        assert!(table.clients.contains_key("idle"));
+        assert_eq!(buckets.evictions(), 1);
     }
 
     #[test]
