@@ -138,12 +138,19 @@ impl Dispatcher {
         &'a self,
         request: &Request,
     ) -> Result<(&'a PreparedSite, &'a PreparedRoute), NoMatch<'a>> {
+        self.resolve_with_client_ip(request, self.client_ip(request))
+    }
+
+    fn resolve_with_client_ip<'a>(
+        &'a self,
+        request: &Request,
+        client_ip: Option<IpAddr>,
+    ) -> Result<(&'a PreparedSite, &'a PreparedRoute), NoMatch<'a>> {
         let host = request_host(request);
         let method = request.method().as_str();
         let uri = request.uri();
         let path = gatel_plan::routing_path(uri.path()).ok_or(NoMatch::InvalidPath)?;
         let query = uri.query();
-        let client_ip = self.client_ip(request);
 
         let headers = SalvoHeaders(request);
         let context = MatchContext {
@@ -173,19 +180,37 @@ impl Dispatcher {
     ///
     /// A forwarding header is only believed when the immediate peer is a
     /// configured trusted proxy; otherwise any client could choose its own
-    /// address and defeat every ip-based decision.
+    /// address and defeat every ip-based decision. All `X-Forwarded-For` header
+    /// fields are walked from right to left, skipping trusted proxy hops so
+    /// neither multi-header injection nor multi-hop proxy chains can spoof the
+    /// client IP.
     pub fn client_ip(&self, request: &Request) -> Option<IpAddr> {
         let peer = peer_ip(request)?;
         if !is_trusted(peer, &self.trusted_proxies) {
             return Some(peer);
         }
-        request
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next_back())
-            .and_then(|value| value.trim().parse::<IpAddr>().ok())
-            .or(Some(peer))
+        let mut last_trusted = peer;
+        for header in request.headers().get_all("x-forwarded-for").iter().rev() {
+            let Ok(text) = header.to_str() else {
+                return Some(last_trusted);
+            };
+            for entry in text.rsplit(',') {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(parsed) = trimmed.parse::<IpAddr>() else {
+                    return Some(last_trusted);
+                };
+                let canonical = parsed.to_canonical();
+                if is_trusted(canonical, &self.trusted_proxies) {
+                    last_trusted = canonical;
+                    continue;
+                }
+                return Some(canonical);
+            }
+        }
+        Some(last_trusted)
     }
 }
 
@@ -194,9 +219,10 @@ impl Dispatcher {
 /// Shared with the accept loop, which asks the same question about a PROXY
 /// header before there is a request to ask it about.
 pub fn is_trusted(address: IpAddr, trusted: &[(IpAddr, u8)]) -> bool {
+    let canonical = address.to_canonical();
     trusted
         .iter()
-        .any(|(network, prefix)| in_network(address, *network, *prefix))
+        .any(|(network, prefix)| gatel_plan::ip_in_network(canonical, *network, *prefix))
 }
 
 fn peer_ip(request: &Request) -> Option<IpAddr> {
@@ -204,35 +230,7 @@ fn peer_ip(request: &Request) -> Option<IpAddr> {
         .remote_addr()
         .clone()
         .into_std()
-        .map(|address| address.ip())
-}
-
-fn in_network(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
-    fn masked(bytes: &[u8], prefix: u8) -> Vec<u8> {
-        let mut out = bytes.to_vec();
-        let full = (prefix / 8) as usize;
-        for (index, byte) in out.iter_mut().enumerate() {
-            if index < full {
-                continue;
-            }
-            if index == full {
-                let remainder = prefix % 8;
-                *byte &= if remainder == 0 {
-                    0
-                } else {
-                    0xffu8 << (8 - remainder)
-                };
-            } else {
-                *byte = 0;
-            }
-        }
-        out
-    }
-    match (ip, network) {
-        (IpAddr::V4(a), IpAddr::V4(b)) => masked(&a.octets(), prefix) == masked(&b.octets(), prefix),
-        (IpAddr::V6(a), IpAddr::V6(b)) => masked(&a.octets(), prefix) == masked(&b.octets(), prefix),
-        _ => false,
-    }
+        .map(|address| address.ip().to_canonical())
 }
 
 /// The host a request is for: the `Host` header, or the authority for
@@ -280,7 +278,8 @@ impl Handler for Dispatcher {
         // The canonical client address is decided once, here, where the
         // trusted-proxy policy lives. Everything downstream reads it rather
         // than looking at headers again.
-        if let Some(client_ip) = self.client_ip(request) {
+        let client_ip = self.client_ip(request);
+        if let Some(client_ip) = client_ip {
             depot.insert("gatel.client_ip", client_ip);
         }
         depot.insert("gatel.tls", self.tls);
@@ -316,7 +315,7 @@ impl Handler for Dispatcher {
 
         // No route means no series to attribute a request to, and a path is
         // not a label, so an unmatched request is counted on the listener.
-        let (chain, measure) = match self.resolve(request) {
+        let (chain, measure) = match self.resolve_with_client_ip(request, client_ip) {
             Err(NoMatch::InvalidPath) => {
                 self.metrics.unmatched_requests.increment();
                 depot.insert("gatel.generated", true);
@@ -653,5 +652,40 @@ mod tests {
             trusted_proxies: vec![("198.51.100.0".parse().unwrap(), 24)],
         };
         assert_eq!(trusting.client_ip(&request), Some("203.0.113.9".parse().unwrap()));
+    }
+
+    #[test]
+    fn multiple_forwarded_headers_and_multi_hop_trusted_proxies_cannot_be_spoofed() {
+        let mut request = request("h", "GET", "/");
+        // Client injected its own first X-Forwarded-For header; trusted edge LB
+        // appended a second header line with client + CDN hop.
+        request
+            .headers_mut()
+            .append("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        request.headers_mut().append(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 192.0.2.10"),
+        );
+        // Dual-stack IPv4-mapped IPv6 peer address `[::ffff:198.51.100.5]:1234`.
+        *request.remote_addr_mut() = "[::ffff:198.51.100.5]:1234"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into();
+        let trusting = Dispatcher {
+            max_body: u64::MAX,
+            challenges: gatel_tls::Challenges::new(),
+            metrics: Arc::new(ListenerMetrics::default()),
+            sites: vec![],
+            tls: false,
+            trusted_proxies: vec![
+                ("198.51.100.0".parse().unwrap(), 24),
+                ("192.0.2.0".parse().unwrap(), 24),
+            ],
+        };
+        assert_eq!(
+            trusting.client_ip(&request),
+            Some("203.0.113.9".parse().unwrap()),
+            "must read last header first, skip trusted CDN hop, and match dual-stack IPv4 CIDR"
+        );
     }
 }

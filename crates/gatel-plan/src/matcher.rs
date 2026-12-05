@@ -69,7 +69,8 @@ impl HostMatch {
             HostMatch::Any => true,
             HostMatch::Exact(expected) => host.eq_ignore_ascii_case(expected),
             HostMatch::Suffix(suffix) => {
-                host.len() > suffix.len() && host.to_ascii_lowercase().ends_with(suffix)
+                host.len() > suffix.len()
+                    && host.as_bytes()[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
             }
         }
     }
@@ -290,9 +291,7 @@ impl Matcher {
         match self {
             Matcher::Header { name, value } => match_value(context.headers.get(name), value.as_deref()),
             Matcher::Cookie { name, value } => match_value(context.headers.cookie(name), value.as_deref()),
-            Matcher::Query { name, value } => {
-                match_value(query_value(context.query, name).as_deref(), value.as_deref())
-            }
+            Matcher::Query { name, value } => match_value(query_value(context.query, name), value.as_deref()),
             Matcher::ClientIp { network, prefix } => context
                 .client_ip
                 .is_some_and(|ip| ip_in_network(ip, *network, *prefix)),
@@ -332,43 +331,45 @@ fn match_value(actual: Option<&str>, expected: Option<&str>) -> bool {
     }
 }
 
-fn query_value(query: Option<&str>, name: &str) -> Option<String> {
+fn query_value<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
     let query = query?;
     query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        (key == name).then(|| value.to_string())
+        (key == name).then_some(value)
     })
 }
 
-fn ip_in_network(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
-    fn masked(bytes: &[u8], prefix: u8) -> Vec<u8> {
-        let mut out = bytes.to_vec();
-        let full = (prefix / 8) as usize;
-        for (index, byte) in out.iter_mut().enumerate() {
-            if index < full {
-                continue;
-            }
-            if index == full {
-                let remainder = prefix % 8;
-                *byte &= if remainder == 0 {
-                    0
-                } else {
-                    0xffu8 << (8 - remainder)
-                };
-            } else {
-                *byte = 0;
-            }
+/// Zero-allocation CIDR membership check, normalizing IPv4-mapped IPv6 peers (`::ffff:a.b.c.d`)
+/// when matched against IPv4 networks while keeping native IPv6 rules distinct.
+pub fn ip_in_network(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
+    let v4_matches = |a: std::net::Ipv4Addr, b: std::net::Ipv4Addr, prefix: u8| -> bool {
+        if prefix > 32 {
+            return false;
         }
-        out
-    }
+        let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+        (u32::from(a) & mask) == (u32::from(b) & mask)
+    };
+    let v6_matches = |a: std::net::Ipv6Addr, b: std::net::Ipv6Addr, prefix: u8| -> bool {
+        if prefix > 128 {
+            return false;
+        }
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u128::MAX << (128 - prefix)
+        };
+        (u128::from(a) & mask) == (u128::from(b) & mask)
+    };
     match (ip, network) {
-        (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
-            masked(&a.octets(), prefix) == masked(&b.octets(), prefix)
+        (IpAddr::V4(a), IpAddr::V4(b)) => v4_matches(a, b, prefix),
+        (IpAddr::V6(a), IpAddr::V6(b)) => v6_matches(a, b, prefix),
+        (IpAddr::V6(a), IpAddr::V4(b)) => match a.to_ipv4_mapped() {
+            Some(mapped_a) => v4_matches(mapped_a, b, prefix),
+            None => false,
+        },
+        (IpAddr::V4(a), IpAddr::V6(b)) => {
+            b.to_ipv4_mapped().is_some() && v6_matches(a.to_ipv6_mapped(), b, prefix)
         }
-        (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
-            masked(&a.octets(), prefix) == masked(&b.octets(), prefix)
-        }
-        _ => false,
     }
 }
 
@@ -715,6 +716,22 @@ mod tests {
             "2001:db8::1".parse().unwrap(),
             "2001:db8::".parse().unwrap(),
             32
+        ));
+        let (mapped_net, mapped_prefix) = parse_cidr("::ffff:203.0.113.0/120").unwrap();
+        assert!(ip_in_network(
+            "203.0.113.9".parse().unwrap(),
+            mapped_net,
+            mapped_prefix
+        ));
+        assert!(!ip_in_network(
+            "203.0.114.9".parse().unwrap(),
+            mapped_net,
+            mapped_prefix
+        ));
+        assert!(!ip_in_network(
+            "203.0.113.9".parse().unwrap(),
+            "::".parse().unwrap(),
+            0
         ));
     }
 

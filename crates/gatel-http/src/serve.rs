@@ -207,7 +207,7 @@ async fn accept_loop(
         };
 
         let (stream, peer) = match accepted {
-            Ok(accepted) => accepted,
+            Ok((stream, peer)) => (stream, SocketAddr::new(peer.ip().to_canonical(), peer.port())),
             Err(error) => {
                 // A per-connection failure must not take the listener down;
                 // running out of file descriptors is temporary.
@@ -308,7 +308,9 @@ async fn serve_connection(
             return;
         }
         match crate::proxy_protocol::read(&mut stream, limits.handshake_timeout).await {
-            Ok(crate::proxy_protocol::Claim::Client(client)) => peer = client,
+            Ok(crate::proxy_protocol::Claim::Client(client)) => {
+                peer = SocketAddr::new(client.ip().to_canonical(), client.port());
+            }
             // The balancer's own connection, such as a health check. Its
             // address is the right one to attribute this to.
             Ok(crate::proxy_protocol::Claim::Local) => {}

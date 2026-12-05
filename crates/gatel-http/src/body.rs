@@ -26,10 +26,16 @@ pub enum Declared {
 /// Returns what the declared length said, so a caller can answer 413 before
 /// reading anything rather than after reading too much.
 pub fn limit(request: &mut Request, max: u64) -> Declared {
-    if let Some(declared) = content_length(request)
+    use http_body::Body as _;
+
+    let declared = content_length(request);
+    if let Some(declared) = declared
         && declared > max
     {
         return Declared::TooLarge(declared);
+    }
+    if (declared.is_none() || declared == Some(0)) && request.body().is_end_stream() {
+        return Declared::Acceptable;
     }
     let body = std::mem::take(request.body_mut());
     *request.body_mut() = ReqBody::Boxed {
