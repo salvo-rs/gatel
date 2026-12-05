@@ -137,7 +137,8 @@ fn describe(spec: &UpstreamTls) -> String {
 /// naming one authority asks for.
 fn private_roots(ca: &SecretRef, root: &Path, material: &mut Hasher) -> Result<RootCertStore, String> {
     let path = ca.resolve_path(root)?;
-    let bytes = std::fs::read(&path).map_err(|error| format!("cannot read the upstream CA: {error}"))?;
+    let bytes = crate::certificate::read_bounded(&path, crate::certificate::Secrecy::Public)
+        .map_err(|error| format!("cannot read the upstream CA: {error}"))?;
     let certificates = crate::certificate::read_chain(&bytes, "upstream CA")?;
     material.update_str("private-roots");
     material.update_u64(certificates.len() as u64);
@@ -156,10 +157,12 @@ fn identity(
     key: &SecretRef,
     root: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
-    let cert_bytes = std::fs::read(cert.resolve_path(root)?)
-        .map_err(|error| format!("cannot read the client certificate: {error}"))?;
-    let key_bytes = std::fs::read(key.resolve_path(root)?)
-        .map_err(|error| format!("cannot read the client key: {error}"))?;
+    let cert_bytes =
+        crate::certificate::read_bounded(&cert.resolve_path(root)?, crate::certificate::Secrecy::Public)
+            .map_err(|error| format!("cannot read the client certificate: {error}"))?;
+    let key_bytes =
+        crate::certificate::read_bounded(&key.resolve_path(root)?, crate::certificate::Secrecy::Private)
+            .map_err(|error| format!("cannot read the client key: {error}"))?;
 
     let chain = crate::certificate::read_chain(&cert_bytes, "client certificate")?;
     let key = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|error| match error {
@@ -290,5 +293,43 @@ mod tests {
         assert!(described.contains("api.internal"), "{described}");
         assert!(described.contains("private authority"), "{described}");
         assert!(!described.contains("ca.pem"), "{described}");
+    }
+
+    #[test]
+    fn oversized_material_and_non_files_are_refused_without_leaking_directory_layout() {
+        let root = directory("bounded-material");
+        std::fs::create_dir_all(root.join("dir.pem")).unwrap();
+        let mut dir_ca = spec("api.internal");
+        dir_ca.ca = Some(SecretRef::parse("dir.pem").unwrap());
+        let error = ClientTls::new(&dir_ca, UpstreamProtocol::Http1, &root).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(!error.contains("gatel-client-tls"), "{error}");
+
+        let oversized = vec![b'A'; (crate::certificate::MAX_PEM_BYTES + 1) as usize];
+        std::fs::write(root.join("huge.pem"), oversized).unwrap();
+        let mut huge_ca = spec("api.internal");
+        huge_ca.ca = Some(SecretRef::parse("huge.pem").unwrap());
+        let error = ClientTls::new(&huge_ca, UpstreamProtocol::Http1, &root).unwrap_err();
+        assert!(error.contains("larger than"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_readable_client_key_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = directory("world-readable-client-key");
+        let generated = rcgen::generate_simple_self_signed(vec!["gateway".to_string()]).unwrap();
+        std::fs::write(root.join("client.pem"), generated.cert.pem()).unwrap();
+        let key_path = root.join("client-key.pem");
+        std::fs::write(&key_path, generated.signing_key.serialize_pem()).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut spec = spec("api.internal");
+        spec.client_cert = Some(SecretRef::parse("client.pem").unwrap());
+        spec.client_key = Some(SecretRef::parse("client-key.pem").unwrap());
+        let error = ClientTls::new(&spec, UpstreamProtocol::Http1, &root).unwrap_err();
+        assert!(error.contains("readable by group or others"), "{error}");
+        assert!(error.contains("client-key.pem"), "{error}");
     }
 }
