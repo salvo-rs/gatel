@@ -80,6 +80,7 @@ pub struct Record {
     pub outcome: Outcome,
     pub site: String,
     pub route: String,
+    pub request_id: Option<String>,
     /// When the request arrived, not when it finished — which is what the
     /// common log format means by its timestamp.
     pub at: SystemTime,
@@ -95,15 +96,26 @@ impl Record {
     }
 
     fn text(&self) -> String {
-        format!(
-            "{} {} {} {}ms {}B {}",
-            self.method,
-            self.path,
-            self.status,
-            self.duration.as_millis(),
-            self.bytes,
-            self.outcome.as_str(),
-        )
+        match &self.request_id {
+            Some(id) => format!(
+                "{} {} {} {}ms {}B {} id={id}",
+                self.method,
+                self.path,
+                self.status,
+                self.duration.as_millis(),
+                self.bytes,
+                self.outcome.as_str(),
+            ),
+            None => format!(
+                "{} {} {} {}ms {}B {}",
+                self.method,
+                self.path,
+                self.status,
+                self.duration.as_millis(),
+                self.bytes,
+                self.outcome.as_str(),
+            ),
+        }
     }
 
     fn json(&self) -> String {
@@ -128,6 +140,10 @@ impl Record {
         if let Some(client) = self.client {
             out.push(',');
             field(&mut out, "client", &client.to_string());
+        }
+        if let Some(request_id) = &self.request_id {
+            out.push(',');
+            field(&mut out, "request_id", request_id);
         }
         out.push('}');
         out
@@ -235,6 +251,7 @@ mod tests {
             outcome: Outcome::Completed,
             site: "example.com".to_string(),
             route: "static".to_string(),
+            request_id: None,
             // 2001-09-09T01:46:40Z, a timestamp that is easy to check.
             at: UNIX_EPOCH + Duration::from_secs(1_000_000_000),
         }
@@ -306,5 +323,16 @@ mod tests {
             assert_eq!(Format::parse(name).unwrap().as_str(), name);
         }
         assert_eq!(Format::parse("combined"), None);
+    }
+
+    #[test]
+    fn request_id_is_rendered_in_text_and_json_when_present() {
+        let mut record = record();
+        record.request_id = Some("req-42".to_string());
+        assert_eq!(
+            record.render(Format::Text),
+            "GET /index.html 200 7ms 1234B completed id=req-42"
+        );
+        assert!(record.render(Format::Json).contains(r#""request_id":"req-42""#));
     }
 }
