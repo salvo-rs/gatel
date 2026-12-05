@@ -10,7 +10,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use gatel_state::{Body, BoxError, InFlight, Lease};
+use gatel_plan::UpstreamProtocol;
+use gatel_state::{Body, BoxError, Endpoint, InFlight, Lease};
 use http_body_util::{BodyExt, Full};
 use salvo_core::http::{Request, Response};
 
@@ -28,39 +29,151 @@ pub(super) const HOP_BY_HOP: [&str; 8] = [
     "upgrade",
 ];
 
+/// Client-supplied forwarding claims that must never pass through untouched.
+const CLIENT_FORWARDING: [&str; 6] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-forwarded-proto",
+    "x-real-ip",
+];
+
+/// Validate and extract the canonical authority (`host[:port]` or `[ipv6][:port]`)
+/// shared by routing and upstream forwarding.
+///
+/// Rejects multiple `Host` header fields, userinfo (`@`), malformed `Host`
+/// values, and requests whose URI authority disagrees with `Host`.
+pub(crate) fn validate_request_authority(request: &Request) -> Result<Option<String>, &'static str> {
+    let mut hosts = request.headers().get_all(http::header::HOST).iter();
+    let host_raw = match (hosts.next(), hosts.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return Err("multiple Host headers"),
+        (Some(raw), None) => Some(raw.to_str().map_err(|_| "invalid Host header")?.trim()),
+    };
+
+    if let Some(uri_auth) = request.uri().authority() {
+        if uri_auth.as_str().contains('@') {
+            return Err("userinfo is not allowed in authority");
+        }
+        if let Some(host_text) = host_raw
+            && !uri_auth.as_str().eq_ignore_ascii_case(host_text)
+        {
+            return Err("conflicting URI authority and Host header");
+        }
+        return Ok(Some(uri_auth.as_str().to_string()));
+    }
+
+    let Some(host_text) = host_raw.filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = host_text
+        .parse::<http::uri::Authority>()
+        .map_err(|_| "invalid Host header")?;
+    if parsed.as_str().contains('@') {
+        return Err("userinfo is not allowed in Host");
+    }
+    Ok(Some(parsed.as_str().to_string()))
+}
+
+/// Extract the validated authority (`host[:port]` or `[ipv6][:port]`) the client asked for.
+pub(super) fn client_authority(request: &Request) -> String {
+    validate_request_authority(request)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn fallback_authority(spec: &gatel_plan::Upstream, endpoint: &Endpoint) -> String {
+    if let Some(tls) = &spec.tls {
+        return tls.server_name.clone();
+    }
+    if endpoint.target.unix_path().is_some() {
+        return "localhost".to_string();
+    }
+    endpoint.target.describe()
+}
+
 impl ProxyTerminal {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_request(
         &self,
         request: &mut Request,
         target: &str,
-        host: &str,
+        authority: &str,
+        endpoint: &Endpoint,
         client_ip: Option<std::net::IpAddr>,
         tls: bool,
         upgrade_to: Option<&str>,
         payload: &Payload,
     ) -> Result<http::Request<Body>, ProxyError> {
-        let mut builder = http::Request::builder()
-            .method(request.method().clone())
-            .uri(target);
+        let protocol = self.upstream.spec.protocol;
+        let effective_authority = if authority.is_empty() {
+            fallback_authority(&self.upstream.spec, endpoint)
+        } else {
+            authority.to_string()
+        };
+
+        let mut builder = match protocol {
+            UpstreamProtocol::Http1 => http::Request::builder()
+                .method(request.method().clone())
+                .uri(target),
+            UpstreamProtocol::Http2 => {
+                let scheme = if self.upstream.spec.tls.is_some() {
+                    "https"
+                } else {
+                    "http"
+                };
+                let uri = format!("{scheme}://{effective_authority}{target}")
+                    .parse::<http::Uri>()
+                    .map_err(|_| {
+                        ProxyError::Upstream("the request authority or path is not a valid HTTP/2 URI".into())
+                    })?;
+                http::Request::builder()
+                    .version(http::Version::HTTP_2)
+                    .method(request.method().clone())
+                    .uri(uri)
+            }
+        };
 
         let headers = builder.headers_mut().expect("a fresh builder has no error");
         // Rebuild the header map rather than editing it, so a hop-by-hop
         // header cannot survive by being spelled unusually.
         let connection_tokens = connection_tokens(request);
+        let mut preserve_te_trailers = false;
         for (name, value) in request.headers() {
             // HeaderName already stores its normalized lowercase spelling.
             let lower = name.as_str();
-            if HOP_BY_HOP.contains(&lower) || connection_tokens.iter().any(|token| token == lower) {
+            if lower == "te"
+                && protocol == UpstreamProtocol::Http2
+                && value.to_str().ok().is_some_and(|text| {
+                    text.split(',')
+                        .any(|token| token.trim().eq_ignore_ascii_case("trailers"))
+                })
+            {
+                preserve_te_trailers = true;
+                continue;
+            }
+            if lower == "host"
+                || HOP_BY_HOP.contains(&lower)
+                || CLIENT_FORWARDING.contains(&lower)
+                || connection_tokens.iter().any(|token| token == lower)
+            {
                 continue;
             }
             headers.append(name.clone(), value.clone());
         }
-        headers.insert(
-            http::header::HOST,
-            http::HeaderValue::from_str(host)
-                .map_err(|_| ProxyError::Upstream("the request host is not a valid header value".into()))?,
-        );
+        if preserve_te_trailers {
+            headers.insert(http::header::TE, http::HeaderValue::from_static("trailers"));
+        }
+        if protocol == UpstreamProtocol::Http1 {
+            headers.insert(
+                http::header::HOST,
+                http::HeaderValue::from_str(&effective_authority).map_err(|_| {
+                    ProxyError::Upstream("the request host is not a valid header value".into())
+                })?,
+            );
+        }
         // Forwarding headers are rewritten rather than appended to: the
         // dispatcher already decided which address is believable, and passing
         // an untrusted chain along would let a client choose its own identity
@@ -70,7 +183,9 @@ impl ProxyTerminal {
         {
             headers.insert("x-forwarded-for", value);
         }
-        if let Ok(value) = http::HeaderValue::from_str(host) {
+        if !authority.is_empty()
+            && let Ok(value) = http::HeaderValue::from_str(authority)
+        {
             headers.insert("x-forwarded-host", value);
         }
         headers.insert(
@@ -117,7 +232,11 @@ impl ProxyTerminal {
         upstream: http::Response<hyper::body::Incoming>,
         in_flight: InFlight,
         lease: Lease,
+        deadline: tokio::time::Instant,
+        overall: Duration,
     ) {
+        use http_body::Body as _;
+
         let (parts, body) = upstream.into_parts();
         response.status_code(parts.status);
         let connection_tokens: Vec<String> = parts
@@ -134,6 +253,12 @@ impl ProxyTerminal {
             }
             response.headers_mut().append(name.clone(), value.clone());
         }
+        if body.is_end_stream() {
+            // Trailers-only (gRPC) or empty responses are already complete on
+            // the wire: return the lease and in-flight slot immediately without
+            // allocating body timers.
+            return;
+        }
         // Both guards ride along with the body, so they are released when the
         // response finishes or is dropped rather than when this function
         // returns: the in-flight count, and the connection itself.
@@ -141,9 +266,12 @@ impl ProxyTerminal {
         let guarded = GuardedBody {
             inner: body,
             idle: tokio::time::sleep(gap),
+            idle_armed: false,
+            overall_sleep: tokio::time::sleep_until(deadline),
             gap,
+            overall,
             _guard: in_flight,
-            _lease: lease,
+            lease,
         };
         response.replace_body(salvo_core::http::ResBody::Boxed(Box::pin(guarded)));
     }
@@ -209,15 +337,17 @@ pin_project_lite::pin_project! {
         inner: hyper::body::Incoming,
         #[pin]
         idle: tokio::time::Sleep,
-        // Reset after every frame, so the bound is on the gap between chunks
-        // rather than on the length of the body.
+        idle_armed: bool,
+        #[pin]
+        overall_sleep: tokio::time::Sleep,
         gap: Duration,
+        overall: Duration,
         _guard: InFlight,
         // The connection this body is arriving on. Held until the body is
         // done, because a connection that is still delivering a response is
         // not idle — parking it here let the next request be handed a socket
         // that was mid-answer, and hyper cancelled one of the two.
-        _lease: Lease,
+        lease: Lease,
     }
 }
 
@@ -230,11 +360,21 @@ impl http_body::Body for GuardedBody {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let mut this = self.project();
+        if this.overall_sleep.poll(context).is_ready() {
+            this.lease.poison();
+            return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "the response body exceeded the overall timeout of {:?}",
+                    this.overall
+                ),
+            )) as BoxError)));
+        }
         match this.inner.poll_frame(context) {
             Poll::Ready(frame) => {
-                if frame.is_some() {
-                    let gap = *this.gap;
-                    this.idle.as_mut().reset(tokio::time::Instant::now() + gap);
+                *this.idle_armed = false;
+                if matches!(frame, Some(Err(_))) {
+                    this.lease.poison();
                 }
                 Poll::Ready(frame.map(|result| result.map_err(|error| Box::new(error) as BoxError)))
             }
@@ -242,13 +382,23 @@ impl http_body::Body for GuardedBody {
             // client, so there is no status left to change: the only thing this
             // can do is stop, which truncates the body and frees everything the
             // stalled backend was holding.
-            Poll::Pending => match this.idle.poll(context) {
-                Poll::Ready(()) => Poll::Ready(Some(Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("the backend stopped sending the response body for {:?}", this.gap),
-                )) as BoxError))),
-                Poll::Pending => Poll::Pending,
-            },
+            Poll::Pending => {
+                if !*this.idle_armed {
+                    let gap = *this.gap;
+                    this.idle.as_mut().reset(tokio::time::Instant::now() + gap);
+                    *this.idle_armed = true;
+                }
+                match this.idle.poll(context) {
+                    Poll::Ready(()) => {
+                        this.lease.poison();
+                        Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("the backend stopped sending the response body for {:?}", this.gap),
+                        )) as BoxError)))
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
         }
     }
 

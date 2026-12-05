@@ -95,8 +95,9 @@ pub async fn ask_upstream(runtime: &Arc<UpstreamRuntime>, ask: Ask) -> Result<An
             Err(_) => return Err(format!("no answer within {:?}", timeouts.overall)),
         };
 
-        let request = build(&ask, &endpoint)?;
-        let sent = tokio::time::timeout(timeouts.response_head, lease.send(request)).await;
+        let request = build(&ask, &endpoint, spec.protocol, spec.tls.as_ref())?;
+        let head_deadline = deadline.min(tokio::time::Instant::now() + timeouts.response_head);
+        let sent = tokio::time::timeout_at(head_deadline, lease.send(request)).await;
         let response = match sent {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
@@ -119,40 +120,88 @@ pub async fn ask_upstream(runtime: &Arc<UpstreamRuntime>, ask: Ask) -> Result<An
         let failed = runtime.endpoints.counts_as_failure(status.as_u16());
         runtime.endpoints.report_traffic(&endpoint.id, failed);
 
-        let (head, body) = response.into_parts();
+        let (mut head, body) = response.into_parts();
         // A refusal is an answer, so the connection is worth keeping — but only
         // if what is left on it is read off first. Under the overall deadline
         // like everything else: a backend that sends a head and then stalls
         // must not hold a request open on the strength of having answered.
-        let read = tokio::time::timeout_at(deadline, read_bounded(body))
-            .await
-            .unwrap_or(None);
-        if read.is_none() {
-            lease.poison();
-        }
+        let body = match tokio::time::timeout_at(deadline, read_bounded(body)).await {
+            Ok(ReadBody::Complete(bytes)) => bytes,
+            Ok(ReadBody::OverLimit) => {
+                lease.poison();
+                head.headers.remove(http::header::CONTENT_ENCODING);
+                head.headers.remove(http::header::CONTENT_LENGTH);
+                Vec::new()
+            }
+            Ok(ReadBody::Failed(error)) => {
+                lease.poison();
+                return Err(format!("could not read upstream answer body: {error}"));
+            }
+            Err(_) => {
+                lease.poison();
+                return Err(format!("answer body exceeded {:?}", timeouts.overall));
+            }
+        };
         return Ok(Answer {
             status: head.status,
             headers: head.headers,
-            body: read.unwrap_or_default(),
+            body,
         });
     }
 
     Err(last.unwrap_or_else(|| format!("upstream `{}` could not be asked", spec.id.name())))
 }
 
-fn build(ask: &Ask, endpoint: &Endpoint) -> Result<http::Request<Body>, String> {
-    let mut builder = http::Request::builder()
-        .method(ask.method.clone())
-        .uri(ask.path.as_str());
+fn build(
+    ask: &Ask,
+    endpoint: &Endpoint,
+    protocol: gatel_plan::UpstreamProtocol,
+    tls: Option<&gatel_plan::UpstreamTls>,
+) -> Result<http::Request<Body>, String> {
+    let explicit_host = ask
+        .headers
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let authority = match explicit_host {
+        Some(host) => host.to_string(),
+        None => {
+            if let Some(tls) = tls {
+                tls.server_name.clone()
+            } else if endpoint.target.unix_path().is_some() {
+                "localhost".to_string()
+            } else {
+                endpoint.target.describe()
+            }
+        }
+    };
+
+    let mut builder = match protocol {
+        gatel_plan::UpstreamProtocol::Http1 => http::Request::builder()
+            .method(ask.method.clone())
+            .uri(ask.path.as_str()),
+        gatel_plan::UpstreamProtocol::Http2 => {
+            let scheme = if tls.is_some() { "https" } else { "http" };
+            let uri = format!("{scheme}://{authority}{}", ask.path)
+                .parse::<http::Uri>()
+                .map_err(|error| error.to_string())?;
+            http::Request::builder()
+                .version(http::Version::HTTP_2)
+                .method(ask.method.clone())
+                .uri(uri)
+        }
+    };
     let headers = builder.headers_mut().expect("a fresh builder has no error");
     for (name, value) in &ask.headers {
+        if protocol == gatel_plan::UpstreamProtocol::Http2 && name == http::header::HOST {
+            continue;
+        }
         headers.append(name.clone(), value.clone());
     }
-    // The endpoint's own authority, unless the caller said otherwise: an
-    // upstream that virtual-hosts is told which host it is being asked about by
-    // the directive, which knows, rather than by this function, which does not.
-    if !headers.contains_key(http::header::HOST)
-        && let Ok(value) = http::HeaderValue::from_str(&endpoint.target.describe())
+    if protocol == gatel_plan::UpstreamProtocol::Http1
+        && !headers.contains_key(http::header::HOST)
+        && let Ok(value) = http::HeaderValue::from_str(&authority)
     {
         headers.insert(http::header::HOST, value);
     }
@@ -165,21 +214,26 @@ fn build(ask: &Ask, endpoint: &Endpoint) -> Result<http::Request<Body>, String> 
         .map_err(|error| error.to_string())
 }
 
+enum ReadBody {
+    Complete(Vec<u8>),
+    OverLimit,
+    Failed(String),
+}
+
 /// Read the whole answer, or give up on it.
 ///
-/// `None` means the body did not finish — it failed, or it was larger than an
-/// answer is allowed to be. Either way what is left is unread, so the
-/// connection cannot go back to the pool.
-async fn read_bounded(mut body: hyper::body::Incoming) -> Option<Vec<u8>> {
+/// Over-limit truncates the answer body and poisons the connection; transport
+/// errors fail closed rather than looking like an empty answer.
+async fn read_bounded(mut body: hyper::body::Incoming) -> ReadBody {
     let mut collected: Vec<u8> = Vec::new();
     loop {
         match body.frame().await {
-            None => return Some(collected),
-            Some(Err(_)) => return None,
+            None => return ReadBody::Complete(collected),
+            Some(Err(error)) => return ReadBody::Failed(error.to_string()),
             Some(Ok(frame)) => {
                 if let Some(data) = frame.data_ref() {
                     if collected.len() + data.len() > Answer::LIMIT {
-                        return None;
+                        return ReadBody::OverLimit;
                     }
                     collected.extend_from_slice(data);
                 }

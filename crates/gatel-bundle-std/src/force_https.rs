@@ -122,7 +122,11 @@ impl Handler for ForceHttpsHandler {
 impl ForceHttpsHandler {
     fn location(&self, request: &Request) -> Option<HeaderValue> {
         let authority = crate::authority(request)?;
-        let host = authority.split(':').next().unwrap_or(authority);
+        let parsed = authority.parse::<http::uri::Authority>().ok()?;
+        if parsed.as_str().contains('@') {
+            return None;
+        }
+        let host = parsed.host();
         let target = request
             .uri()
             .path_and_query()
@@ -263,6 +267,27 @@ mod tests {
         let response = answer(handler(&[]).as_ref(), request("", "/"), false).await;
         assert_eq!(response.status_code, Some(StatusCode::BAD_REQUEST));
         assert_eq!(location(&response), None);
+    }
+
+    #[tokio::test]
+    async fn ipv6_literal_brackets_survive_and_malformed_hosts_are_refused() {
+        let ipv6 = answer(
+            handler(&[("port", Value::int(8443, origin()))]).as_ref(),
+            request("[::1]:8080", "/login?next=1"),
+            false,
+        )
+        .await;
+        assert_eq!(
+            location(&ipv6).as_deref(),
+            Some("https://[::1]:8443/login?next=1"),
+            "IPv6 brackets must stay intact"
+        );
+
+        for bogus in ["evil.example/phish?", "user@evil.example"] {
+            let refused = answer(handler(&[]).as_ref(), request(bogus, "/"), false).await;
+            assert_eq!(refused.status_code, Some(StatusCode::BAD_REQUEST), "{bogus}");
+            assert_eq!(location(&refused), None, "{bogus}");
+        }
     }
 
     #[test]

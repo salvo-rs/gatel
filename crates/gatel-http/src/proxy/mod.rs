@@ -33,13 +33,13 @@ mod tunnel;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use gatel_state::{CheckoutError, Endpoint, RequestKey, UpstreamRuntime, select};
 use http_body_util::BodyExt;
+pub(crate) use outbound::validate_request_authority;
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
-use crate::dispatch::request_host;
 use crate::upgrade;
 
 /// A proxy terminal bound to one upstream's runtime.
@@ -197,7 +197,7 @@ impl ProxyTerminal {
             .map(|value| value.as_str())
             .unwrap_or("/")
             .to_string();
-        let host = request_host(request);
+        let authority = outbound::client_authority(request);
 
         let upgrade_to = upgrade::requested_protocol(request.headers());
         if upgrade_to.is_some() && spec.protocol == gatel_plan::UpstreamProtocol::Http2 {
@@ -217,7 +217,9 @@ impl ProxyTerminal {
         // An upgrade commits the client to one connection, so it is never
         // retried and its body is never buffered.
         let retry = spec.retry.as_ref().filter(|_| upgrade_to.is_none());
-        let payload = self.payload(request, retry).await?;
+        let payload = tokio::time::timeout_at(deadline, self.payload(request, retry, timeouts.body_idle))
+            .await
+            .map_err(|_| ProxyError::Timeout("overall", timeouts.overall))??;
         let attempts_allowed = retry.map(|retry| retry.attempts.max(1)).unwrap_or(1);
         let per_try = retry.map(|retry| retry.per_try);
         let may_replay = retry.is_some_and(|retry| retry.mode == gatel_plan::RetryMode::Replay)
@@ -355,7 +357,8 @@ impl ProxyTerminal {
             let request_out = self.build_request(
                 request,
                 &target,
-                &host,
+                &authority,
+                &endpoint,
                 client_ip,
                 tls,
                 upgrade_to.as_deref(),
@@ -438,7 +441,14 @@ impl ProxyTerminal {
 
             // The lease goes with the response: the body is still being read
             // off that connection, so it is not free until the body is done.
-            self.write_response(response, upstream_response, in_flight, lease);
+            self.write_response(
+                response,
+                upstream_response,
+                in_flight,
+                lease,
+                deadline,
+                timeouts.overall,
+            );
             return Ok(attempt);
         }
 
@@ -455,6 +465,7 @@ impl ProxyTerminal {
         &self,
         request: &mut Request,
         retry: Option<&gatel_plan::Retry>,
+        body_idle: Duration,
     ) -> Result<Payload, ProxyError> {
         let Some(length) = outbound::declared_length(request) else {
             return Ok(if outbound::has_body(request) {
@@ -466,18 +477,33 @@ impl ProxyTerminal {
         if length == 0 {
             return Ok(Payload::Empty);
         }
-        let fits = retry.is_some_and(|retry| {
-            retry.mode == gatel_plan::RetryMode::Replay && length <= retry.buffer.bytes()
-        });
-        if !fits {
+        let Some(max_buffer) = retry.and_then(|retry| {
+            (retry.mode == gatel_plan::RetryMode::Replay && length <= retry.buffer.bytes())
+                .then_some(retry.buffer.bytes())
+        }) else {
             return Ok(Payload::Streaming);
+        };
+        let mut body = request.take_body();
+        let cap = usize::try_from(length.min(max_buffer)).unwrap_or(usize::MAX);
+        let mut collected = BytesMut::with_capacity(cap.min(64 * 1024));
+        loop {
+            let next = tokio::time::timeout(body_idle, body.frame())
+                .await
+                .map_err(|_| ProxyError::ClientBody(format!("client body stalled for {body_idle:?}")))?;
+            let Some(frame) = next else {
+                break;
+            };
+            let frame = frame.map_err(|error| ProxyError::ClientBody(error.to_string()))?;
+            if let Some(data) = frame.data_ref() {
+                if (collected.len() as u64).saturating_add(data.len() as u64) > max_buffer {
+                    return Err(ProxyError::ClientBody(
+                        "client sent more bytes than declared for replay buffer".into(),
+                    ));
+                }
+                collected.extend_from_slice(data);
+            }
         }
-        let collected = request
-            .take_body()
-            .collect()
-            .await
-            .map_err(|error| ProxyError::ClientBody(error.to_string()))?;
-        Ok(Payload::Buffered(collected.to_bytes()))
+        Ok(Payload::Buffered(collected.freeze()))
     }
 }
 
