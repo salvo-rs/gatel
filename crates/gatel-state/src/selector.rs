@@ -40,14 +40,15 @@ impl SelectorState {
     }
 
     fn next_random(&self) -> u64 {
-        // xorshift64*: no dependency, uniform enough to spread load, and
-        // deliberately not used for anything security-sensitive.
-        let mut value = self.random.load(Ordering::Relaxed);
-        value ^= value << 13;
-        value ^= value >> 7;
-        value ^= value << 17;
-        self.random.store(value, Ordering::Relaxed);
-        value.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        // Atomic SplitMix64 increment + finalizer so concurrent worker threads
+        // never overwrite one another's PRNG state or draw duplicate streams.
+        let mut z = self
+            .random
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 }
 
@@ -96,7 +97,15 @@ pub fn select(
         Balance::LeastConn => least_conn(eligible),
         Balance::First => first(eligible),
         Balance::IpHash => match key.client_ip {
-            Some(ip) => rendezvous(eligible, &ip.to_string()),
+            Some(ip) => {
+                use std::io::Write as _;
+                let mut stack = [0u8; 48];
+                let mut cursor = std::io::Cursor::new(&mut stack[..]);
+                let _ = write!(cursor, "{ip}");
+                let len = cursor.position() as usize;
+                let text = std::str::from_utf8(&stack[..len]).unwrap_or_default();
+                rendezvous(eligible, text)
+            }
             None => return fallback(eligible, state),
         },
         Balance::UriHash => rendezvous(eligible, key.uri),

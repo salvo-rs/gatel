@@ -33,9 +33,15 @@ pub enum Sender {
 #[derive(Clone)]
 pub struct Http2Sender {
     inner: http2::SendRequest<Body>,
-    remote_limit: Arc<dyn Fn() -> usize + Send + Sync>,
+    remote_limit: Arc<dyn Fn() -> StreamLimit + Send + Sync>,
     #[cfg(test)]
     driver_polls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamLimit {
+    Known(usize),
+    Polling,
 }
 
 struct Observation<T> {
@@ -44,12 +50,12 @@ struct Observation<T> {
 }
 
 impl<T> Observation<T> {
-    fn sample(&mut self, read: impl FnOnce(&T) -> usize) -> usize {
+    fn sample(&mut self, read: impl FnOnce(&T) -> usize) -> StreamLimit {
         match &self.value {
-            Some(value) => read(value),
+            Some(value) => StreamLimit::Known(read(value)),
             None => {
                 self.skipped = true;
-                0
+                StreamLimit::Polling
             }
         }
     }
@@ -61,7 +67,7 @@ impl<T> Observation<T> {
 }
 
 impl Http2Sender {
-    pub(super) fn stream_limit(&self) -> usize {
+    pub(super) fn stream_limit(&self) -> StreamLimit {
         (self.remote_limit)()
     }
 }
@@ -408,11 +414,11 @@ mod deadline_tests {
             value: Some(7),
             skipped: false,
         };
-        assert_eq!(observation.sample(|n| *n), 7);
+        assert_eq!(observation.sample(|n| *n), StreamLimit::Known(7));
         let value = observation.value.take().unwrap();
-        assert_eq!(observation.sample(|n| *n), 0);
+        assert_eq!(observation.sample(|n| *n), StreamLimit::Polling);
         assert!(observation.restore(value));
-        assert_eq!(observation.sample(|n| *n), 7);
+        assert_eq!(observation.sample(|n| *n), StreamLimit::Known(7));
         let value = observation.value.take().unwrap();
         assert!(!observation.restore(value));
     }

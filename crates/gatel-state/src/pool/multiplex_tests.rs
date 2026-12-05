@@ -745,7 +745,7 @@ async fn cancelling_a_waiter_preserves_zero_settings_connection_until_the_last_w
             else {
                 panic!("expected H2")
             };
-            eventually(|| sender.stream_limit() == 0).await;
+            eventually(|| sender.stream_limit() == super::super::dial::StreamLimit::Known(0)).await;
             // Seed exactly the state after a completed dial whose initial
             // SETTINGS prohibit streams; no lease has used this connection.
             dial.finish(sender, address);

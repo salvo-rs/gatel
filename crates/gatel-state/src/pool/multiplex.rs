@@ -63,11 +63,25 @@ impl Multiplex {
             return Next::Wait;
         }
         let per_connection = state.config.max_h2_streams_per_connection as usize;
-        let available = state.connections.iter().position(|entry| {
-            !entry.connection.retired.load(Ordering::Acquire)
-                && !entry.connection.sender.is_closed()
-                && (entry.streams as usize) < per_connection.min(entry.connection.sender.stream_limit())
-        });
+        let mut any_polling = false;
+        let mut available = None;
+        for (index, entry) in state.connections.iter().enumerate() {
+            if entry.connection.retired.load(Ordering::Acquire) || entry.connection.sender.is_closed() {
+                continue;
+            }
+            match entry.connection.sender.stream_limit() {
+                super::dial::StreamLimit::Known(limit)
+                    if (entry.streams as usize) < per_connection.min(limit) =>
+                {
+                    available = Some(index);
+                    break;
+                }
+                super::dial::StreamLimit::Polling => {
+                    any_polling = true;
+                }
+                super::dial::StreamLimit::Known(_) => {}
+            }
+        }
         if let Some(index) = available {
             let entry = &mut state.connections[index];
             entry.streams += 1;
@@ -81,6 +95,12 @@ impl Multiplex {
                 slot: slot.clone(),
                 connection,
             });
+        }
+        if any_polling {
+            // An existing open connection is currently inside its driver poll;
+            // restore() will wake waiters as soon as the poll finishes, avoiding
+            // a redundant TCP+TLS dial storm while preserving SETTINGS bounds.
+            return Next::Wait;
         }
         if state.connections.len() + (state.connecting as usize) < state.config.max_per_endpoint as usize {
             state.connecting += 1;
@@ -264,6 +284,7 @@ impl ConnectionPool {
         &self,
         endpoint: &Arc<Endpoint>,
         slot: Arc<EndpointPool>,
+        waiting_guard: &mut super::WaitingGuard,
         timeouts: &Timeouts,
     ) -> Result<Lease, CheckoutError> {
         let mut queue_deadline = tokio::time::Instant::now() + timeouts.queue;
@@ -308,6 +329,7 @@ impl ConnectionPool {
                     dial.finish(sender, address);
                 }
                 Next::Wait => {
+                    waiting_guard.multiplex_waited = true;
                     // Do not leave every idle H2 driver on a periodic timer.
                     // A queued checkout owns observation demand until this
                     // wait completes, times out or is cancelled.

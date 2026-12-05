@@ -234,21 +234,26 @@ impl Drop for Exclusive {
         {
             return;
         }
-        let mut idle = self.slot.idle.lock().unwrap_or_else(|p| p.into_inner());
-        if self.slot.admission.is_closed() {
-            return;
-        }
-        if idle.len() >= config.max_idle_per_endpoint as usize {
-            // Keeping more idle sockets than configured wastes file
-            // descriptors on the backend as much as here.
-            return;
-        }
-        idle.push_back(Idle {
-            sender,
-            address: self.address,
-            opened: self.opened,
-            returned: now,
-        });
+        let evicted = {
+            let mut idle = self.slot.idle.lock().unwrap_or_else(|p| p.into_inner());
+            if self.slot.admission.is_closed() {
+                return;
+            }
+            let evicted = self.slot.prune_idle(&mut idle, &config, now);
+            if idle.len() < config.max_idle_per_endpoint as usize {
+                // Push to the front so the next checkout pops the freshest idle
+                // connection (LIFO), while older tail connections expire cleanly.
+                idle.push_front(Idle {
+                    sender,
+                    address: self.address,
+                    opened: self.opened,
+                    returned: now,
+                });
+            }
+            evicted
+        };
+        drop(live);
+        drop(evicted);
         // The permit is released after the connection is parked, so a waiter
         // that wakes up immediately finds it.
         let _ = &self.permit;

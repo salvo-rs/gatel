@@ -23,24 +23,27 @@ ARG SOURCE=source
 
 # ---------------------------------------------------------------- from source
 FROM rust:1-alpine AS build-source
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p gatel \
-    && mkdir -p /out && cp target/release/gatel /out/gatel
+    && mkdir -p /out/var/lib/gatel && cp target/release/gatel /out/gatel
 
 # ------------------------------------------------------------ already built
 # `context/<platform>/gatel`, laid out by the release workflow. BuildKit sets
 # TARGETPLATFORM per architecture, so one build serves both.
 FROM alpine:3 AS build-prebuilt
+RUN apk add --no-cache ca-certificates
 ARG TARGETPLATFORM
 COPY context/${TARGETPLATFORM}/gatel /out/gatel
-RUN chmod +x /out/gatel
+RUN chmod +x /out/gatel && mkdir -p /out/var/lib/gatel
 
 # ------------------------------------------------------------------ the image
 FROM build-${SOURCE} AS staged
 
 FROM scratch
+COPY --from=staged /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=staged --chown=65532:65532 /out/var/lib/gatel /var/lib/gatel
 COPY --from=staged /out/gatel /usr/local/bin/gatel
 
 # A configuration is mounted here; certificates and ACME state are written
