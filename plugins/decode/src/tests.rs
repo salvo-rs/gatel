@@ -280,6 +280,72 @@ async fn concatenated_gzip_members_are_not_silently_discarded() {
 }
 
 #[tokio::test]
+async fn compression_bomb_aborts_during_streaming_before_reaching_max_decoded() {
+    let mut cfg = config();
+    cfg.max_decoded = ByteSize::mib(16);
+    cfg.max_ratio = 4;
+    // 2 MiB of zeros compresses to < 3 KiB; with max_ratio=4, streaming lookahead
+    // sees EOF around ~3 KiB and aborts at ~16 KiB rather than buffering 2 MiB.
+    let bomb = encoded(&vec![0u8; 2 * 1024 * 1024], "gzip").await;
+    assert!(bomb.len() < 4096, "compressed size {}", bomb.len());
+    assert_eq!(
+        body::decode(input(bomb), "gzip", &cfg).await,
+        Err(StatusCode::PAYLOAD_TOO_LARGE)
+    );
+}
+
+#[tokio::test]
+async fn mixed_compressibility_body_succeeds_across_frame_fragmentations() {
+    let mut cfg = Config {
+        max_encoded: ByteSize::mib(8),
+        max_decoded: ByteSize::mib(8),
+        max_ratio: 100,
+        max_inflight: 1,
+        timeout_ms: 5_000,
+    };
+    // 2 MiB of zeros followed by 64 KiB of incompressible pseudo-random bytes:
+    // overall ratio is ~31.5 (< 100), even though the first 4 KiB of compressed
+    // bytes expands to ~2 MiB.
+    let mut plain = vec![0u8; 2 * 1024 * 1024];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for _ in 0..(64 * 1024) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        plain.push((state & 0xff) as u8);
+    }
+    let wire = encoded(&plain, "gzip").await;
+    assert!(wire.len() > 64 * 1024, "compressed size {}", wire.len());
+
+    // Single frame delivery.
+    let single = body::decode(input(wire.clone()), "gzip", &cfg).await.unwrap();
+    assert_eq!(single, plain);
+
+    // Fragmented into 4096-byte and 512-byte HTTP frames.
+    for frame_size in [4096, 512] {
+        let frames: Vec<Result<http_body::Frame<bytes::Bytes>, salvo_core::BoxedError>> = wire
+            .chunks(frame_size)
+            .map(|chunk| Ok(http_body::Frame::data(bytes::Bytes::copy_from_slice(chunk))))
+            .collect();
+        let fragmented = ReqBody::Boxed {
+            inner: Box::pin(http_body_util::StreamBody::new(futures_util::stream::iter(
+                frames,
+            ))),
+            fuse_config: None,
+        };
+        let decoded = body::decode(fragmented, "gzip", &cfg).await.unwrap();
+        assert_eq!(decoded, plain, "frame_size={frame_size}");
+    }
+
+    // Tightening max_ratio below the true overall ratio (~31) still rejects both.
+    cfg.max_ratio = 20;
+    assert_eq!(
+        body::decode(input(wire), "gzip", &cfg).await,
+        Err(StatusCode::PAYLOAD_TOO_LARGE)
+    );
+}
+
+#[tokio::test]
 async fn transformed_bytes_keep_the_admission_permit_until_the_last_clone_drops() {
     use http_body_util::BodyExt;
     let handler = DecodeHandler {

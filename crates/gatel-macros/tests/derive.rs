@@ -202,3 +202,39 @@ fn rename_overrides_the_derived_key() {
     assert!(!diagnostics.has_errors(), "{diagnostics}");
     assert_eq!(value.unwrap().maximum, 10);
 }
+
+#[derive(Debug, PartialEq, FromNode)]
+struct StrictChild {
+    #[gatel(rest_children)]
+    remaining: Vec<Node>,
+    #[gatel(child)]
+    timeouts: Timeouts,
+}
+
+#[test]
+fn duplicate_properties_and_required_children_are_rejected_and_rest_children_excludes_claimed() {
+    let duplicate_prop = node("respond")
+        .with_prop("status", Value::int(200, origin()))
+        .with_prop("status", Value::int(503, origin()));
+    let (value, diagnostics) = decode::<Respond>(&duplicate_prop);
+    assert!(value.is_none());
+    assert!(diagnostics.iter().any(|d| d.code == Code::Duplicate));
+
+    let duplicate_required_child = node("strict")
+        .with_child(node("timeouts"))
+        .with_child(node("timeouts"));
+    let (value, diagnostics) = decode::<StrictChild>(&duplicate_required_child);
+    assert!(value.is_none());
+    assert!(diagnostics.iter().any(|d| d.code == Code::Duplicate));
+
+    let mixed = node("strict")
+        .with_child(node("extra-a"))
+        .with_child(node("timeouts").with_prop("connect", Value::string("2s", origin())))
+        .with_child(node("extra-b"));
+    let (value, diagnostics) = decode::<StrictChild>(&mixed);
+    assert!(!diagnostics.has_errors(), "{diagnostics}");
+    let parsed = value.unwrap();
+    assert_eq!(parsed.timeouts.connect, Some(Duration::from_secs(2)));
+    let names: Vec<&str> = parsed.remaining.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["extra-a", "extra-b"]);
+}
