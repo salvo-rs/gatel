@@ -760,3 +760,59 @@ async fn a_connection_in_flight_when_its_address_goes_is_not_parked_afterwards()
         "a connection to somewhere that is gone must not be parked"
     );
 }
+
+#[tokio::test]
+async fn lifo_reuse_prunes_expired_tail_connections_during_steady_traffic() {
+    use http_body_util::BodyExt as _;
+    let config = gatel_plan::Pool {
+        idle_timeout: Duration::from_millis(90),
+        max_lifetime: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let (set, pool) = set(backend().await, config);
+    let endpoint = Arc::clone(&set.all()[0]);
+    let timeouts = Timeouts::default();
+
+    // Burst opens three concurrent connections and parks all three.
+    let mut burst = Vec::new();
+    for _ in 0..3 {
+        burst.push(pool.checkout(&endpoint, &timeouts).await.unwrap());
+    }
+    for lease in &mut burst {
+        lease
+            .send(request())
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+    }
+    drop(burst);
+    assert_eq!(pool.stats()[0].idle, 3);
+
+    // Steady sequential traffic keeps reusing the hot front connection while
+    // allowing the two cold tail connections to age past `idle_timeout` and get pruned.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let mut lease = pool.checkout(&endpoint, &timeouts).await.unwrap();
+        lease
+            .send(request())
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+        drop(lease);
+    }
+
+    let stats = &pool.stats()[0];
+    assert_eq!(
+        stats.opened, 3,
+        "hot LIFO connection should be reused without new dials"
+    );
+    assert_eq!(stats.reused, 4);
+    assert_eq!(stats.idle, 1, "expired tail connections must be pruned");
+    assert_eq!(stats.discarded, 2);
+}

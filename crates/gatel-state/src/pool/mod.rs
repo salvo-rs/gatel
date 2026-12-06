@@ -18,7 +18,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -142,6 +142,31 @@ pub(super) struct EndpointPool {
     pub(super) live: Mutex<Option<Vec<SocketAddr>>>,
 }
 
+impl EndpointPool {
+    pub(super) fn prune_idle(
+        &self,
+        idle: &mut VecDeque<Idle>,
+        config: &gatel_plan::Pool,
+        now: Instant,
+    ) -> Vec<Idle> {
+        let mut evicted = Vec::new();
+        let mut index = 0;
+        while index < idle.len() {
+            if idle[index].is_usable(config, now) {
+                index += 1;
+            } else if let Some(entry) = idle.remove(index) {
+                evicted.push(entry);
+            }
+        }
+        if !evicted.is_empty() {
+            self.counters
+                .discarded
+                .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        }
+        evicted
+    }
+}
+
 /// Live connections to one upstream's backends.
 pub struct ConnectionPool {
     /// Behind a lock because a pool outlives the generation that created it.
@@ -156,7 +181,7 @@ pub struct ConnectionPool {
     /// stops a reload rather than turning into a connection error under
     /// traffic, where it would look like the backend's fault.
     tls: Option<Arc<gatel_tls::ClientTls>>,
-    endpoints: Mutex<HashMap<String, Arc<EndpointPool>>>,
+    endpoints: RwLock<HashMap<String, Arc<EndpointPool>>>,
     draining: AtomicBool,
     h2_changed: Arc<tokio::sync::Notify>,
     h2_demand: Arc<demand::Demand>,
@@ -211,7 +236,7 @@ impl ConnectionPool {
             policy: Mutex::new(Policy { config, resolve }),
             protocol,
             tls,
-            endpoints: Mutex::new(HashMap::new()),
+            endpoints: RwLock::new(HashMap::new()),
             draining: AtomicBool::new(false),
             h2_changed: Arc::new(tokio::sync::Notify::new()),
             h2_demand: Arc::new(demand::Demand::default()),
@@ -230,7 +255,7 @@ impl ConnectionPool {
     /// a name is looked up — would be read once at creation and then silently
     /// ignored for as long as the process ran.
     pub fn adopt(&self, config: gatel_plan::Pool, resolve: gatel_plan::Resolve) {
-        let endpoints = self.endpoints.lock().unwrap_or_else(|p| p.into_inner());
+        let endpoints = self.endpoints.read().unwrap_or_else(|p| p.into_inner());
         *self.policy.lock().unwrap_or_else(|p| p.into_inner()) = Policy { config, resolve };
         for slot in endpoints.values() {
             {
@@ -256,7 +281,15 @@ impl ConnectionPool {
     }
 
     fn slot(&self, endpoint: &Endpoint) -> Arc<EndpointPool> {
-        let mut endpoints = self.endpoints.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = self
+            .endpoints
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(endpoint.id.as_str())
+        {
+            return Arc::clone(existing);
+        }
+        let mut endpoints = self.endpoints.write().unwrap_or_else(|p| p.into_inner());
         let config = self.policy().config;
         Arc::clone(endpoints.entry(endpoint.id.clone()).or_insert_with(|| {
             Arc::new(EndpointPool {
@@ -284,9 +317,9 @@ impl ConnectionPool {
         let config = slot.admission.policy().config;
 
         let waiting = slot.waiting.fetch_add(1, Ordering::Relaxed) + 1;
-        let _waiting_guard = WaitingGuard {
+        let mut waiting_guard = WaitingGuard {
             slot: Arc::clone(&slot),
-            multiplex: self.protocol == UpstreamProtocol::Http2,
+            multiplex_waited: false,
         };
         if waiting > config.max_waiters as u64 {
             return Err(CheckoutError::QueueFull {
@@ -296,7 +329,9 @@ impl ConnectionPool {
         }
 
         if self.protocol == UpstreamProtocol::Http2 {
-            return self.checkout_h2(endpoint, slot, timeouts).await;
+            return self
+                .checkout_h2(endpoint, slot, &mut waiting_guard, timeouts)
+                .await;
         }
 
         let permit = match tokio::time::timeout(timeouts.queue, slot.admission.acquire()).await {
@@ -304,19 +339,22 @@ impl ConnectionPool {
             Ok(Err(_)) => return Err(CheckoutError::Draining),
             Err(_) => return Err(CheckoutError::QueueTimeout(timeouts.queue)),
         };
-        drop(_waiting_guard);
+        drop(waiting_guard);
         let config = slot.admission.policy().config;
 
         // Drop stale idle connections rather than sending a request into a
         // socket the backend has already closed.
         let connect_started = tokio::time::Instant::now();
         loop {
-            let candidate = {
+            let (candidate, evicted) = {
+                let now = Instant::now();
                 let mut idle = slot.idle.lock().unwrap_or_else(|p| p.into_inner());
-                idle.pop_front()
+                let evicted = slot.prune_idle(&mut idle, &config, now);
+                (idle.pop_front(), evicted)
             };
+            drop(evicted);
             match candidate {
-                Some(mut entry) if entry.is_usable(&config, Instant::now()) => {
+                Some(mut entry) => {
                     // A response body can finish before the driver advertises
                     // readiness (or notices a peer close). Validate reuse before
                     // handing out the lease; no request has been dispatched yet.
@@ -346,9 +384,6 @@ impl ConnectionPool {
                         permit,
                     ));
                 }
-                Some(_) => {
-                    slot.counters.discarded.fetch_add(1, Ordering::Relaxed);
-                }
                 None => break,
             }
         }
@@ -365,7 +400,7 @@ impl ConnectionPool {
     }
 
     pub fn stats(&self) -> Vec<PoolStats> {
-        let endpoints = self.endpoints.lock().unwrap_or_else(|p| p.into_inner());
+        let endpoints = self.endpoints.read().unwrap_or_else(|p| p.into_inner());
         let mut stats: Vec<PoolStats> = endpoints
             .iter()
             .map(|(id, slot)| {
@@ -404,7 +439,7 @@ impl ConnectionPool {
     /// In-flight leases are not touched here. They finish, and are then not
     /// parked, because returning one checks the same list.
     pub fn retire(&self, endpoint: &str, keep: &[SocketAddr]) -> usize {
-        let endpoints = self.endpoints.lock().unwrap_or_else(|p| p.into_inner());
+        let endpoints = self.endpoints.read().unwrap_or_else(|p| p.into_inner());
         let Some(slot) = endpoints.get(endpoint) else {
             return 0;
         };
@@ -427,7 +462,7 @@ impl ConnectionPool {
     /// Stop handing out connections and drop every idle one. In-flight leases
     /// finish normally; their connections are simply not returned.
     pub fn drain(&self) {
-        let endpoints = self.endpoints.lock().unwrap_or_else(|p| p.into_inner());
+        let endpoints = self.endpoints.write().unwrap_or_else(|p| p.into_inner());
         self.draining.store(true, Ordering::Release);
         for slot in endpoints.values() {
             slot.h2.drain(slot);
@@ -445,13 +480,13 @@ impl Drop for ConnectionPool {
 
 struct WaitingGuard {
     slot: Arc<EndpointPool>,
-    multiplex: bool,
+    multiplex_waited: bool,
 }
 
 impl Drop for WaitingGuard {
     fn drop(&mut self) {
         self.slot.waiting.fetch_sub(1, Ordering::Relaxed);
-        if self.multiplex {
+        if self.multiplex_waited {
             self.slot.h2.finish_wait(&self.slot);
         }
     }
