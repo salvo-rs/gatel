@@ -36,14 +36,11 @@ pub(crate) fn public_resolved(root: &std::path::Path, resolved: &std::path::Path
 }
 
 pub(crate) fn public_component(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('.') || name.chars().any(char::is_control) {
-        return false;
-    }
     #[cfg(windows)]
     if !windows_component(name) {
         return false;
     }
-    true
+    !name.is_empty() && !name.starts_with('.') && !name.chars().any(char::is_control)
 }
 
 // Reject alternate streams, device aliases and names normalized by Win32.
