@@ -111,12 +111,23 @@ where
     let mut watcher = watcher;
     let mut directories = directories::Directories::default();
     refresh_directories(&app, &mut watcher, &mut directories, &names).await;
+    #[cfg(unix)]
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .expect("SIGHUP is always available");
 
     loop {
-        wait_for_change(&mut receiver).await;
+        #[cfg(unix)]
+        let signalled = wait_for_change_or_hangup(&mut receiver, &mut hangup).await;
+        #[cfg(not(unix))]
+        let signalled = {
+            wait_for_change(&mut receiver).await;
+            false
+        };
 
-        // Drain the rest of the burst before doing any work.
-        tokio::time::sleep(DEBOUNCE).await;
+        if !signalled {
+            // Drain the rest of the file-event burst before doing any work.
+            tokio::time::sleep(DEBOUNCE).await;
+        }
         while receiver.try_recv().is_ok() {}
 
         reload().await?;
@@ -173,6 +184,18 @@ async fn wait_for_change(receiver: &mut tokio::sync::mpsc::Receiver<()>) {
         // event: disable this branch and preserve the fallback deadline.
         Some(()) = receiver.recv() => {},
         _ = tokio::time::sleep(FALLBACK_POLL) => {},
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_change_or_hangup(
+    receiver: &mut tokio::sync::mpsc::Receiver<()>,
+    hangup: &mut tokio::signal::unix::Signal,
+) -> bool {
+    tokio::select! {
+        biased;
+        Some(()) = hangup.recv() => true,
+        () = wait_for_change(receiver) => false,
     }
 }
 

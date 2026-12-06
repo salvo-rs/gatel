@@ -180,3 +180,75 @@ fn rotation_filesystem_errors_are_counted_and_writer_can_recover() {
     sink.write("recover after storage repair");
     eventually(|| !sink.io_failed() && path.with_extension("log.1").is_file());
 }
+
+#[test]
+fn steady_writes_faster_than_flush_interval_still_flush_on_elapsed_deadline() {
+    let directory = directory("steady-flush");
+    let path = directory.join("access.log");
+    let sinks = Sinks::new();
+    let sink = sinks.file(&path, Rotate::NEVER).unwrap();
+    let started = Instant::now();
+    let mut flushed_while_active = false;
+    while started.elapsed() < Duration::from_millis(800) {
+        sink.write("steady-short-line");
+        if !std::fs::read_to_string(&path).unwrap_or_default().is_empty() {
+            flushed_while_active = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        flushed_while_active,
+        "buffered writer must flush on elapsed deadline even when writes arrive faster than FLUSH_AFTER"
+    );
+}
+
+#[test]
+fn rotation_flush_failure_retains_buffered_writer_for_retry() {
+    struct TransientEnospc {
+        fail: Arc<AtomicBool>,
+        disk: Arc<Mutex<Vec<u8>>>,
+    }
+    impl Write for TransientEnospc {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(io::Error::other("simulated disk full"));
+            }
+            self.disk.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(io::Error::other("simulated disk full"));
+            }
+            Ok(())
+        }
+    }
+
+    let fail = Arc::new(AtomicBool::new(false));
+    let disk = Arc::new(Mutex::new(Vec::new()));
+    let mut file = Some(io::BufWriter::with_capacity(
+        64 * 1024,
+        TransientEnospc {
+            fail: fail.clone(),
+            disk: disk.clone(),
+        },
+    ));
+    file.as_mut().unwrap().write_all(b"line-1\nline-2\n").unwrap();
+    assert!(
+        disk.lock().unwrap().is_empty(),
+        "records are still buffered in memory"
+    );
+
+    fail.store(true, Ordering::Relaxed);
+    assert!(flush_and_close_for_rotation(&mut file).is_err());
+    assert!(
+        file.is_some(),
+        "writer must remain held so buffered records are not dropped on failed rotation flush"
+    );
+
+    fail.store(false, Ordering::Relaxed);
+    flush_and_close_for_rotation(&mut file).unwrap();
+    assert!(file.is_none());
+    assert_eq!(&*disk.lock().unwrap(), b"line-1\nline-2\n");
+}

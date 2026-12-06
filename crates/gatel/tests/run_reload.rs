@@ -205,6 +205,18 @@ fn named_source_reload_rejection_recovery_and_process_shutdown() {
         response(address).is_ok_and(|r| r.ends_with("recovered"))
     });
     #[cfg(unix)]
+    {
+        std::fs::write(&routes, config("reloaded-via-sighup")).unwrap();
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(i32::try_from(process.0.id()).unwrap()),
+            nix::sys::signal::Signal::SIGHUP,
+        )
+        .unwrap();
+        wait_until(&mut process, &log, || {
+            response(address).is_ok_and(|r| r.ends_with("reloaded-via-sighup"))
+        });
+    }
+    #[cfg(unix)]
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(i32::try_from(process.0.id()).unwrap()),
         nix::sys::signal::Signal::SIGTERM,

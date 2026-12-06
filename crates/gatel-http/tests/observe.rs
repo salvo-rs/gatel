@@ -372,3 +372,38 @@ site "*" id="all" {{
     let line = read_eventually(&gateway.directory.join("access.log")).await;
     assert!(line.contains(r#""GET /nowhere HTTP/1.1" 404"#), "{line}");
 }
+
+#[tokio::test]
+async fn request_id_appears_in_the_access_log_line() {
+    let gateway = Gateway::new("access-log-request-id");
+    let port = free_port();
+    gateway
+        .apply(&format!(
+            r#"
+global {{ http "127.0.0.1:{port}" }}
+site "*" id="all" {{
+    request-id
+    access-log format="json" output="file:access.log"
+    route "/hello" id="hello" {{ respond "hi\n" }}
+}}
+"#
+        ))
+        .await;
+
+    let response = get(gateway.address(), "/hello").await;
+    let id = response
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-request-id").then_some(value.trim())
+        })
+        .expect("response carries x-request-id")
+        .to_string();
+
+    let line = read_eventually(&gateway.directory.join("access.log")).await;
+    assert!(
+        line.contains(&format!(r#""request_id":"{id}""#)),
+        "access log must include the request id `{id}`, got: {line}"
+    );
+    gateway.stop().await;
+}

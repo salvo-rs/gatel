@@ -173,7 +173,7 @@ impl Sinks {
             spawn(
                 name,
                 Destination::File {
-                    file: Some(file),
+                    file: Some(io::BufWriter::with_capacity(64 * 1024, file)),
                     path,
                     written,
                     kept: rotate.keep,
@@ -287,7 +287,7 @@ impl crate::health::LogStatus for Sinks {
 enum Destination {
     Stderr,
     File {
-        file: Option<File>,
+        file: Option<io::BufWriter<File>>,
         path: PathBuf,
         written: u64,
         kept: usize,
@@ -321,7 +321,7 @@ impl Destination {
                         .metadata()
                         .map_err(|error| (Operation::Write, error))?
                         .len();
-                    *file = Some(reopened);
+                    *file = Some(io::BufWriter::with_capacity(64 * 1024, reopened));
                 }
                 file.as_mut()
                     .unwrap()
@@ -329,8 +329,9 @@ impl Destination {
                     .map_err(|error| (Operation::Write, error))?;
                 *written = written.saturating_add(line.len() as u64);
                 if rotate.size > 0 && *written >= rotate.size {
-                    file.take();
-                    *file = Some(roll(path, rotate, *kept).map_err(|error| (Operation::Rotate, error))?);
+                    flush_and_close_for_rotation(file).map_err(|error| (Operation::Write, error))?;
+                    let next = roll(path, rotate, *kept).map_err(|error| (Operation::Rotate, error))?;
+                    *file = Some(io::BufWriter::with_capacity(64 * 1024, next));
                     *written = 0;
                     *kept = rotate.keep;
                 }
@@ -360,6 +361,14 @@ impl Destination {
             Self::Injected { writer, .. } => writer.flush(),
         }
     }
+}
+
+fn flush_and_close_for_rotation<W: Write>(file: &mut Option<io::BufWriter<W>>) -> io::Result<()> {
+    if let Some(buffered) = file.as_mut() {
+        buffered.flush()?;
+    }
+    let _closed = file.take();
+    Ok(())
 }
 
 fn label(path: &Path) -> String {
@@ -440,8 +449,13 @@ fn spawn(name: &str, destination: Destination, initial: Rotate) -> Sink {
             let _completed = Completed(finished);
             let mut destination = destination;
             let mut last_report = None;
+            let mut dirty_since: Option<Instant> = None;
             loop {
-                let (operation, result, stop) = match receiver.recv_timeout(FLUSH_AFTER) {
+                let wait = match dirty_since {
+                    Some(since) => FLUSH_AFTER.saturating_sub(since.elapsed()),
+                    None => FLUSH_AFTER,
+                };
+                let (operation, result, stop) = match receiver.recv_timeout(wait) {
                     Ok(line) => {
                         let rotate = *worker_policy.lock().unwrap_or_else(|p| p.into_inner());
                         // The policy lock is never held across disk I/O.
@@ -450,13 +464,22 @@ fn spawn(name: &str, destination: Destination, initial: Rotate) -> Sink {
                             Ok(()) => {
                                 worker_io.success(Operation::Write);
                                 worker_io.success(Operation::Rotate);
-                                continue;
+                                let since = *dirty_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= FLUSH_AFTER {
+                                    (Operation::Flush, destination.flush(), false)
+                                } else {
+                                    continue;
+                                }
                             }
                             Err((Operation::Rotate, error)) => {
                                 worker_io.success(Operation::Write);
+                                dirty_since = None;
                                 (Operation::Rotate, Err(error), false)
                             }
-                            Err((operation, error)) => (operation, Err(error), false),
+                            Err((operation, error)) => {
+                                dirty_since.get_or_insert_with(Instant::now);
+                                (operation, Err(error), false)
+                            }
                         }
                     }
                     Err(error) => (
@@ -466,8 +489,16 @@ fn spawn(name: &str, destination: Destination, initial: Rotate) -> Sink {
                     ),
                 };
                 match result {
-                    Ok(()) => worker_io.success(operation),
+                    Ok(()) => {
+                        if matches!(operation, Operation::Flush) {
+                            dirty_since = None;
+                        }
+                        worker_io.success(operation);
+                    }
                     Err(error) => {
+                        if matches!(operation, Operation::Flush) {
+                            dirty_since = Some(Instant::now());
+                        }
                         worker_io.error(operation);
                         if last_report.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(30)) {
                             // Independent diagnostic stream, never enqueue into the

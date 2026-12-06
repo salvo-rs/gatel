@@ -229,6 +229,7 @@ impl Handler for AccessLogHandler {
                 outcome: Outcome::Completed,
                 site: depot.get::<String>("gatel.site").cloned().unwrap_or_default(),
                 route: depot.get::<String>("gatel.route").cloned().unwrap_or_default(),
+                request_id: depot.get::<String>("gatel.request_id").ok().cloned(),
                 at,
             },
         };
