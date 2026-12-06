@@ -20,37 +20,7 @@ struct Network {
 
 impl Network {
     fn contains(&self, ip: IpAddr) -> bool {
-        fn masked(bytes: &[u8], prefix: u8) -> Vec<u8> {
-            let mut out = bytes.to_vec();
-            let full = (prefix / 8) as usize;
-            for (index, byte) in out.iter_mut().enumerate() {
-                if index < full {
-                    continue;
-                }
-                if index == full {
-                    let remainder = prefix % 8;
-                    *byte &= if remainder == 0 {
-                        0
-                    } else {
-                        0xffu8 << (8 - remainder)
-                    };
-                } else {
-                    *byte = 0;
-                }
-            }
-            out
-        }
-        match (ip, self.address) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => {
-                masked(&a.octets(), self.prefix) == masked(&b.octets(), self.prefix)
-            }
-            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                masked(&a.octets(), self.prefix) == masked(&b.octets(), self.prefix)
-            }
-            // A v4 rule says nothing about a v6 client, and pretending
-            // otherwise would either allow or deny by accident.
-            _ => false,
-        }
+        gatel_plan::ip_in_network(ip, self.address, self.prefix)
     }
 
     fn describe(&self) -> String {
@@ -299,6 +269,20 @@ mod tests {
             !filter.permits(ip("2001:db8::1")),
             "a v4 rule must not silently admit v6"
         );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_peers_match_ipv4_rules() {
+        let mapped_v4 = filter(Some("10.0.0.0/8"), Some("10.9.0.0/16"));
+        assert!(mapped_v4.permits(ip("::ffff:10.1.2.3")));
+        assert!(!mapped_v4.permits(ip("::ffff:10.9.0.5")));
+
+        let mapped_cidr = filter(Some("0.0.0.0/0"), Some("::ffff:203.0.113.0/120"));
+        assert!(!mapped_cidr.permits(ip("203.0.113.9")));
+        assert!(mapped_cidr.permits(ip("203.0.114.9")));
+
+        let ipv6_only = filter(Some("::/0"), None);
+        assert!(!ipv6_only.permits(ip("203.0.113.9")));
     }
 
     #[test]
