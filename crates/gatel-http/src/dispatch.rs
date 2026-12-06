@@ -238,20 +238,14 @@ fn in_network(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
 /// The host a request is for: the `Host` header, or the authority for
 /// HTTP/2, lowercased and without the port.
 pub fn request_host(request: &Request) -> String {
-    let raw = request
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .or_else(|| request.uri().host())
-        .unwrap_or_default();
-    let without_port = match raw.rsplit_once(':') {
-        // Leave IPv6 literals alone; only a trailing `:port` is stripped.
-        Some((head, tail)) if !head.ends_with(']') && tail.chars().all(|c| c.is_ascii_digit()) => head,
-        _ => raw,
+    let Some(authority) = crate::proxy::validate_request_authority(request).ok().flatten() else {
+        return String::new();
     };
-    without_port
-        .trim()
-        .trim_start_matches('[')
+    let host = authority
+        .parse::<http::uri::Authority>()
+        .map(|parsed| parsed.host().to_string())
+        .unwrap_or(authority);
+    host.trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase()
 }
@@ -295,6 +289,14 @@ impl Handler for Dispatcher {
                 http::HeaderValue::from_static("application/octet-stream"),
             );
             let _ = response.write_body(answer);
+            return;
+        }
+
+        if crate::proxy::validate_request_authority(request).is_err() {
+            self.metrics.unmatched_requests.increment();
+            depot.insert("gatel.generated", true);
+            response.status_code(StatusCode::BAD_REQUEST);
+            let _ = response.write_body("400 invalid or conflicting host authority\n");
             return;
         }
 
