@@ -372,20 +372,29 @@ impl<'a> NodeReader<'a> {
         T::from_value(&property.value, self.diagnostics)
     }
 
-    /// A required child node decoded as `T`.
+    /// A required child node decoded as `T`, rejecting a second declaration.
     pub fn child<T: FromNode>(&mut self, name: &'static str) -> Option<T> {
         self.known_children.insert(name);
-        match self.node.child(name) {
-            Some(child) => T::from_node(child, self.diagnostics),
-            None => {
-                self.diagnostics.push(crate::diagnostic::Diagnostic::error(
-                    Code::MissingField,
-                    self.node.origin.field(name),
-                    format!("`{}` requires a `{name}` child node", self.node.name),
-                ));
-                None
-            }
+        let mut matching = self.node.children_named(name);
+        let Some(first) = matching.next() else {
+            self.diagnostics.push(crate::diagnostic::Diagnostic::error(
+                Code::MissingField,
+                self.node.origin.field(name),
+                format!("`{}` requires a `{name}` child node", self.node.name),
+            ));
+            return None;
+        };
+        if let Some(second) = matching.next() {
+            self.diagnostics.push(
+                crate::diagnostic::Diagnostic::error(
+                    Code::Duplicate,
+                    second.origin.clone(),
+                    format!("`{name}` may only be declared once in `{}`", self.node.name),
+                )
+                .with_related("first declared here", first.origin.clone()),
+            );
         }
+        T::from_node(first, self.diagnostics)
     }
 
     /// An optional child node, rejecting a second declaration.
@@ -421,6 +430,17 @@ impl<'a> NodeReader<'a> {
         self.consumed_children = true;
     }
 
+    /// Return every child node not already claimed by `child` / `opt_child` / `children`.
+    pub fn rest_children(&mut self) -> Vec<Node> {
+        self.consumed_children = true;
+        self.node
+            .children
+            .iter()
+            .filter(|child| !self.known_children.contains(child.name.as_str()))
+            .cloned()
+            .collect()
+    }
+
     /// Report leftover arguments, properties and children.
     pub fn finish(self) {
         let NodeReader {
@@ -450,8 +470,21 @@ impl<'a> NodeReader<'a> {
         }
         let _ = next_arg;
 
+        let mut seen_props = std::collections::BTreeMap::<&str, crate::Origin>::new();
         for property in &node.props {
             if known_props.contains(property.name.as_str()) {
+                if let Some(first) = seen_props.get(property.name.as_str()) {
+                    diagnostics.push(
+                        crate::diagnostic::Diagnostic::error(
+                            Code::Duplicate,
+                            property.origin.clone(),
+                            format!("duplicate `{}` property on `{}`", property.name, node.name),
+                        )
+                        .with_related("first declared here", first.clone()),
+                    );
+                } else {
+                    seen_props.insert(property.name.as_str(), property.origin.clone());
+                }
                 continue;
             }
             let mut diagnostic = crate::diagnostic::Diagnostic::error(

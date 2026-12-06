@@ -91,6 +91,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     }
 
     let mut reads = Vec::new();
+    let mut deferred_reads = Vec::new();
     let mut builds = Vec::new();
 
     for spec in &specs {
@@ -109,14 +110,13 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             (Source::Child, true) => quote!(__reader.child::<#inner>(#key)),
             (Source::Child, false) => quote!(__reader.opt_child::<#inner>(#key)),
             (Source::Children, _) => quote!(__reader.children::<#inner>(#key)),
-            (Source::RestChildren, _) => {
-                quote!({
-                    __reader.takes_any_children();
-                    __reader.node().children.clone()
-                })
-            }
+            (Source::RestChildren, _) => quote!(__reader.rest_children()),
         };
-        reads.push(quote!(let #binding = #read;));
+        if spec.source == Source::RestChildren {
+            deferred_reads.push(quote!(let #binding = #read;));
+        } else {
+            reads.push(quote!(let #binding = #read;));
+        }
 
         let build = match spec.source {
             Source::Args | Source::Children | Source::RestChildren => quote!(#binding),
@@ -142,6 +142,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 let __errors_before = __diagnostics.error_count();
                 let mut __reader = ::gatel_model::NodeReader::new(__node, __diagnostics);
                 #(#reads)*
+                #(#deferred_reads)*
                 __reader.finish();
                 if __diagnostics.error_count() > __errors_before {
                     return ::core::option::Option::None;

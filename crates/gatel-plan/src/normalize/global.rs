@@ -94,6 +94,10 @@ impl Context<'_> {
             );
         }
 
+        let mut saw_grace_period = false;
+        let mut saw_limits = false;
+        let mut saw_log = false;
+
         for child in &node.children {
             match child.name.as_str() {
                 "blocking" => {
@@ -134,8 +138,17 @@ impl Context<'_> {
                     }
                 }
                 "grace-period" => {
-                    if let Some(duration) = self.single_duration(child) {
-                        global.grace_period = duration;
+                    if saw_grace_period {
+                        self.error(
+                            Code::Duplicate,
+                            &child.origin,
+                            "global grace-period is declared twice",
+                        );
+                    } else {
+                        saw_grace_period = true;
+                        if let Some(decoded) = ReloadDrainNode::from_node(child, self.diagnostics) {
+                            global.grace_period = decoded.grace;
+                        }
                     }
                 }
                 "reload-drain" => {
@@ -171,35 +184,49 @@ impl Context<'_> {
                     }
                 }
                 "limits" => {
-                    if let Some(decoded) = LimitsNode::from_node(child, self.diagnostics) {
-                        let base = Limits::default();
-                        global.limits = Limits {
-                            max_header: decoded.header.unwrap_or(base.max_header),
-                            max_body: decoded.body.unwrap_or(base.max_body),
-                            handshake_timeout: decoded.handshake_timeout.unwrap_or(base.handshake_timeout),
-                            idle_timeout: decoded.idle.unwrap_or(base.idle_timeout),
-                            max_connections: decoded.connections.unwrap_or(base.max_connections),
-                        };
+                    if saw_limits {
+                        self.error(Code::Duplicate, &child.origin, "global limits is declared twice");
+                    } else {
+                        saw_limits = true;
+                        if let Some(decoded) = LimitsNode::from_node(child, self.diagnostics) {
+                            let base = Limits::default();
+                            global.limits = Limits {
+                                max_header: decoded.header.unwrap_or(base.max_header),
+                                max_body: decoded.body.unwrap_or(base.max_body),
+                                handshake_timeout: decoded
+                                    .handshake_timeout
+                                    .unwrap_or(base.handshake_timeout),
+                                idle_timeout: decoded.idle.unwrap_or(base.idle_timeout),
+                                max_connections: decoded.connections.unwrap_or(base.max_connections),
+                            };
+                        }
                     }
                 }
                 "log" => {
-                    if let Some(decoded) = LogNode::from_node(child, self.diagnostics) {
-                        if !["text", "json", "clf"].contains(&decoded.format.as_str()) {
-                            self.error(
-                                Code::InvalidValue,
-                                &child.origin,
-                                format!("unknown log format `{}`; use text, json or clf", decoded.format),
-                            );
+                    if saw_log {
+                        self.error(Code::Duplicate, &child.origin, "global log is declared twice");
+                    } else {
+                        saw_log = true;
+                        if let Some(decoded) = LogNode::from_node(child, self.diagnostics) {
+                            if !["text", "json", "clf"].contains(&decoded.format.as_str()) {
+                                self.error(
+                                    Code::InvalidValue,
+                                    &child.origin,
+                                    format!("unknown log format `{}`; use text, json or clf", decoded.format),
+                                );
+                            }
+                            global.log = Log {
+                                level: decoded.level,
+                                format: decoded.format,
+                            };
                         }
-                        global.log = Log {
-                            level: decoded.level,
-                            format: decoded.format,
-                        };
                     }
                 }
                 "admin" => self.admin(child),
                 "acme" => {
-                    if let Some(acme) = self.acme(child) {
+                    if global.acme.is_some() {
+                        self.error(Code::Duplicate, &child.origin, "global acme is declared twice");
+                    } else if let Some(acme) = self.acme(child) {
                         global.acme = Some(acme);
                     }
                 }
@@ -399,18 +426,6 @@ impl Context<'_> {
                 .error(Code::InvalidSecret, property.origin.clone(), message);
         }
         Some(())
-    }
-
-    pub(super) fn single_duration(&mut self, node: &Node) -> Option<Duration> {
-        let value = node.args.first()?;
-        let text = value.as_str()?;
-        match gatel_model::parse_duration(text) {
-            Ok(duration) => Some(duration),
-            Err(message) => {
-                self.error(Code::InvalidValue, &value.origin, message);
-                None
-            }
-        }
     }
 
     pub(super) fn upstream(&mut self, node: &Node, owner: &SourceId) -> Option<Upstream> {
