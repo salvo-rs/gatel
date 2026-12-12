@@ -66,7 +66,10 @@ impl ClientTls {
             },
         };
 
-        let builder = ClientConfig::builder().with_root_certificates(roots);
+        let builder = ClientConfig::builder_with_provider(crate::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|error| format!("cannot configure upstream TLS: {error}"))?
+            .with_root_certificates(roots);
         let mut config = match (&spec.client_cert, &spec.client_key) {
             (Some(cert), Some(key)) => {
                 let (chain, key) = identity(cert, key, root)?;

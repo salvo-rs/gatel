@@ -25,14 +25,19 @@ async fn tls_backend_with_client(
     client: Option<rustls::pki_types::CertificateDer<'static>>,
 ) -> (std::net::SocketAddr, String, Backend) {
     let certificate = rcgen::generate_simple_self_signed(vec!["api.internal".into()]).unwrap();
-    let builder = rustls::ServerConfig::builder();
+    let builder = rustls::ServerConfig::builder_with_provider(gatel_tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap();
     let builder = if let Some(client) = &client {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(client.clone()).unwrap();
         builder.with_client_cert_verifier(
-            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                .build()
-                .unwrap(),
+            rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                gatel_tls::crypto_provider(),
+            )
+            .build()
+            .unwrap(),
         )
     } else {
         builder.with_no_client_auth()

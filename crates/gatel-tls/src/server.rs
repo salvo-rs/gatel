@@ -125,18 +125,22 @@ fn prepare(
     }
 
     let resolver = Arc::new(SniResolver::new(Arc::clone(preparation.store), sites));
-    let builder = ServerConfig::builder();
+    let provider = crate::crypto_provider();
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("cannot configure listener TLS: {error}"))?;
 
     let mut config = match client_auth {
         None => builder.with_no_client_auth().with_cert_resolver(resolver),
         Some((_, ca, required)) => {
             let roots = load_roots(&ca, preparation.root, material)?;
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
             let verifier = if required {
-                WebPkiClientVerifier::builder(Arc::new(roots))
+                verifier
             } else {
                 // Optional still verifies a certificate that is offered; it
                 // only allows a client that offers none.
-                WebPkiClientVerifier::builder(Arc::new(roots)).allow_unauthenticated()
+                verifier.allow_unauthenticated()
             }
             .build()
             .map_err(|error| format!("cannot build the client verifier: {error}"))?;

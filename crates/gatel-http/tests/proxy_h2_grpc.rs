@@ -19,7 +19,9 @@ async fn tls_h2_grpc_backend(server_name: &str) -> (SocketAddr, String) {
         generated.cert.der().to_vec(),
     )];
     let key = rustls::pki_types::PrivateKeyDer::try_from(generated.signing_key.serialize_der()).unwrap();
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder_with_provider(gatel_tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .unwrap();

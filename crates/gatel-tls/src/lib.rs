@@ -26,3 +26,15 @@ pub use server::{TlsPreparation, prepare_listener, prepare_listener_observed};
 pub use server_material::ServerMaterial;
 pub use store::{CertificateStore, SniResolver};
 pub use tokio_rustls::TlsAcceptor;
+
+/// Shared by the listener, client verifier and upstream connections.
+pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    use std::sync::{Arc, LazyLock};
+
+    // rustls deprecates ring for lack of post-quantum groups. Gatel's
+    // dependency policy currently permits only ring (see deny.toml).
+    #[allow(deprecated)]
+    static PROVIDER: LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+        LazyLock::new(|| Arc::new(rustls::crypto::ring::default_provider()));
+    Arc::clone(&PROVIDER)
+}

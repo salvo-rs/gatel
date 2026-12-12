@@ -153,7 +153,9 @@ async fn https(gateway: &Gateway, certificate: &gatel_tls::Certificate, body: &s
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.certified.cert[0].clone()).unwrap();
-        let client = rustls::ClientConfig::builder()
+        let client = rustls::ClientConfig::builder_with_provider(gatel_tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));

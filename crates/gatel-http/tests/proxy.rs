@@ -304,7 +304,9 @@ async fn tls_backend(name: &str) -> (std::net::SocketAddr, String) {
         authority.cert.der().to_vec(),
     )];
     let key = rustls::pki_types::PrivateKeyDer::try_from(authority.signing_key.serialize_der()).unwrap();
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder_with_provider(gatel_tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .unwrap();
