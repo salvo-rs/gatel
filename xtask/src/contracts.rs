@@ -91,12 +91,18 @@ fn ci_targets(workflow: &str) -> Result<BTreeSet<String>, String> {
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .ok_or("CI fuzz target matrix must be an inline sequence")?;
-    let names: BTreeSet<_> = list
-        .split(',')
-        .map(|name| name.trim().trim_matches(['\'', '"']).to_string())
-        .collect();
-    if names.is_empty() || names.iter().any(String::is_empty) {
-        return Err("empty CI fuzz target matrix".into());
+    let mut names = BTreeSet::new();
+    for group in list.split(',') {
+        // Each runner receives a space-separated list of independent targets.
+        let group = group.trim().trim_matches(['\'', '"']);
+        for name in group.split(' ') {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(format!("invalid CI fuzz target {name:?}"));
+            }
+            if !names.insert(name.to_string()) {
+                return Err(format!("duplicate CI fuzz target {name}"));
+            }
+        }
     }
     Ok(names)
 }
