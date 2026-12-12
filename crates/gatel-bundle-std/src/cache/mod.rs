@@ -180,24 +180,18 @@ struct CacheHandler {
 
 impl CacheHandler {
     /// What this request would be stored under, before `Vary`.
-    fn key(&self, request: &Request, depot: &Depot) -> store::Key {
+    fn key(&self, request: &Request, depot: &Depot) -> Option<store::Key> {
         let host = crate::authority(request).unwrap_or("");
         let target = request
             .uri()
             .path_and_query()
             .map(|path| path.as_str())
             .unwrap_or("/");
-        let scheme = if depot.get::<bool>("gatel.tls").copied().unwrap_or(false) {
-            "https"
-        } else {
-            "http"
-        };
-        let mut key = store::Key::new(request.method(), scheme, host, target);
-        key.namespace = depot
-            .get::<gatel_plan::ExecutionIdentity>(gatel_plan::ExecutionIdentity::DEPOT_KEY)
-            .map(|identity| identity.0.to_string())
-            .unwrap_or_default();
-        key
+        let context = gatel_plan::RequestContext::get(depot)?;
+        let matched = context.matched.as_ref()?;
+        let mut key = store::Key::new(request.method(), context.scheme(), host, target);
+        key.namespace = matched.execution.0.to_string();
+        Some(key)
     }
 
     /// Replay a stored response.
@@ -238,10 +232,7 @@ impl Handler for CacheHandler {
         ctrl: &mut FlowCtrl,
     ) {
         let only_if_cached = policy::only_if_cached(request);
-        if depot
-            .get::<gatel_plan::ExecutionIdentity>(gatel_plan::ExecutionIdentity::DEPOT_KEY)
-            .is_err()
-        {
+        let Some(key) = self.key(request, depot) else {
             if only_if_cached {
                 cache_only_miss(request, depot, response, ctrl);
             } else {
@@ -249,8 +240,7 @@ impl Handler for CacheHandler {
                 status_header(response, "fwd=uri-miss; detail=missing-execution-identity");
             }
             return;
-        }
-        let key = self.key(request, depot);
+        };
         if let Err(refusal) = policy::request_is_cacheable(request) {
             if only_if_cached {
                 cache_only_miss(request, depot, response, ctrl);

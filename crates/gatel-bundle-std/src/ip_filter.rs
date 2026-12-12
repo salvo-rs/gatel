@@ -154,10 +154,8 @@ impl Handler for IpFilterHandler {
     ) {
         // The dispatcher decided which address to believe. A request with no
         // address at all cannot be checked, so it is refused.
-        let permitted = depot
-            .get::<IpAddr>("gatel.client_ip")
-            .ok()
-            .copied()
+        let permitted = gatel_plan::RequestContext::get(depot)
+            .and_then(|context| context.client_ip)
             .is_some_and(|ip| self.permits(ip));
         if permitted {
             ctrl.call_next(request, depot, response).await;

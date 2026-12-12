@@ -168,7 +168,7 @@ struct ForwardAuthHandler {
 
 impl ForwardAuthHandler {
     /// What the authoriser is told about the request it is deciding.
-    fn question(&self, request: &Request, depot: &Depot) -> Ask {
+    fn question(&self, request: &Request, context: &gatel_plan::RequestContext) -> Ask {
         let mut headers = HeaderMap::new();
         for name in &self.forward {
             for value in request.headers().get_all(name.as_str()) {
@@ -195,15 +195,7 @@ impl ForwardAuthHandler {
                 .map(|value| value.as_str())
                 .unwrap_or("/"),
         );
-        set(
-            &mut headers,
-            "x-forwarded-proto",
-            if depot.get::<bool>("gatel.tls").copied().unwrap_or(false) {
-                "https"
-            } else {
-                "http"
-            },
-        );
+        set(&mut headers, "x-forwarded-proto", context.scheme());
         if let Some(host) = crate::authority(request) {
             set(&mut headers, "x-forwarded-host", host);
             // The authoriser is asked about the site the client named, not
@@ -213,7 +205,8 @@ impl ForwardAuthHandler {
         // Written from what the dispatcher decided, never copied from the
         // client's own header: an authoriser that allowlists addresses must not
         // be handed one the caller chose.
-        if let Ok(ip) = depot.get::<std::net::IpAddr>("gatel.client_ip") {
+        headers.remove("x-forwarded-for");
+        if let Some(ip) = context.client_ip {
             set(&mut headers, "x-forwarded-for", &ip.to_string());
         }
 
@@ -255,7 +248,13 @@ impl Handler for ForwardAuthHandler {
         response: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let ask = self.question(request, depot);
+        let Some(context) = gatel_plan::RequestContext::get(depot) else {
+            crate::generated(depot);
+            response.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            ctrl.skip_rest();
+            return;
+        };
+        let ask = self.question(request, context);
         let answer = match self.upstreams.ask(ask).await {
             Ok(answer) => answer,
             Err(error) => {
@@ -399,10 +398,9 @@ mod tests {
             "x-secret",
             salvo_core::http::HeaderValue::from_static("not yours"),
         );
-        let mut depot = Depot::new();
-        depot.insert("gatel.tls", true);
+        let context = gatel_plan::RequestContext::new(None, true);
 
-        let ask = handler.question(&request, &depot);
+        let ask = handler.question(&request, &context);
         assert_eq!(ask.path, "/verify");
         assert_eq!(ask.method, salvo_core::http::Method::GET);
         assert_eq!(ask.headers["x-forwarded-method"], "DELETE");
@@ -423,11 +421,20 @@ mod tests {
             "x-forwarded-for",
             salvo_core::http::HeaderValue::from_static("10.0.0.9"),
         );
-        let mut depot = Depot::new();
-        depot.insert("gatel.client_ip", std::net::IpAddr::from([203, 0, 113, 7]));
+        let context = gatel_plan::RequestContext::new(Some(std::net::IpAddr::from([203, 0, 113, 7])), false);
 
-        let ask = handler.question(&request, &depot);
+        let ask = handler.question(&request, &context);
         assert_eq!(ask.headers["x-forwarded-for"], "203.0.113.7");
+        assert_eq!(ask.headers["x-forwarded-proto"], "http");
+        let mut handler = handler;
+        handler.forward.push("x-forwarded-for".to_owned());
+        let unknown = gatel_plan::RequestContext::new(None, false);
+        assert!(
+            !handler
+                .question(&request, &unknown)
+                .headers
+                .contains_key("x-forwarded-for")
+        );
     }
 
     #[test]

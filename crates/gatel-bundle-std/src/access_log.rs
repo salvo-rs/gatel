@@ -214,12 +214,14 @@ impl Handler for AccessLogHandler {
 
         ctrl.call_next(request, depot, response).await;
 
+        let context = gatel_plan::RequestContext::get(depot);
+        let matched = context.and_then(|context| context.matched.as_ref());
         let pending = Pending {
             format: self.format,
             sink: Arc::clone(&self.sink),
             started,
             record: Record {
-                client: depot.get::<std::net::IpAddr>("gatel.client_ip").ok().copied(),
+                client: context.and_then(|context| context.client_ip),
                 method,
                 path,
                 version,
@@ -227,8 +229,8 @@ impl Handler for AccessLogHandler {
                 bytes: 0,
                 duration: std::time::Duration::ZERO,
                 outcome: Outcome::Completed,
-                site: depot.get::<String>("gatel.site").cloned().unwrap_or_default(),
-                route: depot.get::<String>("gatel.route").cloned().unwrap_or_default(),
+                site: matched.map(|m| m.site.clone()).unwrap_or_default(),
+                route: matched.and_then(|m| m.route.clone()).unwrap_or_default(),
                 request_id: depot.get::<String>("gatel.request_id").ok().cloned(),
                 at,
             },
