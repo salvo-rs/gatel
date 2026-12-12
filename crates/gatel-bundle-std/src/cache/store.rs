@@ -122,7 +122,59 @@ impl Drop for Retirement<'_> {
 struct Contents {
     held: HashMap<Key, Vec<Held>>,
     vary: HashMap<Key, Vec<String>>,
-    revision: u64,
+    // Only active fills need an identity. Invalidation removes it, so a new
+    // fill for the same URI cannot be mistaken for an older attempt.
+    pending: HashMap<Arc<Resource>, usize>,
+}
+
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct Resource {
+    scheme: String,
+    host: String,
+    target: String,
+}
+
+impl Resource {
+    fn of(key: &Key) -> Self {
+        Self {
+            scheme: key.scheme.clone(),
+            host: key.host.clone(),
+            target: key.target.clone(),
+        }
+    }
+
+    fn matches(&self, key: &Key) -> bool {
+        self.scheme == key.scheme && self.host == key.host && self.target == key.target
+    }
+}
+
+pub(super) struct Revision<'a> {
+    store: &'a Store,
+    resource: Arc<Resource>,
+}
+
+impl Drop for Revision<'_> {
+    fn drop(&mut self) {
+        let mut contents = self.store.contents.lock().unwrap_or_else(|p| p.into_inner());
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            contents.pending.entry(Arc::clone(&self.resource))
+            && Arc::ptr_eq(entry.key(), &self.resource)
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+impl Contents {
+    fn track<'a>(&mut self, store: &'a Store, key: &Key) -> Revision<'a> {
+        let entry = self.pending.entry(Arc::new(Resource::of(key)));
+        let resource = Arc::clone(entry.key());
+        *entry.or_default() += 1;
+        Revision { store, resource }
+    }
 }
 
 /// The shared store, which outlives any generation that uses it.
@@ -183,8 +235,7 @@ impl Store {
             contents.held.remove(&observed.key);
             contents.vary.remove(&observed.key);
         }
-        // Cancel older fills too, using the existing bounded global revision.
-        contents.revision = contents.revision.saturating_add(1);
+        contents.pending.remove(&Resource::of(&observed.key));
     }
 
     pub fn new(max_bytes: u64) -> Self {
@@ -200,9 +251,8 @@ impl Store {
         }
     }
 
-    /// The headers this resource has been seen to vary on, if any response for
-    /// it has been stored.
-    pub fn take_stale(&self, key: &Key, headers: &http::HeaderMap) -> Option<(u64, Entry)> {
+    /// Remove a stale copy and pin its URI identity under the same lock.
+    pub(super) fn take_stale(&self, key: &Key, headers: &http::HeaderMap) -> Option<(Revision<'_>, Entry)> {
         let mut contents = self.contents.lock().unwrap_or_else(|p| p.into_inner());
         let signature = signature(headers, contents.vary.get(key)?);
         let copies = contents.held.get_mut(key)?;
@@ -215,7 +265,7 @@ impl Store {
             contents.held.remove(key);
             contents.vary.remove(key);
         }
-        Some((contents.revision, held.entry))
+        Some((contents.track(self, key), held.entry))
     }
 
     #[cfg(test)]
@@ -305,49 +355,49 @@ impl Store {
     /// Keep a response, replacing any copy with the same signature.
     #[cfg(test)]
     pub fn put(&self, key: Key, signature: String, vary: Vec<String>, entry: Entry) {
-        self.put_if_current(self.revision(), key, signature, vary, entry);
+        self.put_if_current(self.revision(&key), key, signature, vary, entry);
     }
 
-    pub fn revision(&self) -> u64 {
-        self.contents.lock().unwrap_or_else(|p| p.into_inner()).revision
+    pub(super) fn revision(&self, key: &Key) -> Revision<'_> {
+        self.contents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .track(self, key)
     }
 
-    /// Invalidate all method/variant copies of the effective request URI.
-    /// A store-wide revision conservatively cancels other in-flight fills too,
-    /// without an unbounded per-URI tombstone table.
+    /// Invalidate all method and variant copies, including in-flight fills.
     pub fn invalidate(&self, key: &Key) {
         let mut contents = self.contents.lock().unwrap_or_else(|p| p.into_inner());
-        contents.revision = contents.revision.saturating_add(1);
+        let resource = Resource::of(key);
+        contents.pending.remove(&resource);
         let mut freed = 0;
         contents.held.retain(|candidate, copies| {
-            if candidate.scheme == key.scheme && candidate.host == key.host && candidate.target == key.target
-            {
+            if resource.matches(candidate) {
                 freed += copies.iter().map(|copy| copy.weight).sum::<u64>();
                 false
             } else {
                 true
             }
         });
-        contents.vary.retain(|candidate, _| {
-            candidate.scheme != key.scheme || candidate.host != key.host || candidate.target != key.target
-        });
+        contents.vary.retain(|candidate, _| !resource.matches(candidate));
         self.bytes.fetch_sub(freed, Ordering::Relaxed);
     }
 
-    pub fn put_if_current(
+    #[cfg(test)]
+    fn put_if_current(
         &self,
-        revision: u64,
+        revision: Revision<'_>,
         key: Key,
         signature: String,
         vary: Vec<String>,
         entry: Entry,
     ) -> bool {
-        self.put_guarded(revision, key, signature, vary, entry, false)
+        self.put_guarded(&revision, key, signature, vary, entry, false)
     }
 
-    pub fn put_guarded(
+    pub(super) fn put_guarded(
         &self,
-        revision: u64,
+        revision: &Revision<'_>,
         key: Key,
         signature: String,
         vary: Vec<String>,
@@ -362,7 +412,12 @@ impl Store {
         }
 
         let mut contents = self.contents.lock().unwrap_or_else(|p| p.into_inner());
-        if contents.revision != revision || revision == u64::MAX {
+        if !revision.resource.matches(&key)
+            || !contents
+                .pending
+                .get_key_value(&revision.resource)
+                .is_some_and(|(active, _)| Arc::ptr_eq(active, &revision.resource))
+        {
             return false;
         }
         if only_if_absent
@@ -543,7 +598,7 @@ mod tests {
         let observed = store.observe(&key("/a"), &headers);
         // Access changes LRU state, not representation identity.
         assert!(store.get(&key("/a"), "").is_some());
-        let revision = store.revision();
+        let revision = store.revision(&key("/a"));
         drop(store.retire_on_drop(observed));
         assert_eq!(store.len(), 0);
         assert_eq!(store.remembered_resources(), 0);
@@ -553,12 +608,15 @@ mod tests {
         store.put(key("/a"), String::new(), vec![], entry("old", MINUTE));
         let observed = store.observe(&key("/a"), &headers);
         store.put(key("/a"), String::new(), vec![], entry("replacement", MINUTE));
-        let revision = store.revision();
+        let revision = store.revision(&key("/a"));
         let bytes = store.bytes.load(Ordering::Relaxed);
         drop(store.retire_on_drop(observed));
         assert_eq!(store.get(&key("/a"), "").unwrap().body, "replacement");
         assert_eq!(store.bytes.load(Ordering::Relaxed), bytes);
-        assert_eq!(store.revision(), revision);
+        assert!(Arc::ptr_eq(
+            &store.revision(&key("/a")).resource,
+            &revision.resource
+        ));
 
         let vary = vec!["accept-language".to_owned()];
         let mut english = http::HeaderMap::new();
@@ -596,7 +654,7 @@ mod tests {
         assert_eq!(store.held_bytes(), 0);
         store.put(key("/a"), String::new(), Vec::new(), entry("new", MINUTE));
         assert!(!store.put_guarded(
-            revision,
+            &revision,
             key("/a"),
             String::new(),
             Vec::new(),
@@ -606,7 +664,7 @@ mod tests {
         assert_eq!(store.get(&key("/a"), "").unwrap().body, "new");
         store.invalidate(&key("/a"));
         assert!(!store.put_guarded(
-            revision,
+            &revision,
             key("/a"),
             String::new(),
             Vec::new(),
@@ -637,7 +695,7 @@ mod tests {
             ("/vary".to_owned(), String::new(), vec!["x".repeat(2048)]),
         ] {
             assert!(!store.put_if_current(
-                store.revision(),
+                store.revision(&key(&target)),
                 key(&target),
                 signature,
                 vary,
@@ -666,9 +724,60 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_only_cancels_fills_for_the_effective_uri() {
+        let store = Store::new(16_384);
+        let old = store.revision(&key("/a"));
+        let other = store.revision(&key("/b"));
+        let head = Key::new(&http::Method::HEAD, "http", "example.com", "/a");
+        let old_head = store.revision(&head);
+        store.invalidate(&key("/a"));
+        let new = store.revision(&key("/a"));
+        let sibling = store.revision(&head);
+        drop(old_head);
+        drop(sibling);
+        assert!(!store.put_if_current(old, key("/a"), String::new(), vec![], entry("old", MINUTE)));
+        assert!(store.put_if_current(other, key("/b"), String::new(), vec![], entry("other", MINUTE)));
+        assert!(store.put_if_current(new, key("/a"), String::new(), vec![], entry("fresh", MINUTE)));
+        assert!(store.contents.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn a_mixed_batch_only_rejects_the_invalidated_quarter() {
+        let store = Store::new(1_000_000);
+        let pending: Vec<_> = (0..128)
+            .map(|index| {
+                let key = key(&format!("/{index}"));
+                (store.revision(&key), key)
+            })
+            .collect();
+        for (_, key) in pending.iter().step_by(4) {
+            store.invalidate(key);
+        }
+        for (index, (revision, key)) in pending.into_iter().enumerate() {
+            assert_eq!(
+                store.put_if_current(revision, key, String::new(), vec![], entry("body", MINUTE)),
+                index % 4 != 0
+            );
+        }
+        assert_eq!(store.len(), 96);
+        assert!(store.contents.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn cancelled_fills_and_unseen_invalidations_leave_no_uri_records() {
+        let store = Store::new(1024);
+        for index in 0..10_000 {
+            let uri = key(&format!("/{index}"));
+            drop(store.revision(&uri));
+            store.invalidate(&uri);
+        }
+        assert!(store.contents.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
     fn invalidation_removes_all_methods_and_prevents_old_fills_without_tombstones() {
         let store = Store::new(1024);
-        let before = store.revision();
+        let before = store.revision(&key("/a"));
         store.put(key("/a"), String::new(), Vec::new(), entry("get", MINUTE));
         let head = Key::new(&http::Method::HEAD, "http", "example.com", "/a");
         store.put(head.clone(), String::new(), Vec::new(), entry("head", MINUTE));
@@ -688,7 +797,7 @@ mod tests {
             Vec::new(),
             entry("stale", MINUTE)
         ));
-        let empty_revision = store.revision();
+        let empty_revision = store.revision(&key("/not-yet-stored"));
         store.invalidate(&key("/not-yet-stored"));
         assert!(!store.put_if_current(
             empty_revision,
@@ -698,7 +807,7 @@ mod tests {
             entry("stale", MINUTE)
         ));
         assert!(store.put_if_current(
-            store.revision(),
+            store.revision(&key("/a")),
             key("/a"),
             String::new(),
             Vec::new(),
