@@ -38,7 +38,7 @@ pub use gatel_plugin_runtime::{
 };
 pub use generation::{
     Committed, ConfigurationCapture, Conflict, Failure, GenerationStore, Outcome, Preparation,
-    RestoreIntentError, SourceWriteError, SourceWriter, Status, Version,
+    RestoreIntentError, SourceWriteError, SourceWriter, StaleReason, Status, Version,
 };
 pub use matcher::{
     HeaderLookup, HostMatch, MatchContext, Matcher, MethodMatch, PathMatch, ip_in_network, parse_cidr,

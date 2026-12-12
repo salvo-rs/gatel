@@ -31,7 +31,7 @@ impl<R> GenerationStore<R> {
         let (base_generation, previous) = {
             let mut state = self.write();
             if state.sealed {
-                return Ok(Outcome::Stale("configuration publication is sealed".into()));
+                return Ok(Outcome::Stale(super::StaleReason::Sealed));
             }
             if let Some(expected) = expected {
                 let actual = Version {
@@ -51,24 +51,20 @@ impl<R> GenerationStore<R> {
                 .as_ref()
                 .is_some_and(|allowed| snapshot.sources().any(|source| !allowed.contains(&source.source)))
             {
-                return Ok(Outcome::Stale(
-                    "configuration source is not registered by this host".into(),
-                ));
+                return Ok(Outcome::Stale(super::StaleReason::UnregisteredSource));
             }
             let new_sources = snapshot
                 .sources()
                 .filter(|source| state.head.get(&source.source).is_none())
                 .count();
             if state.intent.len().saturating_add(new_sources) > self.source_limit.get() {
-                return Ok(Outcome::Stale("configuration source capacity exhausted".into()));
+                return Ok(Outcome::Stale(super::StaleReason::SourceLimit));
             }
             for source in snapshot.sources() {
                 if state.head.get(&source.source) == Some(source.rev)
                     && state.intent.get(&source.source).map(|source| source.content) != Some(source.content)
                 {
-                    return Ok(Outcome::Stale(
-                        "source content changed without advancing its revision".into(),
-                    ));
+                    return Ok(Outcome::Stale(super::StaleReason::RevisionReused));
                 }
             }
             for source in &observed {

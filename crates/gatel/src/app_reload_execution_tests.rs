@@ -36,7 +36,9 @@ async fn completion_owns_order_and_admission_after_waiter_cancellation() {
         let mut next = Box::pin(app.reload_task(move |_| async move {
             assert!(completed.load(std::sync::atomic::Ordering::Acquire));
             next_entered.send(()).unwrap();
-            Ok::<_, &str>(Outcome::Stale("fixture".into()))
+            Ok::<_, &str>(Outcome::Stale(gatel_plan::StaleReason::Superseded(
+                "fixture".into(),
+            )))
         }));
         assert!(
             next.as_mut()
@@ -60,7 +62,11 @@ async fn completion_error_is_returned_without_reclassifying_as_unapplied() {
     let app = Arc::new(App::new("completion-error-unread.kdl".into()).unwrap());
     let result = app
         .reload_task_finishing(
-            |_| async { Ok::<_, gatel_plan::SourceWriteError>(Outcome::Stale("fixture".into())) },
+            |_| async {
+                Ok::<_, gatel_plan::SourceWriteError>(Outcome::Stale(gatel_plan::StaleReason::Superseded(
+                    "fixture".into(),
+                )))
+            },
             |_, _| async { Err(gatel_plan::SourceWriteError::PersistenceUnknown) },
         )
         .await;
@@ -167,7 +173,9 @@ async fn shutdown_refuses_queued_execution_without_running_its_work() {
             let mut job = Box::pin(app.reload_task_finishing(
                 move |_| async move {
                     entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok::<_, ()>(Outcome::Stale("should not run".into()))
+                    Ok::<_, ()>(Outcome::Stale(gatel_plan::StaleReason::Superseded(
+                        "should not run".into(),
+                    )))
                 },
                 |_, _| async { panic!("rejected admission must not run completion") },
             ));
@@ -189,7 +197,10 @@ async fn shutdown_refuses_queued_execution_without_running_its_work() {
         drop(gate);
         shutdown.await;
         for job in jobs {
-            assert!(matches!(job.await, Ok(Outcome::Stale(reason)) if reason.contains("closed")));
+            assert!(matches!(
+                job.await,
+                Ok(Outcome::Stale(gatel_plan::StaleReason::Closed))
+            ));
         }
         assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(app.reload_slots.available_permits(), MAX_RELOAD_TASKS);

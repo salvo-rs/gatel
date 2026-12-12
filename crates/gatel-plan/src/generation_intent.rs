@@ -19,7 +19,7 @@ impl<R> GenerationStore<R> {
             .unwrap_or_else(|| "configuration observation failed".into());
         let mut state = self.write();
         if state.sealed {
-            return Ok(Outcome::Stale("configuration publication is sealed".into()));
+            return Ok(Outcome::Stale(super::StaleReason::Sealed));
         }
         let actual = Version {
             boot_id: state.boot_id,

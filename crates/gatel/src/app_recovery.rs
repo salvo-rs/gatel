@@ -17,7 +17,7 @@ impl App {
             app.configuration_work(move |app| app.recover_snapshot_if(&expected, &serving, &observed))
                 .await
                 .unwrap_or_else(|| {
-                    let outcome = Outcome::Stale("configuration submissions are closed".into());
+                    let outcome = Outcome::Stale(gatel_plan::StaleReason::Closed);
                     outcome.record(&app.telemetry);
                     Ok(outcome)
                 })

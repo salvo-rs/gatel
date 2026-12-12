@@ -219,7 +219,9 @@ impl App {
                 .await
         };
         result.unwrap_or_else(|_| {
-            let outcome = Outcome::Stale("configuration changed before immutable input submission".into());
+            let outcome = Outcome::Stale(gatel_plan::StaleReason::Superseded(
+                "configuration changed before immutable input submission".into(),
+            ));
             outcome.record(&self.telemetry);
             outcome
         })
@@ -237,7 +239,7 @@ impl App {
             app.configuration_work(move |app| app.attempt_snapshot_if(&expected, &snapshot))
                 .await
                 .unwrap_or_else(|| {
-                    let outcome = Outcome::Stale("configuration submissions are closed".into());
+                    let outcome = Outcome::Stale(gatel_plan::StaleReason::Closed);
                     outcome.record(&app.telemetry);
                     Ok(outcome)
                 })
@@ -276,16 +278,16 @@ impl App {
             Ok(slot) => slot,
             Err(error) => {
                 let reason = match error {
-                    tokio::sync::TryAcquireError::Closed => "configuration submissions are closed",
-                    tokio::sync::TryAcquireError::NoPermits => "configuration reload capacity exhausted",
+                    tokio::sync::TryAcquireError::Closed => gatel_plan::StaleReason::Closed,
+                    tokio::sync::TryAcquireError::NoPermits => gatel_plan::StaleReason::Busy,
                 };
-                let outcome = Outcome::Stale(reason.into());
+                let outcome = Outcome::Stale(reason);
                 outcome.record(&self.telemetry);
                 return Ok(outcome);
             }
         };
         let Some(admission) = self.submissions.enter() else {
-            let outcome = Outcome::Stale("configuration submissions are closed".into());
+            let outcome = Outcome::Stale(gatel_plan::StaleReason::Closed);
             outcome.record(&self.telemetry);
             return Ok(outcome);
         };
@@ -298,7 +300,7 @@ impl App {
             // serialize a publication with its later persistence/receipt work.
             let _execution = app.reload_execution.lock().await;
             if app.store.is_sealed() {
-                let outcome = Outcome::Stale("configuration submissions are closed".into());
+                let outcome = Outcome::Stale(gatel_plan::StaleReason::Closed);
                 outcome.record(&app.telemetry);
                 return Ok(outcome);
             }
@@ -328,7 +330,7 @@ impl App {
     /// Internal prepare/publish stage; reload_task owns activation and ordering.
     async fn attempt_async(self: &Arc<Self>) -> Outcome {
         self.configuration_work(Self::attempt).await.unwrap_or_else(|| {
-            let outcome = Outcome::Stale("configuration submissions are closed".into());
+            let outcome = Outcome::Stale(gatel_plan::StaleReason::Closed);
             outcome.record(&self.telemetry);
             outcome
         })
@@ -367,7 +369,9 @@ impl App {
                     .store
                     .reject_observation_if(&version, diagnostics)
                     .unwrap_or_else(|_| {
-                        Outcome::Stale("configuration changed during failed source observation".into())
+                        Outcome::Stale(gatel_plan::StaleReason::Superseded(
+                            "configuration changed during failed source observation".into(),
+                        ))
                     });
                 outcome.record(&self.telemetry);
                 return outcome;
@@ -381,8 +385,9 @@ impl App {
             snapshot.insert(source.clone());
         }
         self.attempt_snapshot_if(&version, &snapshot).unwrap_or_else(|_| {
-            let outcome =
-                Outcome::Stale("configuration changed during source or resource observation".into());
+            let outcome = Outcome::Stale(gatel_plan::StaleReason::Superseded(
+                "configuration changed during source or resource observation".into(),
+            ));
             outcome.record(&self.telemetry);
             outcome
         })
@@ -398,12 +403,12 @@ impl App {
         snapshot: &Snapshot,
     ) -> Result<Outcome, gatel_plan::Conflict> {
         let Some(_admission) = self.submissions.enter() else {
-            let outcome = Outcome::Stale("configuration submissions are closed".into());
+            let outcome = Outcome::Stale(gatel_plan::StaleReason::Closed);
             outcome.record(&self.telemetry);
             return Ok(outcome);
         };
         if self.store.is_sealed() {
-            let outcome = Outcome::Stale("configuration publication is sealed".into());
+            let outcome = Outcome::Stale(gatel_plan::StaleReason::Sealed);
             outcome.record(&self.telemetry);
             return Ok(outcome);
         }
