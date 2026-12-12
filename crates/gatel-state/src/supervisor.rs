@@ -84,14 +84,14 @@ impl Supervisor {
             &mut resolvers,
             runtimes.iter().filter(|runtime| runtime.spec.has_names()),
             resolve::worker_identity,
-            "resolver_stopped",
+            |id| tracing::debug!(target: "gatel::runtime", event = "resolver_stopped", upstream = id.name()),
             &mut retiring,
         );
         let probe = reconcile_set(
             &mut workers,
             runtimes.iter().filter(|runtime| runtime.spec.health.is_some()),
             worker_identity,
-            "probe_stopped",
+            |id| tracing::debug!(target: "gatel::runtime", event = "probe_stopped", upstream = id.name()),
             &mut retiring,
         );
 
@@ -179,7 +179,7 @@ fn reconcile_set<'a>(
     current: &mut BTreeMap<ResourceId, Worker>,
     wanted: impl Iterator<Item = &'a Arc<UpstreamRuntime>>,
     identity: fn(&UpstreamRuntime) -> Fingerprint,
-    event: &'static str,
+    on_retire: fn(&ResourceId),
     retiring: &mut Vec<Worker>,
 ) -> BTreeMap<&'a ResourceId, (Fingerprint, Arc<UpstreamRuntime>)> {
     let mut start: BTreeMap<_, _> = wanted
@@ -202,7 +202,7 @@ fn reconcile_set<'a>(
         .collect();
     for id in retired {
         if let Some(worker) = current.remove(&id) {
-            tracing::debug!(target: "gatel::runtime", event, upstream = id.name());
+            on_retire(&id);
             retiring.push(worker);
         }
     }
