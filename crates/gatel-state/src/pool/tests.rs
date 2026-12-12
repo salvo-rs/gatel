@@ -765,8 +765,8 @@ async fn a_connection_in_flight_when_its_address_goes_is_not_parked_afterwards()
 async fn lifo_reuse_prunes_expired_tail_connections_during_steady_traffic() {
     use http_body_util::BodyExt as _;
     let config = gatel_plan::Pool {
-        idle_timeout: Duration::from_millis(90),
-        max_lifetime: Duration::from_secs(60),
+        idle_timeout: Duration::from_secs(25),
+        max_lifetime: Duration::from_secs(300),
         ..Default::default()
     };
     let (set, pool) = set(backend().await, config);
@@ -791,10 +791,15 @@ async fn lifo_reuse_prunes_expired_tail_connections_during_steady_traffic() {
     drop(burst);
     assert_eq!(pool.stats()[0].idle, 3);
 
-    // Steady sequential traffic keeps reusing the hot front connection while
-    // allowing the two cold tail connections to age past `idle_timeout` and get pruned.
+    // Age the parked entries instead of racing the scheduler. Each real
+    // check-in resets only the hot connection's idle time. After three
+    // intervals both cold entries should expire, well before max_lifetime.
+    let slot = pool.slot(&endpoint);
     for _ in 0..4 {
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        for entry in slot.idle.lock().unwrap().iter_mut() {
+            entry.opened -= Duration::from_secs(10);
+            entry.returned -= Duration::from_secs(10);
+        }
         let mut lease = pool.checkout(&endpoint, &timeouts).await.unwrap();
         lease
             .send(request())

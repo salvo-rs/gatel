@@ -41,6 +41,15 @@ fn manifest_ci_and_document_inventory_must_agree() {
 }
 
 #[test]
+fn grouped_fuzz_targets_cover_each_binary_once() {
+    let grouped = WORKFLOW.replace("[a, b]", r#"["a b"]"#);
+    assert!(inventories(DOC_INVENTORY, &grouped, &fuzz()).unwrap().is_empty());
+    for invalid in [r#"["a b", b]"#, r#"["a  b"]"#, r#"["a b", ""]"#] {
+        assert!(ci_targets(&WORKFLOW.replace("[a, b]", invalid)).is_err());
+    }
+}
+
+#[test]
 fn incomplete_or_unsupported_inventory_never_succeeds() {
     assert!(inventories(DOC_INVENTORY, WORKFLOW, &json!({})).is_err());
     assert!(ci_targets("jobs:\n  another:\n    target: [a, b]\n").is_err());
