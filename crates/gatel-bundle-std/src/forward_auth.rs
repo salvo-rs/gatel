@@ -205,6 +205,7 @@ impl ForwardAuthHandler {
         // Written from what the dispatcher decided, never copied from the
         // client's own header: an authoriser that allowlists addresses must not
         // be handed one the caller chose.
+        headers.remove("x-forwarded-for");
         if let Some(ip) = context.client_ip {
             set(&mut headers, "x-forwarded-for", &ip.to_string());
         }
@@ -425,6 +426,15 @@ mod tests {
         let ask = handler.question(&request, &context);
         assert_eq!(ask.headers["x-forwarded-for"], "203.0.113.7");
         assert_eq!(ask.headers["x-forwarded-proto"], "http");
+        let mut handler = handler;
+        handler.forward.push("x-forwarded-for".to_owned());
+        let unknown = gatel_plan::RequestContext::new(None, false);
+        assert!(
+            !handler
+                .question(&request, &unknown)
+                .headers
+                .contains_key("x-forwarded-for")
+        );
     }
 
     #[test]

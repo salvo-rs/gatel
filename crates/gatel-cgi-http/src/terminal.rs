@@ -523,6 +523,13 @@ impl Handler for Terminal {
 }
 
 #[cfg(test)]
+fn plaintext_depot() -> Depot {
+    let mut depot = Depot::new();
+    gatel_plugin_runtime::RequestContext::new(None, false).install(&mut depot);
+    depot
+}
+
+#[cfg(test)]
 #[path = "output_tests.rs"]
 mod output_tests;
 

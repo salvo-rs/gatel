@@ -466,7 +466,9 @@ mod tests {
             ("other.test", "/hit", None),
         ] {
             let mut req = request(host, "GET", path);
-            let client_ip = dispatcher.client_ip(&req);
+            let peer = "198.51.100.5:1234".parse::<std::net::SocketAddr>().unwrap();
+            *req.remote_addr_mut() = peer.into();
+            let client_ip = Some(peer.ip());
             dispatcher
                 .handle(
                     &mut req,
