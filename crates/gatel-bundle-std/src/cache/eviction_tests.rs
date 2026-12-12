@@ -83,3 +83,21 @@ fn concurrent_hits_remain_coherent_during_large_insertions() {
     assert!(cache.held_bytes() <= cache.max_bytes);
     assert_eq!(cache.len(), cache.remembered_resources());
 }
+
+#[test]
+fn weighted_cutoff_matches_sorted_lru_for_every_budget() {
+    for count in 1..=32u64 {
+        let input: Vec<_> = (0..count)
+            .map(|index| ((index * 13) % 37, 1 + (index * 17) % 23))
+            .collect();
+        let mut ordered = input.clone();
+        ordered.sort_unstable();
+        let mut consumed = 0;
+        for (tick, weight) in ordered {
+            for excess in consumed + 1..=consumed + weight {
+                assert_eq!(eviction_cutoff(&mut input.clone(), excess), tick);
+            }
+            consumed += weight;
+        }
+    }
+}
