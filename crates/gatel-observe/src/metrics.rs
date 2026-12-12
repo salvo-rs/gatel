@@ -68,17 +68,23 @@ pub enum Reload {
     NoOp,
     Rejected,
     PrepareFailed,
-    Stale,
+    Busy,
+    Superseded,
+    InvalidSource,
+    Closed,
 }
 
 impl Reload {
-    pub const ALL: [Reload; 6] = [
+    pub const ALL: [Reload; 9] = [
         Reload::Started,
         Reload::Reloaded,
         Reload::NoOp,
         Reload::Rejected,
         Reload::PrepareFailed,
-        Reload::Stale,
+        Reload::Busy,
+        Reload::Superseded,
+        Reload::InvalidSource,
+        Reload::Closed,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -88,7 +94,10 @@ impl Reload {
             Reload::NoOp => "no_op",
             Reload::Rejected => "rejected",
             Reload::PrepareFailed => "prepare_failed",
-            Reload::Stale => "stale",
+            Reload::Busy => "busy",
+            Reload::Superseded => "superseded",
+            Reload::InvalidSource => "invalid_source",
+            Reload::Closed => "closed",
         }
     }
 }

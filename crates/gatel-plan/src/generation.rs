@@ -73,6 +73,52 @@ impl<R> std::fmt::Debug for Committed<R> {
     }
 }
 
+/// Why a candidate could not publish. Retry only Busy with backoff.
+/// Superseded needs a fresh observation. Source errors require a corrected
+/// producer or host limit, and shutdown requires a new host lifetime.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StaleReason {
+    Busy,
+    Superseded(String),
+    UnregisteredSource,
+    SourceLimit,
+    RevisionReused,
+    Closed,
+    Sealed,
+}
+
+impl StaleReason {
+    /// Bounded metric category. Diagnostic details must stay out of labels.
+    pub fn category(&self) -> gatel_observe::Reload {
+        use gatel_observe::Reload;
+        match self {
+            Self::Busy => Reload::Busy,
+            Self::Superseded(_) => Reload::Superseded,
+            Self::UnregisteredSource | Self::SourceLimit | Self::RevisionReused => Reload::InvalidSource,
+            Self::Closed | Self::Sealed => Reload::Closed,
+        }
+    }
+
+    /// Whether submitting the same candidate again can succeed.
+    pub fn can_retry(&self) -> bool {
+        matches!(self, Self::Busy)
+    }
+}
+
+impl std::fmt::Display for StaleReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "configuration reload capacity exhausted",
+            Self::Superseded(detail) => detail,
+            Self::UnregisteredSource => "configuration source is not registered by this host",
+            Self::SourceLimit => "configuration source capacity exhausted",
+            Self::RevisionReused => "source content changed without advancing its revision",
+            Self::Closed => "configuration submissions are closed",
+            Self::Sealed => "configuration publication is sealed",
+        })
+    }
+}
+
 /// What one attempt did.
 #[derive(Debug)]
 pub enum Outcome {
@@ -91,13 +137,9 @@ pub enum Outcome {
     /// Preparing resources failed — a port in use, a certificate that will not
     /// load. Nothing was published; the previous generation still serves.
     PrepareFailed(String),
-    /// The observation cannot publish: it was overtaken, reused a revision
-    /// with changed content, is unregistered, exceeds source capacity, or the
-    /// host has permanently sealed publication for shutdown.
-    /// Observe current intent again; identity/capacity violations require fixing
-    /// the producer or host limits, not retrying the same candidate in a loop.
-    /// A sealed store cannot resume publication; create a new host lifetime.
-    Stale(String),
+    /// Admission or publication was refused. Check [`StaleReason::can_retry`]
+    /// before submitting the same candidate again.
+    Stale(StaleReason),
 }
 
 impl Outcome {
@@ -129,7 +171,7 @@ impl Outcome {
             Outcome::NoOp { .. } => gatel_observe::Reload::NoOp,
             Outcome::Rejected(_) => gatel_observe::Reload::Rejected,
             Outcome::PrepareFailed(_) => gatel_observe::Reload::PrepareFailed,
-            Outcome::Stale(_) => gatel_observe::Reload::Stale,
+            Outcome::Stale(reason) => reason.category(),
         });
         if let Some(generation) = self.generation() {
             telemetry.metrics.process.generation.observe(generation.number());
@@ -248,16 +290,16 @@ struct State<R> {
 impl<R> State<R> {
     fn validate_candidate(&self, expected: &RevVector, base: Generation) -> Result<(), Outcome> {
         if self.sealed {
-            return Err(Outcome::Stale("configuration publication is sealed".into()));
+            return Err(Outcome::Stale(StaleReason::Sealed));
         }
         if self.head != *expected {
             return Err(Outcome::Stale(stale_reason(expected, &self.head)));
         }
         if self.generation != base {
-            return Err(Outcome::Stale(format!(
+            return Err(Outcome::Stale(StaleReason::Superseded(format!(
                 "generation moved from {base} to {} while preparing",
                 self.generation
-            )));
+            ))));
         }
         Ok(())
     }
@@ -593,10 +635,34 @@ impl<R> GenerationStore<R> {
     }
 }
 
-fn stale_reason(expected: &RevVector, actual: &RevVector) -> String {
-    expected
-        .first_difference(actual)
-        .unwrap_or_else(|| "a source was observed again while preparing".to_string())
+#[test]
+fn only_overload_allows_retrying_the_same_input() {
+    use gatel_observe::Reload;
+    let cases = [
+        (StaleReason::Busy, Reload::Busy),
+        (
+            StaleReason::Superseded("/private/config.kdl".into()),
+            Reload::Superseded,
+        ),
+        (StaleReason::Closed, Reload::Closed),
+        (StaleReason::Sealed, Reload::Closed),
+        (StaleReason::SourceLimit, Reload::InvalidSource),
+        (StaleReason::UnregisteredSource, Reload::InvalidSource),
+        (StaleReason::RevisionReused, Reload::InvalidSource),
+    ];
+    for (reason, category) in cases {
+        assert_eq!(reason.can_retry(), category == Reload::Busy);
+        assert_eq!(reason.category(), category);
+        assert!(!category.as_str().contains('/'));
+    }
+}
+
+fn stale_reason(expected: &RevVector, actual: &RevVector) -> StaleReason {
+    StaleReason::Superseded(
+        expected
+            .first_difference(actual)
+            .unwrap_or_else(|| "a source was observed again while preparing".to_string()),
+    )
 }
 
 #[cfg(test)]
