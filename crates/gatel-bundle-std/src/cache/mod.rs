@@ -304,11 +304,11 @@ impl Handler for CacheHandler {
             cache_only_miss(request, depot, response, ctrl);
             return;
         }
-        let revision = stale
-            .as_ref()
-            .map(|(revision, ..)| *revision)
-            .unwrap_or_else(|| self.store.revision());
-        if let Some((_, _, validator)) = &stale {
+        let (revision, stale) = match stale {
+            Some((revision, entry, validator)) => (revision, Some((entry, validator))),
+            None => (self.store.revision(&key), None),
+        };
+        if let Some((_, validator)) = &stale {
             request
                 .headers_mut()
                 .insert(validator.header(), validator.value());
@@ -323,7 +323,7 @@ impl Handler for CacheHandler {
         let _retirement = (response.status_code.unwrap_or(StatusCode::OK) == StatusCode::OK)
             .then(|| self.store.retire_on_drop(observed));
         let revalidated = stale.is_some() && response.status_code == Some(StatusCode::NOT_MODIFIED);
-        if let Some((_, entry, validator)) = &stale {
+        if let Some((entry, validator)) = &stale {
             request.headers_mut().remove(validator.header());
             if response.status_code == Some(StatusCode::NOT_MODIFIED)
                 && revalidate::merge(entry, validator, response).is_err()
@@ -403,7 +403,7 @@ impl Handler for CacheHandler {
         let vary = policy::vary_on(response);
         let signature = store::signature(request.headers(), &vary);
         let stored = self.store.put_guarded(
-            revision,
+            &revision,
             key,
             signature,
             vary,
