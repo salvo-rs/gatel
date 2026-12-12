@@ -124,11 +124,18 @@ impl HeaderLookup for SalvoHeaders<'_> {
     }
 
     fn cookie(&self, name: &str) -> Option<&str> {
-        let header = self.get("cookie")?;
-        header.split(';').find_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
-            (key.trim() == name).then_some(value.trim())
-        })
+        // A client may split the cookie list across fields. As with a
+        // single field, the first pair with the requested name wins.
+        self.0
+            .headers()
+            .get_all("cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|field| field.split(';'))
+            .find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                (key.trim() == name).then_some(value.trim())
+            })
     }
 }
 
@@ -564,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn cookies_are_read_out_of_the_cookie_header() {
+    fn cookie_matches_are_independent_of_field_boundaries() {
         let dispatcher = dispatcher(vec![site(
             "*",
             vec![route(
@@ -577,11 +584,34 @@ mod tests {
                 }],
             )],
         )]);
+        for fields in [
+            &["a=1; flight=beta; b=2"][..],
+            &["a=1", "flight=beta; b=2"],
+            &["a=1", "flight=beta", "flight=other"],
+        ] {
+            let mut request = request("h", "GET", "/");
+            for field in fields {
+                request
+                    .headers_mut()
+                    .append("cookie", HeaderValue::from_static(field));
+            }
+            assert!(dispatcher.resolve(&request).is_ok(), "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn empty_cookie_values_are_distinct_from_missing_cookies() {
         let mut request = request("h", "GET", "/");
         request
             .headers_mut()
-            .insert("cookie", HeaderValue::from_static("a=1; flight=beta; b=2"));
-        assert!(dispatcher.resolve(&request).is_ok());
+            .append("cookie", HeaderValue::from_static("empty="));
+        request
+            .headers_mut()
+            .append("cookie", HeaderValue::from_static("empty=second; token=x=y"));
+        let headers = SalvoHeaders(&request);
+        assert_eq!(headers.cookie("empty"), Some(""));
+        assert_eq!(headers.cookie("token"), Some("x=y"));
+        assert_eq!(headers.cookie("missing"), None);
     }
 
     #[test]
