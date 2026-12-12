@@ -64,6 +64,12 @@ allow = [
 name = "ring"
 allow = ["ISC", "MIT", "OpenSSL"]
 
+[[licenses.exceptions]]
+# notify 9 uses xxHash for content comparisons in its polling backend.
+name = "xxhash-rust"
+version = "=0.8.21"
+allow = ["BSL-1.0"]
+
 [bans]
 # Two versions of one crate in a binary is usually somebody's transitive
 # dependency drifting, and it is worth seeing rather than absorbing.

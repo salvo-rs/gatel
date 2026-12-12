@@ -70,7 +70,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto"] }
 kdl = "6"
-notify = "8"
+notify = "9"
 pin-project-lite = "0.2"
 proc-macro2 = "1"
 quote = "1"
