@@ -9,7 +9,7 @@
 //! file, or changing a header somewhere else, would otherwise send every
 //! request to the origin at once.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -408,55 +408,38 @@ impl Store {
 
     /// Throw away least-recently-used copies until the budget is met.
     ///
-    /// Collect candidates once, then remove the oldest sufficient set in one
-    /// pass per resource. Re-scanning for each victim made one large insertion
-    /// quadratic, including when many `Vary` copies shared a base key. The
-    /// temporary ordering exists only while over budget, so ordinary hits and
-    /// writes do not maintain a second, potentially stale identity index.
+    /// Clock ticks identify copies across all resources and variants. Find
+    /// the last tick to discard, then remove that prefix without cloning keys,
+    /// signatures or maintaining a second index on ordinary hits.
     fn evict_down_to_budget(&self, contents: &mut Contents) {
         let excess = self.bytes.load(Ordering::Relaxed).saturating_sub(self.max_bytes);
         if excess == 0 {
             return;
         }
         let Contents { held, vary, .. } = contents;
-        let victims = {
-            let mut candidates: Vec<_> = held
-                .iter()
-                .flat_map(|(key, copies)| copies.iter().map(move |copy| (key, copy)))
-                .collect();
-            candidates.sort_unstable_by_key(|(_, copy)| copy.used);
-            let mut victims: HashMap<Key, HashSet<String>> = HashMap::new();
-            let mut selected = 0u64;
-            for (key, copy) in candidates {
-                victims
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(copy.signature.clone());
-                selected = selected.saturating_add(copy.weight);
-                if selected >= excess {
-                    break;
-                }
-            }
-            victims
-        };
+        let mut candidates: Vec<_> = held
+            .values()
+            .flatten()
+            .map(|copy| (copy.used, copy.weight))
+            .collect();
+        let cutoff = eviction_cutoff(&mut candidates, excess);
         let mut freed = 0u64;
         let mut removed = 0u64;
-        for (key, signatures) in victims {
-            if let Some(copies) = held.get_mut(&key) {
-                copies.retain(|copy| {
-                    if !signatures.contains(&copy.signature) {
-                        return true;
-                    }
-                    freed += copy.weight;
-                    removed += 1;
-                    false
-                });
-                if copies.is_empty() {
-                    held.remove(&key);
-                    vary.remove(&key);
+        held.retain(|key, copies| {
+            copies.retain(|copy| {
+                if copy.used > cutoff {
+                    return true;
                 }
+                freed += copy.weight;
+                removed += 1;
+                false
+            });
+            if copies.is_empty() {
+                vary.remove(key);
+                return false;
             }
-        }
+            true
+        });
         self.bytes.fetch_sub(freed, Ordering::Relaxed);
         self.evictions.fetch_add(removed, Ordering::Relaxed);
     }
@@ -485,6 +468,25 @@ impl Store {
     /// bound, so it is the one thing that needs watching.
     pub fn remembered_resources(&self) -> usize {
         self.contents.lock().unwrap_or_else(|p| p.into_inner()).vary.len()
+    }
+}
+
+/// Find the oldest prefix covering the excess bytes. Each partition halves
+/// the remaining search space, so selection takes linear time in total.
+/// Caller holds the contents lock and 0 < excess <= total weight.
+fn eviction_cutoff(mut candidates: &mut [(u64, u64)], mut excess: u64) -> u64 {
+    loop {
+        let median = candidates.len() / 2;
+        let (older, pivot, newer) = candidates.select_nth_unstable_by_key(median, |&(tick, _)| tick);
+        let before: u64 = older.iter().map(|&(_, weight)| weight).sum();
+        if before >= excess {
+            candidates = older;
+        } else if before + pivot.1 >= excess {
+            return pivot.0;
+        } else {
+            excess -= before + pivot.1;
+            candidates = newer;
+        }
     }
 }
 
