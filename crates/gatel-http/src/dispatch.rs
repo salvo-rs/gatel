@@ -260,24 +260,19 @@ pub fn write_not_found(response: &mut Response, reason: NoRoute) {
     });
 }
 
-#[async_trait]
-impl Handler for Dispatcher {
-    async fn handle(
+struct Selected {
+    chain: Vec<Arc<dyn Handler>>,
+    measure: Option<crate::measure::Measure>,
+}
+
+impl Dispatcher {
+    fn select_chain(
         &self,
         request: &mut Request,
         depot: &mut Depot,
         response: &mut Response,
-        _ctrl: &mut FlowCtrl,
-    ) {
-        // The canonical client address is decided once, here, where the
-        // trusted-proxy policy lives. Everything downstream reads it rather
-        // than looking at headers again.
-        let client_ip = self.client_ip(request);
-        if let Some(client_ip) = client_ip {
-            depot.insert("gatel.client_ip", client_ip);
-        }
-        depot.insert("gatel.tls", self.tls);
-
+        context: &mut gatel_plan::RequestContext,
+    ) -> Option<Selected> {
         // Before routing, and before every guard. A certificate authority
         // asking for a challenge is not a visitor: `force-https` must not
         // redirect it, a rate limit must not refuse it, and no route needs to
@@ -288,7 +283,7 @@ impl Handler for Dispatcher {
                 http::HeaderValue::from_static("application/octet-stream"),
             );
             let _ = response.write_body(answer);
-            return;
+            return None;
         }
 
         if crate::proxy::validate_request_authority(request).is_err() {
@@ -296,7 +291,7 @@ impl Handler for Dispatcher {
             depot.insert("gatel.generated", true);
             response.status_code(StatusCode::BAD_REQUEST);
             let _ = response.write_body("400 invalid or conflicting host authority\n");
-            return;
+            return None;
         }
 
         // Before routing, because the limit belongs to the listener rather than
@@ -312,32 +307,37 @@ impl Handler for Dispatcher {
 ",
                 self.max_body
             ));
-            return;
+            return None;
         }
 
         // No route means no series to attribute a request to, and a path is
         // not a label, so an unmatched request is counted on the listener.
-        let (chain, measure) = match self.resolve_with_client_ip(request, client_ip) {
+        let (chain, measure) = match self.resolve_with_client_ip(request, context.client_ip) {
             Err(NoMatch::InvalidPath) => {
                 self.metrics.unmatched_requests.increment();
                 depot.insert("gatel.generated", true);
                 response.status_code(StatusCode::BAD_REQUEST);
                 let _ = response.write_body("400 invalid request path\n");
-                return;
+                return None;
             }
             Ok((site, route)) => {
-                depot.insert(gatel_plan::ExecutionIdentity::DEPOT_KEY, route.execution);
-                depot.insert("gatel.site", site.id.name().to_string());
-                depot.insert("gatel.route", route.id.name().to_string());
+                context.matched = Some(gatel_plan::RequestMatch {
+                    site: site.id.name().to_owned(),
+                    route: Some(route.id.name().to_owned()),
+                    execution: route.execution,
+                });
                 (
                     route.chain.clone(),
                     Some(crate::measure::Measure::start(Arc::clone(&route.metrics))),
                 )
             }
             Err(NoMatch::Site(site)) => {
-                depot.insert(gatel_plan::ExecutionIdentity::DEPOT_KEY, site.fallback_execution);
                 self.metrics.unmatched_requests.increment();
-                depot.insert("gatel.site", site.id.name().to_string());
+                context.matched = Some(gatel_plan::RequestMatch {
+                    site: site.id.name().to_owned(),
+                    route: None,
+                    execution: site.fallback_execution,
+                });
                 (site.fallback.clone(), None)
             }
             Err(NoMatch::Host) => {
@@ -346,8 +346,28 @@ impl Handler for Dispatcher {
                 self.metrics.unmatched_requests.increment();
                 depot.insert("gatel.generated", true);
                 write_not_found(response, NoRoute::UnknownHost);
-                return;
+                return None;
             }
+        };
+        Some(Selected { chain, measure })
+    }
+}
+
+#[async_trait]
+impl Handler for Dispatcher {
+    async fn handle(
+        &self,
+        request: &mut Request,
+        depot: &mut Depot,
+        response: &mut Response,
+        _ctrl: &mut FlowCtrl,
+    ) {
+        let mut context = gatel_plan::RequestContext::new(self.client_ip(request), self.tls);
+        let selected = self.select_chain(request, depot, response, &mut context);
+        // Even host misses and early responses carry the same listener facts.
+        context.install(depot);
+        let Some(Selected { chain, measure }) = selected else {
+            return;
         };
         // A fresh flow for the route's own chain: middleware sees exactly the
         // handlers this route declared, in the order the compiler fixed.
@@ -429,6 +449,42 @@ mod tests {
             max_body: u64::MAX,
             challenges: gatel_tls::Challenges::new(),
             metrics: Arc::new(ListenerMetrics::default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_installs_listener_facts_and_only_the_current_match() {
+        let dispatcher = dispatcher(vec![site(
+            "example.com",
+            vec![route("hit", "/hit", MethodMatch::Any, vec![])],
+        )]);
+        let mut depot = Depot::new();
+        assert!(gatel_plan::RequestContext::get(&depot).is_none());
+        for (host, path, expected) in [
+            ("example.com", "/hit", Some(("example.com", Some("hit")))),
+            ("example.com", "/missing", Some(("example.com", None))),
+            ("other.test", "/hit", None),
+        ] {
+            let mut req = request(host, "GET", path);
+            let client_ip = dispatcher.client_ip(&req);
+            dispatcher
+                .handle(
+                    &mut req,
+                    &mut depot,
+                    &mut Response::new(),
+                    &mut FlowCtrl::new(Vec::new()),
+                )
+                .await;
+            let context = gatel_plan::RequestContext::get(&depot).unwrap();
+            assert_eq!(context.client_ip, client_ip);
+            assert_eq!(context.scheme(), "http");
+            assert_eq!(
+                context
+                    .matched
+                    .as_ref()
+                    .map(|m| (m.site.as_str(), m.route.as_deref())),
+                expected
+            );
         }
     }
 

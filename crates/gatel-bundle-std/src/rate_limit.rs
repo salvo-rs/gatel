@@ -375,7 +375,7 @@ impl Handler for RateLimitHandler {
         response: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let client_ip = depot.get::<IpAddr>("gatel.client_ip").ok().copied();
+        let client_ip = gatel_plan::RequestContext::get(depot).and_then(|context| context.client_ip);
         let Some(key) = self.key.extract(request, client_ip) else {
             // Nothing to count against. Refusing is the only safe answer: the
             // alternative is an unlimited lane for anyone who omits the header.

@@ -365,11 +365,10 @@ impl Terminal {
         if length.is_some_and(|length| length > self.config.max_body) {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
-        let remote = depot
-            .get::<std::net::IpAddr>("gatel.client_ip")
-            .map(|ip| ip.to_string())
-            .unwrap_or_default();
-        let tls = depot.get::<bool>("gatel.tls").copied().unwrap_or(false);
+        let context =
+            gatel_plugin_runtime::RequestContext::get(depot).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        let remote = context.client_ip.map(|ip| ip.to_string()).unwrap_or_default();
+        let tls = context.tls;
         let protocol = format!("{:?}", request.version());
         let mut env = self
             .script
