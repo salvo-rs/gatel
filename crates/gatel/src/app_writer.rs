@@ -51,7 +51,7 @@ impl App {
             })
             .await
             .unwrap_or_else(|| {
-                let outcome = Outcome::Stale("configuration submissions are closed".into());
+                let outcome = Outcome::Stale(gatel_plan::StaleReason::Closed);
                 outcome.record(&app.telemetry);
                 Ok(outcome)
             })
@@ -170,7 +170,7 @@ impl AppSourceWriter {
             })
             .await
             .unwrap_or_else(|| {
-                let outcome = Outcome::Stale("configuration submissions are closed".into());
+                let outcome = Outcome::Stale(gatel_plan::StaleReason::Closed);
                 outcome.record(&app.telemetry);
                 Ok(outcome)
             })
@@ -367,8 +367,10 @@ mod tests {
             drop(caller);
         }
         assert_eq!(app.reload_slots.available_permits(), 0);
-        assert!(matches!(writer.reload_if(version.clone(), content, nodes).await,
-            Ok(Outcome::Stale(reason)) if reason.contains("capacity exhausted")));
+        assert!(matches!(
+            writer.reload_if(version.clone(), content, nodes).await,
+            Ok(Outcome::Stale(gatel_plan::StaleReason::Busy))
+        ));
         assert_eq!(app.store.status().version(), version);
         drop(writer);
         drop(execution);

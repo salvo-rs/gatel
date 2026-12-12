@@ -234,7 +234,7 @@ fn report_outcome(app: &App, outcome: &Outcome) {
             );
         }
         Outcome::Stale(reason) => {
-            tracing::debug!(target: "gatel::config", event = "candidate_stale", reason = %reason);
+            tracing::debug!(target: "gatel::config", event = "candidate_stale", category = reason.category().as_str(), reason = %reason);
         }
     }
 }

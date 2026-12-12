@@ -19,19 +19,25 @@ async fn cancelled_callers_cannot_bypass_the_total_reload_task_limit() {
     assert_eq!(app.reload_slots.available_permits(), 0);
     let before = app.store.status().version();
     let overflow = app.reload().await;
-    assert!(matches!(overflow, Outcome::Stale(ref reason) if reason.contains("capacity exhausted")));
+    assert!(matches!(overflow, Outcome::Stale(gatel_plan::StaleReason::Busy)));
     assert_eq!(app.store.status().version(), before);
     assert!(app.previous.lock().unwrap().is_none());
     assert!(matches!(
         app.reload_snapshot_if(before.clone(), Snapshot::new()).await,
-        Ok(Outcome::Stale(ref reason)) if reason.contains("capacity exhausted")
+        Ok(Outcome::Stale(gatel_plan::StaleReason::Busy))
     ));
     assert!(matches!(
         app.reload_source_if(
             before.clone(),
-            SourceSnapshot::new(SourceId::file("main"), gatel_model::SourceRev(1), Hasher::new().finish(), vec![]),
-        ).await,
-        Ok(Outcome::Stale(ref reason)) if reason.contains("capacity exhausted")
+            SourceSnapshot::new(
+                SourceId::file("main"),
+                gatel_model::SourceRev(1),
+                Hasher::new().finish(),
+                vec![]
+            ),
+        )
+        .await,
+        Ok(Outcome::Stale(gatel_plan::StaleReason::Busy))
     ));
     drop(execution);
     tokio::time::timeout(std::time::Duration::from_secs(5), app.submissions.drained())
@@ -41,7 +47,10 @@ async fn cancelled_callers_cannot_bypass_the_total_reload_task_limit() {
     // The deliberately missing file is now evaluated, rather than capacity rejection.
     assert!(matches!(app.reload().await, Outcome::Rejected(_)));
     app.shutdown().await;
-    assert!(matches!(app.reload().await, Outcome::Stale(ref reason) if reason.contains("closed")));
+    assert!(matches!(
+        app.reload().await,
+        Outcome::Stale(gatel_plan::StaleReason::Closed)
+    ));
 }
 
 #[tokio::test]
@@ -228,7 +237,7 @@ async fn cancelled_waiter_does_not_release_worker_capacity_or_shutdown_ownership
             app.configuration_work(move |_| {
                 let _ = started.send(());
                 wait.recv().unwrap();
-                Outcome::Stale("fixture finished".into())
+                Outcome::Stale(gatel_plan::StaleReason::Superseded("fixture finished".into()))
             })
             .await
         })
