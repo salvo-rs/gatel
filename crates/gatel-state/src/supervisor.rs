@@ -77,31 +77,47 @@ impl Supervisor {
             return;
         }
         self.census.follow(runtimes, &self.telemetry).await;
-        self.reconcile_resolvers(runtimes).await;
+        let mut resolvers = self.resolvers.lock().await;
         let mut workers = self.workers.lock().await;
+        let mut retiring = Vec::new();
+        let resolve = reconcile_set(
+            &mut resolvers,
+            runtimes.iter().filter(|runtime| runtime.spec.has_names()),
+            resolve::worker_identity,
+            "resolver_stopped",
+            &mut retiring,
+        );
+        let probe = reconcile_set(
+            &mut workers,
+            runtimes.iter().filter(|runtime| runtime.spec.health.is_some()),
+            worker_identity,
+            "probe_stopped",
+            &mut retiring,
+        );
 
-        let wanted: Vec<(&ResourceId, Fingerprint, &Arc<UpstreamRuntime>)> = runtimes
-            .iter()
-            .filter(|runtime| runtime.spec.health.is_some())
-            .map(|runtime| (&runtime.spec.id, worker_identity(runtime), runtime))
-            .collect();
-
-        for (id, identity, runtime) in &wanted {
-            match workers.get(*id) {
-                // Same probe over the same endpoints: leave it running, so the
-                // consecutive-result counters survive the reload.
-                Some(existing) if existing.identity == *identity && !existing.handle.is_finished() => {
-                    continue;
-                }
-                Some(_) => {
-                    if let Some(previous) = workers.remove(*id) {
-                        stop(previous).await;
-                    }
-                }
-                None => {}
-            }
+        // Finish the old generation before starting any replacements.
+        stop_batch(retiring).await;
+        for (id, (identity, runtime)) in resolve {
             let (sender, receiver) = watch::channel(false);
-            let runtime = Arc::clone(runtime);
+            let handle = tokio::spawn(crate::worker::supervise(
+                gatel_observe::workers::WorkerKind::Resolver,
+                id.name().to_string(),
+                Arc::clone(&self.telemetry),
+                receiver,
+                move |receiver| resolve::resolve_loop(Arc::clone(&runtime), receiver),
+            ));
+            resolvers.insert(
+                id.clone(),
+                Worker {
+                    identity,
+                    stop: sender,
+                    handle,
+                },
+            );
+            tracing::debug!(target: "gatel::runtime", event = "resolver_started", upstream = id.name());
+        }
+        for (id, (identity, runtime)) in probe {
+            let (sender, receiver) = watch::channel(false);
             let telemetry = Arc::clone(&self.telemetry);
             let handle = tokio::spawn(crate::worker::supervise(
                 gatel_observe::workers::WorkerKind::Probe,
@@ -111,103 +127,14 @@ impl Supervisor {
                 move |receiver| probe_loop(Arc::clone(&runtime), Arc::clone(&telemetry), receiver),
             ));
             workers.insert(
-                (*id).clone(),
+                id.clone(),
                 Worker {
-                    identity: *identity,
+                    identity,
                     stop: sender,
                     handle,
                 },
             );
-            tracing::debug!(
-                target: "gatel::runtime",
-                event = "probe_started",
-                upstream = id.name(),
-            );
-        }
-
-        let retired: Vec<ResourceId> = workers
-            .keys()
-            .filter(|id| !wanted.iter().any(|(wanted, ..)| wanted == id))
-            .cloned()
-            .collect();
-        for id in retired {
-            if let Some(worker) = workers.remove(&id) {
-                stop(worker).await;
-                tracing::debug!(
-                    target: "gatel::runtime",
-                    event = "probe_stopped",
-                    upstream = id.name(),
-                );
-            }
-        }
-    }
-
-    /// Start, keep or stop the workers that look names up.
-    ///
-    /// Wanted for any upstream with a named backend, whether or not it is also
-    /// probed: a name still has to be followed when nobody asked for health
-    /// checks.
-    async fn reconcile_resolvers(&self, runtimes: &Arc<UpstreamRuntimes>) {
-        let mut resolvers = self.resolvers.lock().await;
-
-        let wanted: Vec<(&ResourceId, Fingerprint, &Arc<UpstreamRuntime>)> = runtimes
-            .iter()
-            .filter(|runtime| runtime.spec.has_names())
-            .map(|runtime| (&runtime.spec.id, resolve::worker_identity(runtime), runtime))
-            .collect();
-
-        for (id, identity, runtime) in &wanted {
-            match resolvers.get(*id) {
-                // The same names, looked up the same way: leave it running, so
-                // a reload does not cost a round of lookups.
-                Some(existing) if existing.identity == *identity && !existing.handle.is_finished() => {
-                    continue;
-                }
-                Some(_) => {
-                    if let Some(previous) = resolvers.remove(*id) {
-                        stop(previous).await;
-                    }
-                }
-                None => {}
-            }
-            let (sender, receiver) = watch::channel(false);
-            let runtime = Arc::clone(runtime);
-            let handle = tokio::spawn(crate::worker::supervise(
-                gatel_observe::workers::WorkerKind::Resolver,
-                id.name().to_string(),
-                Arc::clone(&self.telemetry),
-                receiver,
-                move |receiver| resolve::resolve_loop(Arc::clone(&runtime), receiver),
-            ));
-            resolvers.insert(
-                (*id).clone(),
-                Worker {
-                    identity: *identity,
-                    stop: sender,
-                    handle,
-                },
-            );
-            tracing::debug!(
-                target: "gatel::runtime",
-                event = "resolver_started",
-                upstream = id.name(),
-            );
-        }
-
-        let retired: Vec<ResourceId> = resolvers
-            .keys()
-            .filter(|id| !wanted.iter().any(|(wanted, ..)| wanted == id))
-            .cloned()
-            .collect();
-        for id in retired {
-            if let Some(worker) = resolvers.remove(&id) {
-                stop(worker).await;
-                tracing::debug!(
-                    target: "gatel::runtime",
-                    event = "resolver_stopped",
-                    upstream = id.name(),
-                );
-            }
+            tracing::debug!(target: "gatel::runtime", event = "probe_started", upstream = id.name());
         }
     }
 
@@ -217,12 +144,12 @@ impl Supervisor {
         let mut closed = self.closed.lock().await;
         *closed = true;
         self.census.shutdown().await;
-        for map in [&self.workers, &self.resolvers] {
+        let mut retiring = Vec::new();
+        for map in [&self.resolvers, &self.workers] {
             let mut workers = map.lock().await;
-            for (_, worker) in std::mem::take(&mut *workers) {
-                stop(worker).await;
-            }
+            retiring.extend(std::mem::take(&mut *workers).into_values());
         }
+        stop_batch(retiring).await;
     }
 
     pub async fn running(&self) -> Vec<ResourceId> {
@@ -246,16 +173,62 @@ impl Supervisor {
     }
 }
 
-async fn stop(mut worker: Worker) {
-    let _ = worker.stop.send(true);
-    // A probe wakes on the stop signal, so joining is bounded by one poll of
-    // its select rather than by the probe interval.
-    if tokio::time::timeout(std::time::Duration::from_secs(5), &mut worker.handle)
-        .await
-        .is_err()
-    {
-        worker.handle.abort();
-        let _ = (&mut worker.handle).await;
+/// Diff the two indexed sets once. Unchanged live workers keep their counters
+/// and lookup state. Finished workers need a replacement even on a no-op reload.
+fn reconcile_set<'a>(
+    current: &mut BTreeMap<ResourceId, Worker>,
+    wanted: impl Iterator<Item = &'a Arc<UpstreamRuntime>>,
+    identity: fn(&UpstreamRuntime) -> Fingerprint,
+    event: &'static str,
+    retiring: &mut Vec<Worker>,
+) -> BTreeMap<&'a ResourceId, (Fingerprint, Arc<UpstreamRuntime>)> {
+    let mut start: BTreeMap<_, _> = wanted
+        .map(|runtime| (&runtime.spec.id, (identity(runtime), Arc::clone(runtime))))
+        .collect();
+    let retired: Vec<_> = current
+        .iter()
+        .filter_map(|(id, worker)| {
+            if start
+                .get(id)
+                .is_some_and(|(expected, _)| *expected == worker.identity)
+                && !worker.handle.is_finished()
+            {
+                start.remove(id);
+                None
+            } else {
+                Some(id.clone())
+            }
+        })
+        .collect();
+    for id in retired {
+        if let Some(worker) = current.remove(&id) {
+            tracing::debug!(target: "gatel::runtime", event, upstream = id.name());
+            retiring.push(worker);
+        }
+    }
+    start
+}
+
+async fn stop_batch(mut workers: Vec<Worker>) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    for worker in &workers {
+        let _ = worker.stop.send(true);
+    }
+    // All tasks run independently. Once the shared grace period runs out,
+    // abort every straggler before waiting for any one of them to finish.
+    for index in 0..workers.len() {
+        if tokio::time::timeout_at(deadline, &mut workers[index].handle)
+            .await
+            .is_err()
+        {
+            for worker in &workers[index..] {
+                worker.handle.abort();
+            }
+            for worker in &mut workers[index..] {
+                let _ = (&mut worker.handle).await;
+            }
+            break;
+        }
     }
 }
 
@@ -557,6 +530,26 @@ site "*" {{ route "/" {{ proxy upstream="api" }} }}
         false
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stuck_workers_share_one_shutdown_deadline() {
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let (stop, mut receiver) = watch::channel(false);
+            let handle = tokio::spawn(async move {
+                receiver.changed().await.unwrap();
+                std::future::pending::<()>().await;
+            });
+            workers.push(Worker {
+                identity: Hasher::new().finish(),
+                stop,
+                handle,
+            });
+        }
+        let start = tokio::time::Instant::now();
+        stop_batch(workers).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+    }
+
     #[tokio::test]
     async fn a_probe_moves_an_endpoint_from_unknown_to_healthy() {
         let backend = backend(200).await;
@@ -631,6 +624,38 @@ site "*" {{ route "/" {{ proxy upstream="api" }} }}
             Health::Healthy,
             "the verdict must survive a reload"
         );
+        assert_eq!(supervisor.running().await.len(), 1);
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn finished_workers_restart_on_an_unchanged_reload() {
+        let backend = backend(200).await;
+        let (runtimes, _) = UpstreamRuntimes::resolve(
+            &plan(&config(
+                backend.address,
+                r#""tcp" interval="50ms" timeout="40ms""#,
+            )),
+            &StateRegistry::new(),
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        let runtimes = Arc::new(runtimes);
+        let supervisor = Supervisor::new(Telemetry::new());
+        supervisor.reconcile(&runtimes).await;
+        let aborted = supervisor
+            .workers
+            .lock()
+            .await
+            .values()
+            .next()
+            .unwrap()
+            .handle
+            .abort_handle();
+        aborted.abort();
+        assert!(eventually(|| aborted.is_finished()).await);
+        assert!(supervisor.running().await.is_empty());
+        supervisor.reconcile(&runtimes).await;
         assert_eq!(supervisor.running().await.len(), 1);
         supervisor.shutdown().await;
     }
