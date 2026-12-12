@@ -425,12 +425,16 @@ pub async fn backend(name: &'static str) -> SocketAddr {
 /// Write a private key the way anything that writes one should: readable by
 /// nobody else. Loading refuses a key that is not.
 pub fn write_key(path: &std::path::Path, pem: &str) {
-    std::fs::write(path, pem).unwrap();
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    options.open(path).unwrap().write_all(pem.as_bytes()).unwrap();
 }
 
 pub fn manual_certificate(gateway: &Gateway, host: &str) -> String {

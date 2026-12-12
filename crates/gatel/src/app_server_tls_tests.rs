@@ -92,15 +92,6 @@ fn pair(directory: &Path, name: &str, hostname: &str) -> (String, Vec<u8>) {
     (pem, pair.cert.der().to_vec())
 }
 
-fn write_key(path: &Path, key: &str) {
-    std::fs::write(path, key).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-}
-
 async fn exchange(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), close: bool) -> Result<(), String> {
     let close = if close { "close" } else { "keep-alive" };
     stream

@@ -200,11 +200,10 @@ async fn mutual_tls_health_requires_the_trusted_client_and_tracks_identity_reloa
         let other = rcgen::generate_simple_self_signed(vec!["untrusted.internal".into()]).unwrap();
         for (name, identity) in [("client", &client), ("other", &other)] {
             std::fs::write(gateway.directory.join(format!("{name}.pem")), identity.cert.pem()).unwrap();
-            std::fs::write(
-                gateway.directory.join(format!("{name}.key")),
-                identity.signing_key.serialize_pem(),
-            )
-            .unwrap();
+            write_key(
+                &gateway.directory.join(format!("{name}.key")),
+                &identity.signing_key.serialize_pem(),
+            );
         }
         let (address, ca, _backend) = tls_backend_with_client(h2, Some(client.cert.der().clone())).await;
         std::fs::write(gateway.directory.join("ca.pem"), ca).unwrap();
@@ -278,11 +277,10 @@ async fn prepared_reload_tracks_same_path_ca_and_client_material() {
                     let identity_material = if invalid_trust { &other } else { &client };
                     std::fs::write(gateway.directory.join("client.pem"), identity_material.cert.pem())
                         .unwrap();
-                    std::fs::write(
-                        gateway.directory.join("client.key"),
-                        identity_material.signing_key.serialize_pem(),
-                    )
-                    .unwrap();
+                    write_key(
+                        &gateway.directory.join("client.key"),
+                        &identity_material.signing_key.serialize_pem(),
+                    );
                     let version = if refresh { 0 } else { revision };
                     let config = format!(
                         r#"
