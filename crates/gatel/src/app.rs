@@ -634,6 +634,20 @@ impl App {
 mod observation_tests;
 
 #[cfg(test)]
+fn write_key(path: &Path, key: &str) {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).unwrap().write_all(key.as_bytes()).unwrap();
+}
+
+#[cfg(test)]
 #[path = "app_lifecycle_tests.rs"]
 mod lifecycle_tests;
 

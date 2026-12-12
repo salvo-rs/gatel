@@ -125,7 +125,7 @@ async fn watcher_reload_refreshes_tls_files_without_changing_configuration_revis
             let key = fixture.directory.join("client.key");
             std::fs::write(&ca, first.cert.pem()).unwrap();
             std::fs::write(&cert, first.cert.pem()).unwrap();
-            std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
+            write_key(&key, &first.signing_key.serialize_pem());
             let client = if rotate_client {
                 r#"client-cert="file:client.pem" client-key="file:client.key""#
             } else {
@@ -165,7 +165,7 @@ site "*" {{ route "/*" {{ proxy upstream="api" }} }}
                     Outcome::PrepareFailed(_)
                 ));
                 assert!(Arc::ptr_eq(&before, &app.store.current().unwrap()));
-                std::fs::write(&key, second.signing_key.serialize_pem()).unwrap();
+                write_key(&key, &second.signing_key.serialize_pem());
             } else {
                 std::fs::write(&ca, second.cert.pem()).unwrap();
             }
