@@ -91,6 +91,7 @@ impl Payload {
 /// Why a proxied request failed, mapped to what the client is told.
 #[derive(Debug)]
 enum ProxyError {
+    MissingContext,
     /// Nothing is healthy, so there is nowhere to send it.
     NoEndpoint,
     /// A connection could not be obtained.
@@ -106,6 +107,7 @@ enum ProxyError {
 impl ProxyError {
     fn status(&self) -> StatusCode {
         match self {
+            ProxyError::MissingContext => StatusCode::INTERNAL_SERVER_ERROR,
             ProxyError::NoEndpoint => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::Checkout(CheckoutError::QueueFull { .. } | CheckoutError::QueueTimeout(_)) => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -123,6 +125,7 @@ impl ProxyError {
     /// belongs in the log, not in a response to whoever asked.
     fn public_message(&self) -> &'static str {
         match self {
+            ProxyError::MissingContext => "500 internal server error\n",
             ProxyError::NoEndpoint => "503 no healthy backend\n",
             ProxyError::Checkout(CheckoutError::QueueFull { .. } | CheckoutError::QueueTimeout(_)) => {
                 "503 backend at capacity\n"
@@ -136,6 +139,7 @@ impl ProxyError {
 
     fn detail(&self) -> String {
         match self {
+            ProxyError::MissingContext => "missing dispatcher context".to_string(),
             ProxyError::NoEndpoint => "no eligible endpoint".to_string(),
             ProxyError::Checkout(error) => error.summary(),
             ProxyError::Timeout(stage, after) => format!("{stage} exceeded {after:?}"),
@@ -189,8 +193,9 @@ impl ProxyTerminal {
         let timeouts = &spec.timeouts;
         let deadline = tokio::time::Instant::now() + timeouts.overall;
 
-        let client_ip = depot.get::<std::net::IpAddr>("gatel.client_ip").ok().copied();
-        let tls = depot.get::<bool>("gatel.tls").ok().copied().unwrap_or(false);
+        let context = gatel_plan::RequestContext::get(depot).ok_or(ProxyError::MissingContext)?;
+        let client_ip = context.client_ip;
+        let tls = context.tls;
         let uri = request.uri().clone();
         let target = uri
             .path_and_query()

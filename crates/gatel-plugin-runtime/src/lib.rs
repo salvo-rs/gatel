@@ -25,8 +25,53 @@ pub struct BoundedFileOutput;
 /// configurations. Not an authorization capability or a generation counter.
 #[derive(Debug, Clone, Copy)]
 pub struct ExecutionIdentity(pub Fingerprint);
-impl ExecutionIdentity {
-    pub const DEPOT_KEY: &'static str = "gatel.execution_identity";
+
+/// The site and execution selected by the dispatcher. A site fallback has no route.
+#[derive(Debug)]
+pub struct RequestMatch {
+    pub site: String,
+    pub route: Option<String>,
+    pub execution: ExecutionIdentity,
+}
+
+/// Listener facts and optional routing result supplied by the host.
+///
+/// A missing context means the request has not been dispatched. In particular,
+/// that is distinct from a known plaintext connection or a client with no IP.
+#[derive(Debug)]
+pub struct RequestContext {
+    pub client_ip: Option<std::net::IpAddr>,
+    pub tls: bool,
+    pub matched: Option<RequestMatch>,
+}
+
+// The public SDK exposes only shared references to an installed context.
+struct InstalledRequest(RequestContext);
+
+impl RequestContext {
+    pub fn new(client_ip: Option<std::net::IpAddr>, tls: bool) -> Self {
+        Self {
+            client_ip,
+            tls,
+            matched: None,
+        }
+    }
+
+    /// Publish the completed context before running the selected handler chain.
+    pub fn install(self, depot: &mut salvo_core::Depot) {
+        depot.insert_typed(InstalledRequest(self));
+    }
+
+    pub fn get(depot: &salvo_core::Depot) -> Option<&Self> {
+        depot
+            .get_typed::<InstalledRequest>()
+            .ok()
+            .map(|installed| &installed.0)
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        if self.tls { "https" } else { "http" }
+    }
 }
 
 /// State a directive keeps between requests.

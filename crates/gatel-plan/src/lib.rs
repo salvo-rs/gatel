@@ -34,7 +34,7 @@ pub use directive::{
 pub use gatel_plugin_runtime::secrets::SecretDependencies;
 pub use gatel_plugin_runtime::{
     BackgroundTask, BodyTooLarge, BoundedFileOutput, ExecutionIdentity, PreparedDirective, RequestBodyLimit,
-    Shutdown, ShutdownSignal, blocking,
+    RequestContext, RequestMatch, Shutdown, ShutdownSignal, blocking,
 };
 pub use generation::{
     Committed, ConfigurationCapture, Conflict, Failure, GenerationStore, Outcome, Preparation,

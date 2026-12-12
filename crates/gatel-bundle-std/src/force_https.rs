@@ -100,7 +100,13 @@ impl Handler for ForceHttpsHandler {
     ) {
         // Whether this connection is secure is decided by the listener, not by
         // a header a client can write.
-        if depot.get::<bool>("gatel.tls").copied().unwrap_or(false) {
+        let Some(context) = gatel_plan::RequestContext::get(depot) else {
+            crate::generated(depot);
+            response.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            ctrl.skip_rest();
+            return;
+        };
+        if context.tls {
             ctrl.call_next(request, depot, response).await;
             return;
         }
@@ -184,7 +190,7 @@ mod tests {
 
     async fn answer(handler: &dyn Handler, mut request: Request, tls: bool) -> Response {
         let mut depot = Depot::new();
-        depot.insert("gatel.tls", tls);
+        gatel_plan::RequestContext::new(None, tls).install(&mut depot);
         let mut response = Response::new();
         handler
             .handle(

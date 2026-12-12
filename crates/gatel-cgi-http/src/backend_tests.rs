@@ -152,6 +152,14 @@ fn process_limit_changes_plan_identity_but_preserves_capacity() {
 }
 
 #[tokio::test]
+async fn missing_request_context_is_not_plaintext() {
+    let (terminal, live) = terminal(Mode::Complete);
+    let result = terminal.execute(&mut Request::default(), &Depot::new()).await;
+    assert!(matches!(result, Err(StatusCode::INTERNAL_SERVER_ERROR)));
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn closed_output_preserves_pre_header_backend_error_status() {
     for (mode, expected) in [
         (Mode::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
@@ -160,7 +168,7 @@ async fn closed_output_preserves_pre_header_backend_error_status() {
     ] {
         let (terminal, live) = terminal(mode);
         let error = terminal
-            .execute(&mut Request::default(), &Depot::new())
+            .execute(&mut Request::default(), &plaintext_depot())
             .await
             .err()
             .unwrap();
@@ -174,7 +182,9 @@ async fn closed_output_preserves_pre_header_backend_error_status() {
 async fn non_network_backend_completion_failure_and_factory_panic_release_capacity() {
     for mode in [Mode::Complete, Mode::Fail, Mode::Panic] {
         let (terminal, live) = terminal(mode);
-        let result = terminal.execute(&mut Request::default(), &Depot::new()).await;
+        let result = terminal
+            .execute(&mut Request::default(), &plaintext_depot())
+            .await;
         if matches!(mode, Mode::Complete) {
             assert_eq!(result.unwrap().0.status, StatusCode::OK);
         } else {
@@ -190,7 +200,7 @@ async fn backend_startup_timeout_and_cancellation_drop_work_and_release_capacity
     use std::future::Future;
     let (terminal, live) = terminal(Mode::Pending);
     let mut request = Request::default();
-    let depot = Depot::new();
+    let depot = plaintext_depot();
     let mut pending = Box::pin(terminal.execute(&mut request, &depot));
     let mut context = Context::from_waker(std::task::Waker::noop());
     assert!(pending.as_mut().poll(&mut context).is_pending());
@@ -216,7 +226,7 @@ async fn response_stream_owns_non_network_work_after_headers() {
     use futures_util::StreamExt;
     let (terminal, live) = terminal(Mode::Streaming);
     let (head, mut stream) = terminal
-        .execute(&mut Request::default(), &Depot::new())
+        .execute(&mut Request::default(), &plaintext_depot())
         .await
         .unwrap();
     assert_eq!(head.status, StatusCode::OK);

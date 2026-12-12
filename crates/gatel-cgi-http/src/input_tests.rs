@@ -114,7 +114,7 @@ async fn cancellation_while_buffering_releases_input_and_admission_without_dial(
             .unwrap(),
         slots: slots.clone(),
     };
-    let depot = Depot::new();
+    let depot = plaintext_depot();
     for _ in 0..2 {
         let dropped = Arc::new(AtomicBool::new(false));
         let mut request = pending_request(dropped.clone());
