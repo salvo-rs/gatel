@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use async_compression::Level;
 use async_compression::tokio::bufread::{BrotliEncoder, GzipEncoder, ZlibEncoder, ZstdEncoder};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
@@ -302,11 +303,11 @@ pub(crate) fn compress(body: ResBody, encoding: Encoding) -> ResBody {
     }
 
     match encoding {
-        Encoding::Zstd => boxed(ZstdEncoder::new(reader)),
-        Encoding::Brotli => boxed(BrotliEncoder::new(reader)),
-        Encoding::Gzip => boxed(GzipEncoder::new(reader)),
+        Encoding::Zstd => boxed(ZstdEncoder::with_quality(reader, Level::Precise(3))),
+        Encoding::Brotli => boxed(BrotliEncoder::with_quality(reader, Level::Precise(4))),
+        Encoding::Gzip => boxed(GzipEncoder::with_quality(reader, Level::Precise(5))),
         // RFC 9110 section 8.4.1.2 requires the RFC 1950 zlib wrapper.
-        Encoding::Deflate => boxed(ZlibEncoder::new(reader)),
+        Encoding::Deflate => boxed(ZlibEncoder::with_quality(reader, Level::Precise(5))),
     }
 }
 

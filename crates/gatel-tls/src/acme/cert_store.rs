@@ -180,7 +180,11 @@ impl CertStore for AtomicCertStore {
             "chain": std::str::from_utf8(&resource.certificate_pem).map_err(|_| Error::Other("invalid certificate PEM encoding".into()))?,
             "key": std::str::from_utf8(&resource.private_key_pem).map_err(|_| Error::Other("invalid key PEM encoding".into()))?,
         })).map_err(|_| Error::Other("cannot encode certificate resource".into()))?;
-        super::identity_file::publish(&self.path(&resource.names_key())?, &bytes).map_err(Error::Other)
+        let path = self.path(&resource.names_key())?;
+        tokio::task::spawn_blocking(move || super::identity_file::publish(&path, &bytes))
+            .await
+            .map_err(|error| Error::Other(format!("certificate save task failed: {error}")))?
+            .map_err(Error::Other)
     }
 
     async fn has(&self, issuer: &str, domain: &str) -> Result<bool> {
@@ -190,13 +194,18 @@ impl CertStore for AtomicCertStore {
     async fn remove(&self, issuer: &str, domain: &str) -> Result<()> {
         self.check(issuer)?;
         let path = self.path(domain)?;
-        match std::fs::symlink_metadata(&self.directory) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) => return Err(Error::Other("cannot inspect certificate store directory".into())),
-            Ok(_) => {}
-        }
-        // A durable tombstone prevents legacy fallback from resurrecting a removal.
-        super::identity_file::publish(&path, br#"{"version":1,"removed":true}"#).map_err(Error::Other)
+        let directory = self.directory.clone();
+        tokio::task::spawn_blocking(move || {
+            match std::fs::symlink_metadata(&directory) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err(Error::Other("cannot inspect certificate store directory".into())),
+                Ok(_) => {}
+            }
+            // A durable tombstone prevents legacy fallback from resurrecting a removal.
+            super::identity_file::publish(&path, br#"{"version":1,"removed":true}"#).map_err(Error::Other)
+        })
+        .await
+        .map_err(|error| Error::Other(format!("certificate remove task failed: {error}")))?
     }
 }
 

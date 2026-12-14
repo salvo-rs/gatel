@@ -312,7 +312,10 @@ impl Renewal {
             return Err("certificate ownership changed before issuance".into());
         };
         let path = self.issuer.identity_path(&wanted.host);
-        let parent = std::fs::canonicalize(self.issuer.directory())
+        let directory = self.issuer.directory().to_path_buf();
+        let parent = tokio::task::spawn_blocking(move || std::fs::canonicalize(&directory))
+            .await
+            .map_err(|error| format!("cannot resolve certificate cache directory: {error}"))?
             .map_err(|error| format!("cannot resolve certificate cache directory: {error}"))?;
         let _order = self
             .store

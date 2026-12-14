@@ -136,6 +136,7 @@ impl Directive for FileServerDirective {
     }
 }
 
+#[derive(Clone)]
 struct FileServer {
     root: PathBuf,
     index: Option<String>,
@@ -148,10 +149,21 @@ struct FileServer {
 enum Target {
     File {
         path: PathBuf,
+        metadata: std::fs::Metadata,
     },
     Listing(PathBuf),
     /// A directory reached without a trailing slash: relative links inside it
     /// would resolve one level too high, so the client is sent to the right URL.
+    Redirect(String),
+    NotFound,
+}
+
+enum ResolvedTarget {
+    File {
+        path: PathBuf,
+        variants: Vec<(PathBuf, &'static str)>,
+    },
+    Listing(PathBuf),
     Redirect(String),
     NotFound,
 }
@@ -218,7 +230,10 @@ impl FileServer {
         };
 
         if metadata.is_file() {
-            return Target::File { path: resolved };
+            return Target::File {
+                path: resolved,
+                metadata,
+            };
         }
         if !metadata.is_dir() {
             // A device or a socket is not something to serve.
@@ -230,8 +245,8 @@ impl FileServer {
         }
         if let Some(index) = &self.index {
             let candidate = resolved.join(index);
-            if let Some((path, _)) = self.contained_file(&candidate) {
-                return Target::File { path };
+            if let Some((path, metadata)) = self.contained_file(&candidate) {
+                return Target::File { path, metadata };
             }
         }
         if self.browse {
@@ -298,25 +313,49 @@ impl Handler for FileServer {
             return;
         }
         let path = request.uri().path().to_string();
-        let file = match self.serve(&path) {
-            Target::File { path, .. } => path,
-            Target::Redirect(location) => {
+        let server = self.clone();
+        let request_path = path.clone();
+        let resolved = tokio::task::spawn_blocking(move || match server.serve(&request_path) {
+            Target::File { path, metadata } => {
+                let variants = server.precompressed_variants(&path, &metadata);
+                ResolvedTarget::File { path, variants }
+            }
+            Target::Redirect(location) => ResolvedTarget::Redirect(location),
+            Target::Listing(directory) => ResolvedTarget::Listing(directory),
+            Target::NotFound => ResolvedTarget::NotFound,
+        })
+        .await;
+
+        let (file, variants) = match resolved {
+            Ok(ResolvedTarget::File { path, variants }) => (path, variants),
+            Ok(ResolvedTarget::Redirect(location)) => {
                 response.status_code(StatusCode::MOVED_PERMANENTLY);
                 if let Some(value) = crate::local_redirect::location(&location, request.uri().query()) {
                     response.headers_mut().insert(http::header::LOCATION, value);
                 }
                 return;
             }
-            Target::Listing(directory) => {
+            Ok(ResolvedTarget::Listing(directory)) => {
                 crate::file_listing::write(response, depot, &self.root, &directory, &path).await;
                 return;
             }
             // One answer for "no such file", "outside the root" and "not a
             // regular file": the difference is not the client's business.
-            Target::NotFound => {
+            Ok(ResolvedTarget::NotFound) => {
                 crate::generated(depot);
                 response.status_code(StatusCode::NOT_FOUND);
                 let _ = response.write_body("404 not found\n");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "gatel::file",
+                    event = "resolve_task_failed",
+                    %error,
+                );
+                crate::generated(depot);
+                response.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                let _ = response.write_body("500 could not read the file\n");
                 return;
             }
         };
@@ -325,7 +364,6 @@ impl Handler for FileServer {
             Ok(opened) => opened,
             Err(error) => return unreadable(&file, &error, depot, response),
         };
-        let variants = self.precompressed_variants(&file, opened.metadata());
         let dynamic =
             crate::file_encoding::available(depot, request, opened.metadata().len(), content_type(&file));
         let selection = crate::encoding_accept::select(

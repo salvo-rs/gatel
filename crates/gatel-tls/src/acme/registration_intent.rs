@@ -39,8 +39,12 @@ pub(super) async fn prepare(
         .await
         .map_err(|error| format!("cannot persist registration identity: {error}"))?;
     #[cfg(unix)]
-    std::fs::File::open(directory)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| format!("cannot sync registration identity directory: {error}"))?;
+    {
+        let directory = directory.to_path_buf();
+        tokio::task::spawn_blocking(move || std::fs::File::open(&directory).and_then(|file| file.sync_all()))
+            .await
+            .map_err(|error| format!("cannot sync registration identity directory: {error}"))?
+            .map_err(|error| format!("cannot sync registration identity directory: {error}"))?;
+    }
     Ok(key)
 }
