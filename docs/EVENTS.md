@@ -118,6 +118,7 @@ attempt.
 | Event | When |
 |---|---|
 | `read_failed` | `file-server` could not read a file it had already found. |
+| `resolve_task_failed` | `file-server` failed to join its blocking path-resolution task. |
 
 ## `gatel::precompress`
 

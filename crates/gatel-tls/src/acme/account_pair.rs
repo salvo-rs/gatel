@@ -111,9 +111,15 @@ impl Accounts {
         // staging, never the previous (or just-published) complete record.
         inner.store(&key.record, &bytes).await?;
         #[cfg(unix)]
-        std::fs::File::open(&self.directory)
-            .and_then(|file| file.sync_all())
+        {
+            let directory = self.directory.clone();
+            tokio::task::spawn_blocking(move || {
+                std::fs::File::open(&directory).and_then(|file| file.sync_all())
+            })
+            .await
+            .map_err(|error| invalid(format!("ACME account directory sync task failed: {error}")))?
             .map_err(|error| invalid(format!("ACME account directory sync failed: {error}")))?;
+        }
         self.pending.lock().unwrap().remove(&key.record);
         Ok(())
     }
@@ -135,9 +141,15 @@ impl Accounts {
         }
         inner.delete(&key.record).await?;
         #[cfg(unix)]
-        std::fs::File::open(&self.directory)
-            .and_then(|file| file.sync_all())
+        {
+            let directory = self.directory.clone();
+            tokio::task::spawn_blocking(move || {
+                std::fs::File::open(&directory).and_then(|file| file.sync_all())
+            })
+            .await
+            .map_err(|error| invalid(format!("ACME account deletion sync task failed: {error}")))?
             .map_err(|error| invalid(format!("ACME account deletion sync failed: {error}")))?;
+        }
         Ok(())
     }
 }
