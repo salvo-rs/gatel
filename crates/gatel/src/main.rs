@@ -348,10 +348,9 @@ fn diff(
 }
 
 fn capabilities() -> ExitCode {
-    println!("password algorithms");
-    for algorithm in gatel_password::algorithms() {
-        println!("  {algorithm}");
-    }
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
     let registry = match plugins::registry() {
         Ok(registry) => registry,
         Err(error) => {
@@ -359,23 +358,35 @@ fn capabilities() -> ExitCode {
             return ExitCode::from(RUNTIME_FAILURE);
         }
     };
-    println!("build {}", registry.build_hash().short());
-    println!("\nbundles");
-    for (name, version) in registry.bundles() {
-        println!("  {name} {version}");
+    let mut out = String::from("password algorithms\n");
+    for algorithm in gatel_password::algorithms() {
+        let _ = writeln!(out, "  {algorithm}");
     }
-    println!("\ndirectives");
+    let _ = writeln!(out, "build {}", registry.build_hash().short());
+    out.push_str("\nbundles\n");
+    for (name, version) in registry.bundles() {
+        let _ = writeln!(out, "  {name} {version}");
+    }
+    out.push_str("\ndirectives\n");
     for name in registry.names() {
         let meta = registry.get(name).expect("just listed").meta();
         let role = match meta.role.phase() {
             Some(phase) => format!("middleware/{phase}"),
             None => "terminal".to_string(),
         };
-        println!("  {name:<14} {role:<20} {} scope", meta.scopes.describe());
+        let _ = writeln!(out, "  {name:<14} {role:<20} {} scope", meta.scopes.describe());
     }
     // The proxy terminal is part of the kernel rather than a bundle, and would
     // otherwise be invisible here.
-    println!("  {:<14} {:<20} route scope (kernel)", "proxy", "terminal");
+    let _ = writeln!(out, "  {:<14} {:<20} route scope (kernel)", "proxy", "terminal");
+
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = stdout.write_all(out.as_bytes())
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("gatel: {error}");
+        return ExitCode::from(RUNTIME_FAILURE);
+    }
     ExitCode::SUCCESS
 }
 
