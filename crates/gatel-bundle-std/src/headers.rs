@@ -325,7 +325,7 @@ impl Handler for HeadersHandler {
         response: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        apply(&self.request, request.headers_mut());
+        apply(&self.request, &mut request.headers_mut());
         let previous = depot
             .get::<Vec<Vec<Compiled>>>(FILE_PREVIEW)
             .cloned()
