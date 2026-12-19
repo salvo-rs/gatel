@@ -301,61 +301,42 @@ impl Handler for FileServer {
         let path = request.uri().path().to_string();
         let server = self.clone();
         let request_path = path.clone();
-        let resolved = tokio::task::spawn_blocking(move || server.serve(&request_path)).await;
-        let file = match resolved {
-            Ok(Target::File { path }) => path,
-            Ok(Target::Redirect(location)) => {
+        let resolved = crate::file_jobs::run(move || {
+            let target = server.serve(&request_path);
+            let Target::File { path } = target else {
+                return Err(target);
+            };
+            let opened = crate::ranges::OpenedFile::open_sync(&path).map(|file| {
+                // Compare siblings with the handle that will actually be served.
+                let variants = server.precompressed_variants(&path, file.metadata());
+                (file, variants)
+            });
+            Ok((path, opened))
+        })
+        .await;
+        let (file, mut opened, variants) = match resolved {
+            Ok(Ok((path, Ok((file, variants))))) => (path, file, variants),
+            Ok(Ok((path, Err(error)))) => return unreadable(&path, &error, depot, response),
+            Ok(Err(Target::Redirect(location))) => {
                 response.status_code(StatusCode::MOVED_PERMANENTLY);
                 if let Some(value) = crate::local_redirect::location(&location, request.uri().query()) {
                     response.headers_mut().insert(http::header::LOCATION, value);
                 }
                 return;
             }
-            Ok(Target::Listing(directory)) => {
+            Ok(Err(Target::Listing(directory))) => {
                 crate::file_listing::write(response, depot, &self.root, &directory, &path).await;
                 return;
             }
             // One answer for "no such file", "outside the root" and "not a
             // regular file": the difference is not the client's business.
-            Ok(Target::NotFound) => {
+            Ok(Err(Target::NotFound | Target::File { .. })) => {
                 crate::generated(depot);
                 response.status_code(StatusCode::NOT_FOUND);
                 let _ = response.write_body("404 not found\n");
                 return;
             }
-            Err(error) => {
-                tracing::warn!(
-                    target: "gatel::file",
-                    event = "resolve_task_failed",
-                    %error,
-                );
-                crate::generated(depot);
-                response.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                let _ = response.write_body("500 could not read the file\n");
-                return;
-            }
-        };
-
-        let mut opened = match crate::ranges::OpenedFile::open(&file).await {
-            Ok(opened) => opened,
-            Err(error) => return unreadable(&file, &error, depot, response),
-        };
-        // A path can be replaced between resolution and open. Compare encoded
-        // siblings with the file we actually opened for this response.
-        let variants = if self.precompressed {
-            let server = self.clone();
-            let source = file.clone();
-            let metadata = opened.metadata().clone();
-            match tokio::task::spawn_blocking(move || server.precompressed_variants(&source, &metadata)).await
-            {
-                Ok(variants) => variants,
-                Err(error) => {
-                    tracing::warn!(target: "gatel::file", event = "resolve_task_failed", %error);
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
+            Err(error) => return unreadable(&self.root, &error, depot, response),
         };
         let dynamic =
             crate::file_encoding::available(depot, request, opened.metadata().len(), content_type(&file));
@@ -484,7 +465,12 @@ fn unreadable(source: &std::path::Path, error: &std::io::Error, depot: &mut Depo
         %error,
     );
     crate::generated(depot);
-    response.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+    let busy = error.kind() == std::io::ErrorKind::WouldBlock;
+    response.status_code(if busy {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    });
     // A failed read is a new error representation, not the selected file.
     for name in [
         http::header::CONTENT_LENGTH,
@@ -505,7 +491,11 @@ fn unreadable(source: &std::path::Path, error: &std::io::Error, depot: &mut Depo
         http::HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     *response.body_mut() = salvo_core::http::ResBody::None;
-    let _ = response.write_body("500 could not read the file\n");
+    let _ = response.write_body(if busy {
+        "503 file workers busy\n"
+    } else {
+        "500 could not read the file\n"
+    });
 }
 
 /// Turn a request path into a relative path, or refuse it.
