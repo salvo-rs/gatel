@@ -57,7 +57,7 @@ default = []
 maintenance = ["dep:gatel-maintenance"]
 
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "0.31", features = ["signal"] }
+nix = { version = "0.32", features = ["signal"] }
 
 [dev-dependencies]
 serde_json.workspace = true
