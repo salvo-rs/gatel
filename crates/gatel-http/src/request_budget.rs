@@ -50,8 +50,13 @@ impl Drop for Permit {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Replay(pub Arc<Budget>, pub Arc<Listener>);
+/// Resolved once per connection. Ordinary requests carry one local handle
+/// without cloning the shared replay budget and listener on every exchange.
+pub(crate) struct ProxyContext {
+    pub work: crate::connection_work::ConnectionWork,
+    pub replay: Arc<Budget>,
+    pub listener: Arc<Listener>,
+}
 
 pub(crate) struct Buffered(pub bytes::Bytes, pub Option<(Permit, Arc<Listener>)>);
 

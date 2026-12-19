@@ -1,39 +1,45 @@
 //! HTTP idle means no complete request is being handled or sent. Transport
 //! chatter and partial heads do not extend it; active response streams do.
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 #[derive(Clone)]
-pub(crate) struct Activity(Arc<watch::Sender<State>>);
+pub(crate) struct Activity(Arc<Inner>);
 
-#[derive(Clone, Copy)]
+struct Inner {
+    state: Mutex<State>,
+    idle: Notify,
+}
+
 struct State {
     active: usize,
     idle_since: Instant,
+    waiting: bool,
 }
 
 impl Activity {
     pub fn new() -> Self {
-        Self(Arc::new(
-            watch::channel(State {
+        Self(Arc::new(Inner {
+            state: Mutex::new(State {
                 active: 0,
                 idle_since: Instant::now(),
-            })
-            .0,
-        ))
+                waiting: false,
+            }),
+            idle: Notify::new(),
+        }))
     }
 
     pub fn begin_http(&self) {
-        self.0.send_modify(|state| state.idle_since = Instant::now());
+        self.0.state.lock().unwrap().idle_since = Instant::now();
     }
 
     pub fn request(&self) -> Request {
-        self.0.send_modify(|state| state.active += 1);
+        self.0.state.lock().unwrap().active += 1;
         Request {
             activity: self.clone(),
             permit: None,
@@ -41,18 +47,27 @@ impl Activity {
         }
     }
 
+    // Only the connection owner waits here. Short exchanges update the next
+    // deadline without waking that task or recreating its timer. If a response
+    // spans the deadline, park until the last active guard is dropped.
     pub async fn expired(&self, timeout: Duration) {
-        let mut changed = self.0.subscribe();
         loop {
-            let state = *changed.borrow_and_update();
-            if state.active == 0 {
-                tokio::select! {
-                    biased;
-                    result = changed.changed() => { if result.is_err() { return; } },
-                    _ = tokio::time::sleep_until(state.idle_since + timeout) => return,
+            let deadline = {
+                let mut state = self.0.state.lock().unwrap();
+                if state.active == 0 {
+                    if state.idle_since.elapsed() >= timeout {
+                        return;
+                    }
+                    Some(state.idle_since + timeout)
+                } else {
+                    state.waiting = true;
+                    None
                 }
-            } else if changed.changed().await.is_err() {
-                return;
+            };
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                // notify_one retains a permit across the unlock-to-await gap.
+                None => self.0.idle.notified().await,
             }
         }
     }
@@ -66,12 +81,19 @@ pub(crate) struct Request {
 
 impl Drop for Request {
     fn drop(&mut self) {
-        self.activity.0.send_modify(|state| {
+        let inner = &self.activity.0;
+        let notify = {
+            let mut state = inner.state.lock().unwrap();
             state.active -= 1;
-            if state.active == 0 {
-                state.idle_since = Instant::now();
+            if state.active != 0 {
+                return;
             }
-        });
+            state.idle_since = Instant::now();
+            std::mem::take(&mut state.waiting)
+        };
+        if notify {
+            inner.idle.notify_one();
+        }
     }
 }
 
@@ -117,6 +139,35 @@ impl<B: http_body::Body> http_body::Body for Body<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn short_requests_do_not_wake_the_idle_driver() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Wake, Waker};
+        #[derive(Default)]
+        struct Counter(AtomicUsize);
+        impl Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let activity = Activity::new();
+        let expired = activity.expired(Duration::from_secs(10));
+        tokio::pin!(expired);
+        let wakes = Arc::new(Counter::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..64 {
+            assert!(expired.as_mut().poll(&mut cx).is_pending());
+            drop(activity.request());
+        }
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        tokio::time::advance(Duration::from_secs(9)).await;
+        drop(activity.request());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(expired.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(8)).await;
+        assert!(expired.as_mut().poll(&mut cx).is_ready());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn only_the_last_finished_request_starts_the_idle_period() {
