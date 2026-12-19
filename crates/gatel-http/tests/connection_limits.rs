@@ -137,7 +137,7 @@ async fn active_http2_response_outlives_idle_then_idle_connection_closes() {
             stream.write_all(b"def").await.unwrap();
         });
         let port = free_port();
-        let kdl = format!("global {{ http \"127.0.0.1:{port}\"; limits idle=\"100ms\"; }}\nsite \"*\" {{ route \"/slow\" {{ proxy \"{backend}\"; }}; route \"/\" {{ respond \"ok\"; }} }}");
+        let kdl = format!("global {{ http \"127.0.0.1:{port}\"; limits idle=\"100ms\" write-stall=\"200ms\"; }}\nsite \"*\" {{ route \"/slow\" {{ proxy \"{backend}\"; }}; route \"/\" {{ respond \"ok\"; }} }}");
         let outcome = gateway.apply(&kdl).await;
         assert!(matches!(outcome, gatel_plan::Outcome::Started { .. }), "{outcome:?}");
         let (mut client, connection) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(TcpStream::connect(gateway.address()).await.unwrap())).await.unwrap();
@@ -271,6 +271,68 @@ site "*" {{
         assert!(head(&mut stream).await.starts_with(b"HTTP/1.1 204"));
         assert!(get(addr, "/").await.ends_with("ok"));
         drop(stream);
+        gateway.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stalled_h2_stream_returns_capacity_and_preserves_its_connection() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let gateway = Gateway::new("h2-stalled-stream");
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = origin.local_addr().unwrap();
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            head(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16777216\r\n\r\n")
+                .await
+                .unwrap();
+            for _ in 0..2048 {
+                if stream.write_all(&[1; 8192]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let port = free_port();
+        let config = format!(
+            r#"
+global {{ http "127.0.0.1:{port}"; limits requests=1 write-stall="200ms" }}
+site "*" {{ route "/large" {{ proxy "{backend}" }}; route "/" {{ respond "ok" }} }}
+"#
+        );
+        assert!(matches!(
+            gateway.apply(&config).await,
+            gatel_plan::Outcome::Started { .. }
+        ));
+        let (mut client, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .initial_stream_window_size(1024)
+            .handshake(TokioIo::new(TcpStream::connect(gateway.address()).await.unwrap()))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(connection);
+        let request = |path| {
+            http::Request::builder()
+                .uri(format!("http://localhost{path}"))
+                .body(Empty::<Bytes>::new())
+                .unwrap()
+        };
+        let stalled = client.send_request(request("/large")).await.unwrap();
+        assert_eq!(stalled.status(), 200);
+        loop {
+            let response = client.send_request(request("/")).await.unwrap();
+            if response.status() == 200 {
+                assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "ok");
+                break;
+            }
+            assert_eq!(response.status(), 503);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        drop(stalled);
+        driver.abort();
+        origin.await.unwrap();
         gateway.stop().await;
     })
     .await

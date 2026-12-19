@@ -55,6 +55,8 @@ struct LimitsNode {
     replay_memory: Option<ByteSize>,
     #[gatel(prop)]
     h2_streams: Option<u32>,
+    #[gatel(prop)]
+    write_stall: Option<Duration>,
 }
 
 #[derive(Debug, FromNode)]
@@ -203,6 +205,16 @@ impl Context<'_> {
                             {
                                 self.error(Code::InvalidValue, &child.origin, "requests and h2-streams must be positive and replay-memory must be between 1 and i64::MAX bytes");
                             }
+                            if decoded
+                                .write_stall
+                                .is_some_and(|d| d.is_zero() || d > Duration::from_secs(365 * 86400))
+                            {
+                                self.error(
+                                    Code::InvalidValue,
+                                    &child.origin,
+                                    "write-stall must be positive and at most 365 days",
+                                );
+                            }
                             let base = Limits::default();
                             global.limits = Limits {
                                 max_header: decoded.header.unwrap_or(base.max_header),
@@ -215,6 +227,7 @@ impl Context<'_> {
                                 max_requests: decoded.requests.unwrap_or(base.max_requests),
                                 replay_memory: decoded.replay_memory.unwrap_or(base.replay_memory),
                                 h2_streams: decoded.h2_streams.unwrap_or(base.h2_streams),
+                                write_stall: decoded.write_stall,
                             };
                         }
                     }

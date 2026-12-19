@@ -357,8 +357,10 @@ async fn serve_connection(
     let activity = crate::connection_activity::Activity::new();
     let request_activity = activity.clone();
     let handler = Arc::new((handler, output));
+    let write_stall = limits.write_stall;
     let replay = crate::request_budget::Replay(budgets.replay.clone(), metrics.clone());
     let handler = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
+        let h2 = request.version() == http::Version::HTTP_2;
         let http1 = request.version() == hyper::Version::HTTP_11;
         request.extensions_mut().insert(request_work.clone());
         let mut active = request_activity.request();
@@ -379,7 +381,7 @@ async fn serve_connection(
                         .headers_mut()
                         .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
                 }
-                return Ok(response.map(|body| crate::connection_activity::Body::new(body, active)));
+                return Ok(response.map(|body| crate::write_stall::response(body, active, h2, write_stall)));
             }
             handler.0.call(request).await.map(|response| {
                 if let Some(output) = &handler.1 {
@@ -391,7 +393,7 @@ async fn serve_connection(
                                 .is_some(),
                     );
                 }
-                response.map(|body| crate::connection_activity::Body::new(body, active))
+                response.map(|body| crate::write_stall::response(body, active, h2, write_stall))
             })
         }
     });
@@ -416,7 +418,10 @@ async fn serve_connection(
     // this too.
     let result = match &runtime.tls {
         None => {
-            let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), handler);
+            let connection = builder.serve_connection_with_upgrades(
+                TokioIo::new(crate::write_stall::Transport::new(stream, write_stall)),
+                handler,
+            );
             crate::connection_drain::http(
                 connection,
                 stop,
@@ -432,7 +437,10 @@ async fn serve_connection(
             match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream.into_inner())).await {
                 Ok(Ok(stream)) => {
                     metrics.handshakes_ok.increment();
-                    let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), handler);
+                    let connection = builder.serve_connection_with_upgrades(
+                        TokioIo::new(crate::write_stall::Transport::new(stream, write_stall)),
+                        handler,
+                    );
                     crate::connection_drain::http(
                         connection,
                         stop,

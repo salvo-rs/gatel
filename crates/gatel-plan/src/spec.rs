@@ -242,6 +242,7 @@ pub struct Limits {
     pub max_requests: u32,
     pub replay_memory: ByteSize,
     pub h2_streams: u32,
+    pub write_stall: Option<Duration>,
 }
 
 impl Default for Limits {
@@ -255,6 +256,7 @@ impl Default for Limits {
             max_requests: 10_000,
             replay_memory: ByteSize::mib(256),
             h2_streams: 128,
+            write_stall: None,
         }
     }
 }
@@ -269,6 +271,7 @@ impl Limits {
         hasher.update_u64(self.max_requests as u64);
         hasher.update_u64(self.replay_memory.bytes());
         hasher.update_u64(self.h2_streams as u64);
+        hasher.update_duration(self.write_stall.unwrap_or_default());
     }
 }
 
