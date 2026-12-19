@@ -338,20 +338,20 @@ pub fn write_not_found(response: &mut Response, reason: NoRoute) {
     });
 }
 
-struct Selected {
-    chain: Vec<Arc<dyn Handler>>,
+struct Selected<'a> {
+    chain: &'a [Arc<dyn Handler>],
     measure: Option<crate::measure::Measure>,
 }
 
 impl Dispatcher {
-    fn select_chain(
-        &self,
+    fn select_chain<'a>(
+        &'a self,
         request: &mut Request,
         depot: &mut Depot,
         response: &mut Response,
         context: &mut gatel_plan::RequestContext,
         indexes: &[Option<RouteIndex>],
-    ) -> Option<Selected> {
+    ) -> Option<Selected<'a>> {
         // Before routing, and before every guard. A certificate authority
         // asking for a challenge is not a visitor: `force-https` must not
         // redirect it, a rate limit must not refuse it, and no route needs to
@@ -406,7 +406,7 @@ impl Dispatcher {
                     execution: route.execution,
                 });
                 (
-                    route.chain.clone(),
+                    route.chain.as_slice(),
                     Some(crate::measure::Measure::start(Arc::clone(&route.metrics))),
                 )
             }
@@ -417,7 +417,7 @@ impl Dispatcher {
                     route: None,
                     execution: site.fallback_execution,
                 });
-                (site.fallback.clone(), None)
+                (site.fallback.as_slice(), None)
             }
             Err(NoMatch::Host) => {
                 // No site claimed the host, so no site's directives apply and
@@ -470,8 +470,17 @@ impl Dispatcher {
         };
         // A fresh flow for the route's own chain: middleware sees exactly the
         // handlers this route declared, in the order the compiler fixed.
-        let mut flow = FlowCtrl::new(chain);
-        flow.call_next(request, depot, response).await;
+        if let [terminal] = chain {
+            // With no middleware the terminal has no successors. Initialize
+            // the same per-request catcher state without allocating a Vec or
+            // incrementing the terminal's shared reference count.
+            let mut flow = FlowCtrl::new(Vec::new());
+            flow.call_next(request, depot, response).await;
+            terminal.handle(request, depot, response, &mut flow).await;
+        } else {
+            let mut flow = FlowCtrl::new(chain.to_vec());
+            flow.call_next(request, depot, response).await;
+        }
         // Outermost, so what is counted is the body that actually goes out.
         if let Some(measure) = measure {
             crate::measure::observe(response, measure);
@@ -577,6 +586,37 @@ mod tests {
             max_body: u64::MAX,
             challenges: gatel_tls::Challenges::new(),
             metrics: Arc::new(ListenerMetrics::default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn borrowed_terminal_receives_an_exhausted_flow_with_the_original_catcher_state() {
+        struct Terminal;
+        #[async_trait]
+        impl Handler for Terminal {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                depot: &mut Depot,
+                res: &mut Response,
+                ctrl: &mut FlowCtrl,
+            ) {
+                assert!(!ctrl.has_next());
+                assert_eq!(ctrl.is_catching(), res.is_stamped());
+                assert!(!ctrl.call_next(req, depot, res).await);
+                depot.insert("terminal-ran", true);
+            }
+        }
+        let mut only = route("only", "/", MethodMatch::Any, vec![]);
+        only.chain.push(Arc::new(Terminal));
+        let d = dispatcher(vec![site("example.com", vec![only])]);
+        for status in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            let mut req = request("example.com", "GET", "/");
+            let mut depot = Depot::new();
+            let mut res = Response::new();
+            res.status_code(status);
+            d.dispatch(&mut req, &mut depot, &mut res, &[]).await;
+            assert!(depot.get::<bool>("terminal-ran").copied().unwrap());
         }
     }
 
