@@ -129,9 +129,15 @@ pub(super) struct Counters {
     pub(super) discarded: AtomicU64,
 }
 
+#[derive(Default)]
+struct Signals {
+    changed: Arc<tokio::sync::Notify>,
+    demand: Arc<demand::Demand>,
+}
+
 pub(super) struct EndpointPool {
     h2: multiplex::Multiplex,
-    changed: Arc<tokio::sync::Notify>,
+    signals: Signals,
     admission: Arc<admission::Admission>,
     pub(super) idle: Mutex<VecDeque<Idle>>,
     pub(super) waiting: AtomicU64,
@@ -183,8 +189,6 @@ pub struct ConnectionPool {
     tls: Option<Arc<gatel_tls::ClientTls>>,
     endpoints: RwLock<HashMap<String, Arc<EndpointPool>>>,
     draining: AtomicBool,
-    h2_changed: Arc<tokio::sync::Notify>,
-    h2_demand: Arc<demand::Demand>,
 }
 
 impl std::fmt::Debug for ConnectionPool {
@@ -238,8 +242,6 @@ impl ConnectionPool {
             tls,
             endpoints: RwLock::new(HashMap::new()),
             draining: AtomicBool::new(false),
-            h2_changed: Arc::new(tokio::sync::Notify::new()),
-            h2_demand: Arc::new(demand::Demand::default()),
         }
     }
 
@@ -277,7 +279,6 @@ impl ConnectionPool {
             }
             slot.h2.adopt(config, slot);
         }
-        self.h2_changed.notify_waiters();
     }
 
     fn slot(&self, endpoint: &Endpoint) -> Arc<EndpointPool> {
@@ -294,7 +295,7 @@ impl ConnectionPool {
         Arc::clone(endpoints.entry(endpoint.id.clone()).or_insert_with(|| {
             Arc::new(EndpointPool {
                 h2: multiplex::Multiplex::new(config, self.draining.load(Ordering::Acquire)),
-                changed: self.h2_changed.clone(),
+                signals: Signals::default(),
                 admission: admission::Admission::new(config, self.draining.load(Ordering::Acquire)),
                 idle: Mutex::new(VecDeque::new()),
                 waiting: AtomicU64::new(0),
@@ -394,7 +395,7 @@ impl ConnectionPool {
             connect: remaining,
             ..*timeouts
         };
-        let (sender, address) = self.dial(endpoint, &dial_timeouts).await?;
+        let (sender, address) = self.dial(endpoint, &slot, &dial_timeouts).await?;
         slot.counters.opened.fetch_add(1, Ordering::Relaxed);
         Ok(Lease::new(sender, address, Instant::now(), slot, permit))
     }

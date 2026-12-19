@@ -119,23 +119,25 @@ impl ConnectionPool {
     pub(super) async fn dial(
         &self,
         endpoint: &Endpoint,
+        slot: &super::EndpointPool,
         timeouts: &Timeouts,
     ) -> Result<(Sender, Option<SocketAddr>), CheckoutError> {
         // One timer owns the entire operation, including HTTP handshakes and
         // Unix sockets. Per-stage timers below may fail earlier, but can never
         // grant another connect budget after an earlier stage used it up.
-        connect_with_budget(timeouts.connect, self.dial_inner(endpoint, timeouts)).await
+        connect_with_budget(timeouts.connect, self.dial_inner(endpoint, slot, timeouts)).await
     }
 
     async fn dial_inner(
         &self,
         endpoint: &Endpoint,
+        slot: &super::EndpointPool,
         timeouts: &Timeouts,
     ) -> Result<(Sender, Option<SocketAddr>), CheckoutError> {
         // A Unix socket is not reached by address: there is nothing to
         // resolve, nothing to rotate, and nothing that can go stale.
         if let Some(path) = endpoint.target.unix_path() {
-            let sender = self.dial_unix(path, timeouts.connect).await?;
+            let sender = self.dial_unix(path, timeouts.connect, &slot.signals).await?;
             return Ok((sender, None));
         }
 
@@ -147,7 +149,7 @@ impl ConnectionPool {
             let Some(budget) = timeouts.connect.checked_sub(started.elapsed()) else {
                 break;
             };
-            match self.dial_one(address, budget).await {
+            match self.dial_one(address, budget, &slot.signals).await {
                 Ok(sender) => return Ok((sender, Some(address))),
                 Err(error) => last = Some(error),
             }
@@ -194,7 +196,12 @@ impl ConnectionPool {
     /// is refused at compile time on a platform that has none, so this is the
     /// only place that has to know.
     #[cfg(unix)]
-    async fn dial_unix(&self, path: &std::path::Path, budget: Duration) -> Result<Sender, CheckoutError> {
+    async fn dial_unix(
+        &self,
+        path: &std::path::Path,
+        budget: Duration,
+        signals: &super::Signals,
+    ) -> Result<Sender, CheckoutError> {
         let stream = match tokio::time::timeout(budget, tokio::net::UnixStream::connect(path)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) => {
@@ -203,18 +210,28 @@ impl ConnectionPool {
             Err(_) => return Err(CheckoutError::ConnectTimeout(budget)),
         };
         // No `set_nodelay`: Nagle is a TCP thing, and a Unix socket has none.
-        self.secure_and_handshake(stream, budget).await
+        self.secure_and_handshake(stream, budget, signals).await
     }
 
     #[cfg(not(unix))]
-    async fn dial_unix(&self, path: &std::path::Path, _budget: Duration) -> Result<Sender, CheckoutError> {
+    async fn dial_unix(
+        &self,
+        path: &std::path::Path,
+        _budget: Duration,
+        _signals: &super::Signals,
+    ) -> Result<Sender, CheckoutError> {
         Err(CheckoutError::Connect(format!(
             "{}: Unix sockets need a Unix-like operating system",
             path.display()
         )))
     }
 
-    async fn dial_one(&self, address: SocketAddr, budget: Duration) -> Result<Sender, CheckoutError> {
+    async fn dial_one(
+        &self,
+        address: SocketAddr,
+        budget: Duration,
+        signals: &super::Signals,
+    ) -> Result<Sender, CheckoutError> {
         let stream = match tokio::time::timeout(budget, TcpStream::connect(address)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) => return Err(CheckoutError::Connect(format!("{address}: {error}"))),
@@ -222,7 +239,7 @@ impl ConnectionPool {
         };
         // Interactive traffic; batching small writes only adds latency.
         let _ = stream.set_nodelay(true);
-        self.secure_and_handshake(stream, budget).await
+        self.secure_and_handshake(stream, budget, signals).await
     }
 
     /// Wrap a connected socket in TLS when the configuration asked for it, and
@@ -231,25 +248,30 @@ impl ConnectionPool {
     /// The handshake is bounded by the same deadline as the connection it is
     /// part of. A backend that accepts and then says nothing must not hold a
     /// slot for longer than dialling one would have.
-    async fn secure_and_handshake<IO>(&self, stream: IO, budget: Duration) -> Result<Sender, CheckoutError>
+    async fn secure_and_handshake<IO>(
+        &self,
+        stream: IO,
+        budget: Duration,
+        signals: &super::Signals,
+    ) -> Result<Sender, CheckoutError>
     where
         IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
     {
         match &self.tls {
-            None => self.handshake(TokioIo::new(stream)).await,
+            None => self.handshake(TokioIo::new(stream), signals).await,
             Some(tls) => {
                 let secured = match tokio::time::timeout(budget, tls.connect(stream)).await {
                     Ok(Ok(secured)) => secured,
                     Ok(Err(error)) => return Err(CheckoutError::Connect(error)),
                     Err(_) => return Err(CheckoutError::ConnectTimeout(budget)),
                 };
-                self.handshake(TokioIo::new(secured)).await
+                self.handshake(TokioIo::new(secured), signals).await
             }
         }
     }
 
     /// The HTTP handshake, over whichever transport got here.
-    async fn handshake<IO>(&self, io: TokioIo<IO>) -> Result<Sender, CheckoutError>
+    async fn handshake<IO>(&self, io: TokioIo<IO>, signals: &super::Signals) -> Result<Sender, CheckoutError>
     where
         IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -286,8 +308,8 @@ impl ConnectionPool {
                         .unwrap_or_else(|p| p.into_inner())
                         .sample(|connection| connection.current_max_send_streams())
                 });
-                let changed = self.h2_changed.clone();
-                let observer = self.h2_demand.observer();
+                let changed = signals.changed.clone();
+                let observer = signals.demand.observer();
                 #[cfg(test)]
                 let driver_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 #[cfg(test)]
@@ -386,7 +408,11 @@ mod deadline_tests {
             Default::default(),
             None,
         );
-        let Sender::Http2(sender) = pool.handshake(TokioIo::new(client)).await.unwrap() else {
+        let Sender::Http2(sender) = pool
+            .handshake(TokioIo::new(client), &Default::default())
+            .await
+            .unwrap()
+        else {
             unreachable!()
         };
         // Allow both drivers to consume the initial preface and SETTINGS/ACKs.
@@ -449,7 +475,8 @@ mod deadline_tests {
             None,
         );
         let budget = Duration::from_secs(1);
-        let result = connect_with_budget(budget, pool.handshake(TokioIo::new(client))).await;
+        let result =
+            connect_with_budget(budget, pool.handshake(TokioIo::new(client), &Default::default())).await;
         assert!(matches!(result, Err(CheckoutError::ConnectTimeout(_))));
         use tokio::io::AsyncReadExt;
         let mut bytes = Vec::new();
