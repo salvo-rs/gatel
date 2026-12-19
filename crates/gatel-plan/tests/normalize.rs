@@ -648,7 +648,7 @@ fn global_limits_are_configuration_not_constants() {
         r#"
 global {
     http ":8080"
-    limits header="8KiB" body="1MiB" handshake-timeout="5s" idle="30s" connections=500
+    limits header="8KiB" body="1MiB" handshake-timeout="5s" idle="30s" connections=500 requests=700 replay-memory="32MiB" h2-streams=45
 }
 
 site "*" { route "/" { respond "hi" } }
@@ -665,6 +665,9 @@ site "*" { route "/" { respond "hi" } }
         std::time::Duration::from_secs(30)
     );
     assert_eq!(spec.global.limits.max_connections, 500);
+    assert_eq!(spec.global.limits.max_requests, 700);
+    assert_eq!(spec.global.limits.replay_memory, gatel_model::ByteSize::mib(32));
+    assert_eq!(spec.global.limits.h2_streams, 45);
 }
 
 // ---------------------------------------------------------------------------

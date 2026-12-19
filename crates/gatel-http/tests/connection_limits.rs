@@ -218,3 +218,61 @@ async fn resetting_http2_before_response_head_does_not_leak_activity() {
         gateway.stop().await;
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn request_capacity_survives_reload_and_replay_is_refused_before_dial() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let gateway = Gateway::new("request-budgets");
+        let port = free_port();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = backend.local_addr().unwrap();
+        let config = |requests| {
+            format!(
+                r#"
+global {{ http "127.0.0.1:{port}"; limits requests={requests} replay-memory="4B" h2-streams=8 }}
+upstream "api" {{
+    endpoint "{address}"
+    retry mode="replay" attempts=2 buffer="1KiB"
+}}
+site "*" {{
+    route "/api" {{ proxy upstream="api" }}
+    route "/" {{ respond "ok" }}
+}}"#
+            )
+        };
+        assert!(matches!(
+            gateway.apply(&config(1)).await,
+            gatel_plan::Outcome::Started { .. }
+        ));
+        let addr = gateway.address();
+        let refused = request(
+            addr,
+            "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n",
+        )
+        .await;
+        assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+        assert!(refused.contains("replay memory exhausted"));
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /api HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let (mut peer, _) = backend.accept().await.unwrap();
+        assert!(head(&mut peer).await.starts_with(b"GET /api "));
+        assert!(get(addr, "/").await.starts_with("HTTP/1.1 503"));
+        assert!(matches!(
+            gateway.apply(&config(2)).await,
+            gatel_plan::Outcome::Reloaded { .. }
+        ));
+        assert!(get(addr, "/").await.ends_with("ok"));
+        gateway.apply(&config(1)).await;
+        assert!(get(addr, "/").await.starts_with("HTTP/1.1 503"));
+        peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+        assert!(head(&mut stream).await.starts_with(b"HTTP/1.1 204"));
+        assert!(get(addr, "/").await.ends_with("ok"));
+        drop(stream);
+        gateway.stop().await;
+    })
+    .await
+    .unwrap();
+}

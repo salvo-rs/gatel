@@ -52,6 +52,9 @@ impl HighWaterMark {
 }
 
 impl Gauge {
+    pub fn add(&self, delta: i64) {
+        self.0.fetch_add(delta, Ordering::Relaxed);
+    }
     pub const fn new() -> Self {
         Self(AtomicI64::new(0))
     }

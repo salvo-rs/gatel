@@ -92,6 +92,7 @@ impl Payload {
 /// Why a proxied request failed, mapped to what the client is told.
 #[derive(Debug)]
 enum ProxyError {
+    ReplayFull,
     MissingContext,
     /// Nothing is healthy, so there is nowhere to send it.
     NoEndpoint,
@@ -109,7 +110,7 @@ impl ProxyError {
     fn status(&self) -> StatusCode {
         match self {
             ProxyError::MissingContext => StatusCode::INTERNAL_SERVER_ERROR,
-            ProxyError::NoEndpoint => StatusCode::SERVICE_UNAVAILABLE,
+            ProxyError::ReplayFull | ProxyError::NoEndpoint => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::Checkout(CheckoutError::QueueFull { .. } | CheckoutError::QueueTimeout(_)) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -127,6 +128,7 @@ impl ProxyError {
     fn public_message(&self) -> &'static str {
         match self {
             ProxyError::MissingContext => "500 internal server error\n",
+            ProxyError::ReplayFull => "503 replay memory exhausted\n",
             ProxyError::NoEndpoint => "503 no healthy backend\n",
             ProxyError::Checkout(CheckoutError::QueueFull { .. } | CheckoutError::QueueTimeout(_)) => {
                 "503 backend at capacity\n"
@@ -141,6 +143,7 @@ impl ProxyError {
     fn detail(&self) -> String {
         match self {
             ProxyError::MissingContext => "missing dispatcher context".to_string(),
+            ProxyError::ReplayFull => "replay memory exhausted".to_string(),
             ProxyError::NoEndpoint => "no eligible endpoint".to_string(),
             ProxyError::Checkout(error) => error.summary(),
             ProxyError::Timeout(stage, after) => format!("{stage} exceeded {after:?}"),
@@ -176,6 +179,11 @@ impl Handler for ProxyTerminal {
                 // the gateway's own and an error page may replace it. A status
                 // the backend itself returned is not marked.
                 depot.insert("gatel.generated", true);
+                if matches!(error, ProxyError::ReplayFull) && request.version() != http::Version::HTTP_2 {
+                    response
+                        .headers_mut()
+                        .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+                }
                 response.status_code(error.status());
                 let _ = response.write_body(error.public_message());
             }
@@ -487,6 +495,15 @@ impl ProxyTerminal {
         }) else {
             return Ok(Payload::Streaming);
         };
+        let mut buffered = crate::request_budget::Buffered(Bytes::new(), None);
+        if let Some(replay) = request.extensions().get::<crate::request_budget::Replay>() {
+            let Some(permit) = replay.0.reserve(length) else {
+                replay.1.replay_rejected.increment();
+                return Err(ProxyError::ReplayFull);
+            };
+            replay.1.replay_reserved.add(length as i64);
+            buffered.1 = Some((permit, replay.1.clone()));
+        }
         let mut body = request.take_body();
         let cap = usize::try_from(length.min(max_buffer)).unwrap_or(usize::MAX);
         let mut collected = BytesMut::with_capacity(cap.min(64 * 1024));
@@ -499,7 +516,7 @@ impl ProxyTerminal {
             };
             let frame = frame.map_err(|error| ProxyError::ClientBody(error.to_string()))?;
             if let Some(data) = frame.data_ref() {
-                if (collected.len() as u64).saturating_add(data.len() as u64) > max_buffer {
+                if (collected.len() as u64).saturating_add(data.len() as u64) > length {
                     return Err(ProxyError::ClientBody(
                         "client sent more bytes than declared for replay buffer".into(),
                     ));
@@ -507,7 +524,8 @@ impl ProxyTerminal {
                 collected.extend_from_slice(data);
             }
         }
-        Ok(Payload::Buffered(collected.freeze()))
+        buffered.0 = collected.freeze();
+        Ok(Payload::Buffered(Bytes::from_owner(buffered)))
     }
 }
 

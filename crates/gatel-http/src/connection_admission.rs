@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) struct Admission {
+    pub budgets: Arc<crate::request_budget::Budgets>,
     slots: Arc<Semaphore>,
     capacity: Mutex<Capacity>,
 }
@@ -17,6 +18,7 @@ impl Admission {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             slots: Arc::new(Semaphore::new(0)),
+            budgets: Arc::default(),
             capacity: Mutex::new(Capacity {
                 allocated: 0,
                 wanted: 0,

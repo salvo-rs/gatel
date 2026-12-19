@@ -202,6 +202,36 @@ const UPSTREAM: &[&str] = &["upstream"];
 
 fn listeners(metrics: &Metrics, out: &mut String) {
     let series = metrics.listeners.snapshot();
+    for (name, help, counter) in [
+        (
+            "gatel_requests_rejected_total",
+            "Requests refused at server capacity.",
+            true,
+        ),
+        (
+            "gatel_replay_rejected_total",
+            "Requests refused at the replay memory limit.",
+            true,
+        ),
+        (
+            "gatel_replay_reserved_bytes",
+            "Bytes reserved for replayable requests.",
+            false,
+        ),
+    ] {
+        family(out, name, help, if counter { "counter" } else { "gauge" });
+        for (labels, listener) in &series {
+            match name {
+                "gatel_requests_rejected_total" => {
+                    point(out, name, LISTENER, labels, &[], listener.requests_rejected.get())
+                }
+                "gatel_replay_rejected_total" => {
+                    point(out, name, LISTENER, labels, &[], listener.replay_rejected.get())
+                }
+                _ => point(out, name, LISTENER, labels, &[], listener.replay_reserved.get()),
+            }
+        }
+    }
 
     family(out, "gatel_connections_total", "Connections accepted.", "counter");
     for (labels, listener) in &series {
