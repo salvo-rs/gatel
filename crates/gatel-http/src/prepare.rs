@@ -334,7 +334,7 @@ fn root_router(dispatcher: Dispatcher) -> Router {
             path_state.forward(usize::MAX >> 2);
             true
         })
-        .goal(dispatcher)
+        .goal(dispatcher.indexed())
 }
 
 fn terminal_name(terminal: &Terminal) -> &'static str {

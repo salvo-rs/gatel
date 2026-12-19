@@ -145,15 +145,16 @@ impl Dispatcher {
         &'a self,
         request: &Request,
     ) -> Result<(&'a PreparedSite, &'a PreparedRoute), NoMatch<'a>> {
-        self.resolve_with_client_ip(request, self.client_ip(request))
+        self.resolve_with_client_ip(request, self.client_ip(request), &request_host(request), &[])
     }
 
     fn resolve_with_client_ip<'a>(
         &'a self,
         request: &Request,
         client_ip: Option<IpAddr>,
+        host: &str,
+        indexes: &[Option<RouteIndex>],
     ) -> Result<(&'a PreparedSite, &'a PreparedRoute), NoMatch<'a>> {
-        let host = request_host(request);
         let method = request.method().as_str();
         let uri = request.uri();
         let path = gatel_plan::routing_path(uri.path()).ok_or(NoMatch::InvalidPath)?;
@@ -161,7 +162,7 @@ impl Dispatcher {
 
         let headers = SalvoHeaders(request);
         let context = MatchContext {
-            host: &host,
+            host,
             method,
             path: &path,
             query,
@@ -170,16 +171,17 @@ impl Dispatcher {
             tls: self.tls,
         };
 
-        let site = self
+        let (position, site) = self
             .sites
             .iter()
-            .find(|site| site.host.matches(&host))
+            .enumerate()
+            .find(|(_, site)| site.host.matches(host))
             .ok_or(NoMatch::Host)?;
-        let route = site
-            .routes
-            .iter()
-            .find(|route| route.accepts(&context))
-            .ok_or(NoMatch::Site(site))?;
+        let route = match indexes.get(position).and_then(Option::as_ref) {
+            Some(index) => index.find(&site.routes, &context),
+            None => site.routes.iter().find(|route| route.accepts(&context)),
+        }
+        .ok_or(NoMatch::Site(site))?;
         Ok((site, route))
     }
 
@@ -243,16 +245,85 @@ fn peer_ip(request: &Request) -> Option<IpAddr> {
 /// The host a request is for: the `Host` header, or the authority for
 /// HTTP/2, lowercased and without the port.
 pub fn request_host(request: &Request) -> String {
-    let Some(authority) = crate::proxy::validate_request_authority(request).ok().flatten() else {
-        return String::new();
-    };
-    let host = authority
-        .parse::<http::uri::Authority>()
-        .map(|parsed| parsed.host().to_string())
-        .unwrap_or(authority);
-    host.trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase()
+    validated_host(request).unwrap_or_default()
+}
+
+fn validated_host(request: &Request) -> Result<String, &'static str> {
+    Ok(crate::proxy::validate_request_authority(request)?
+        .map(|a| {
+            a.host()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default())
+}
+
+#[derive(Default)]
+struct RouteIndex {
+    exact: std::collections::HashMap<String, Vec<usize>>,
+    prefixes: Vec<usize>,
+}
+
+impl RouteIndex {
+    fn build(site: &PreparedSite) -> Option<Self> {
+        if site.routes.len() < 32 || !site.routes.iter().any(|r| matches!(r.path, PathMatch::Exact(_))) {
+            return None;
+        }
+        let mut index = Self::default();
+        for (i, route) in site.routes.iter().enumerate() {
+            match &route.path {
+                PathMatch::Exact(path) => index.exact.entry(path.clone()).or_default().push(i),
+                PathMatch::Prefix(_) => index.prefixes.push(i),
+            }
+        }
+        Some(index)
+    }
+
+    fn find<'a>(&self, routes: &'a [PreparedRoute], context: &MatchContext<'_>) -> Option<&'a PreparedRoute> {
+        let mut exact = self
+            .exact
+            .get(context.path)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut prefixes = self.prefixes.as_slice();
+        // Merge sorted positions so method and matcher failures still fall through.
+        while !exact.is_empty() || !prefixes.is_empty() {
+            let next = if prefixes.is_empty() || (!exact.is_empty() && exact[0] < prefixes[0]) {
+                &mut exact
+            } else {
+                &mut prefixes
+            };
+            let route = &routes[next[0]];
+            *next = &next[1..];
+            if route.accepts(context) {
+                return Some(route);
+            }
+        }
+        None
+    }
+}
+
+// Keep public Dispatcher construction unchanged. The prepared service owns
+// both the immutable route tables and the matching generation's indexes.
+struct Indexed {
+    dispatcher: Dispatcher,
+    indexes: Vec<Option<RouteIndex>>,
+}
+
+#[async_trait]
+impl Handler for Indexed {
+    async fn handle(
+        &self,
+        request: &mut Request,
+        depot: &mut Depot,
+        response: &mut Response,
+        _ctrl: &mut FlowCtrl,
+    ) {
+        self.dispatcher
+            .dispatch(request, depot, response, &self.indexes)
+            .await;
+    }
 }
 
 /// What Gatel answers when no route claimed the request.
@@ -279,6 +350,7 @@ impl Dispatcher {
         depot: &mut Depot,
         response: &mut Response,
         context: &mut gatel_plan::RequestContext,
+        indexes: &[Option<RouteIndex>],
     ) -> Option<Selected> {
         // Before routing, and before every guard. A certificate authority
         // asking for a challenge is not a visitor: `force-https` must not
@@ -293,13 +365,13 @@ impl Dispatcher {
             return None;
         }
 
-        if crate::proxy::validate_request_authority(request).is_err() {
+        let Ok(host) = validated_host(request) else {
             self.metrics.unmatched_requests.increment();
             depot.insert("gatel.generated", true);
             response.status_code(StatusCode::BAD_REQUEST);
             let _ = response.write_body("400 invalid or conflicting host authority\n");
             return None;
-        }
+        };
 
         // Before routing, because the limit belongs to the listener rather than
         // to whichever route happens to claim the request, and because a client
@@ -319,7 +391,7 @@ impl Dispatcher {
 
         // No route means no series to attribute a request to, and a path is
         // not a label, so an unmatched request is counted on the listener.
-        let (chain, measure) = match self.resolve_with_client_ip(request, context.client_ip) {
+        let (chain, measure) = match self.resolve_with_client_ip(request, context.client_ip, &host, indexes) {
             Err(NoMatch::InvalidPath) => {
                 self.metrics.unmatched_requests.increment();
                 depot.insert("gatel.generated", true);
@@ -369,8 +441,28 @@ impl Handler for Dispatcher {
         response: &mut Response,
         _ctrl: &mut FlowCtrl,
     ) {
+        self.dispatch(request, depot, response, &[]).await;
+    }
+}
+
+impl Dispatcher {
+    pub(crate) fn indexed(self) -> impl Handler {
+        let indexes = self.sites.iter().map(RouteIndex::build).collect();
+        Indexed {
+            dispatcher: self,
+            indexes,
+        }
+    }
+
+    async fn dispatch(
+        &self,
+        request: &mut Request,
+        depot: &mut Depot,
+        response: &mut Response,
+        indexes: &[Option<RouteIndex>],
+    ) {
         let mut context = gatel_plan::RequestContext::new(self.client_ip(request), self.tls);
-        let selected = self.select_chain(request, depot, response, &mut context);
+        let selected = self.select_chain(request, depot, response, &mut context, indexes);
         // Even host misses and early responses carry the same listener facts.
         context.install(depot);
         let Some(Selected { chain, measure }) = selected else {
@@ -445,6 +537,35 @@ mod tests {
             host: HostMatch::parse(host).unwrap(),
             routes,
             fallback: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn index_agrees_with_linear_lookup_on_fallbacks_and_encoded_paths() {
+        let mut routes = (0..40)
+            .map(|n| route(&format!("id{n}"), &format!("/r{n}"), MethodMatch::Any, vec![]))
+            .collect::<Vec<_>>();
+        routes.push(route(
+            "post",
+            "/api/x",
+            MethodMatch::parse(&["POST".into()]).unwrap(),
+            vec![],
+        ));
+        routes.push(route("prefix", "/api/*", MethodMatch::Any, vec![]));
+        routes.push(route("later", "/api/x", MethodMatch::Any, vec![]));
+        let d = dispatcher(vec![site("example.com", routes)]);
+        let indexes = [RouteIndex::build(&d.sites[0])];
+        assert!(indexes[0].is_some());
+        for path in ["/r0", "/r39", "/api/x", "/api/%78", "/api", "/miss"] {
+            for method in ["POST", "GET"] {
+                let req = request("example.com", method, path);
+                let lookup = |idx: &[Option<RouteIndex>]| {
+                    d.resolve_with_client_ip(&req, None, "example.com", idx)
+                        .ok()
+                        .map(|(_, r)| r.id.name().to_owned())
+                };
+                assert_eq!(lookup(&indexes), lookup(&[]));
+            }
         }
     }
 

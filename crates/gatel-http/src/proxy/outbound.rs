@@ -44,7 +44,9 @@ const CLIENT_FORWARDING: [&str; 6] = [
 ///
 /// Rejects multiple `Host` header fields, userinfo (`@`), malformed `Host`
 /// values, and requests whose URI authority disagrees with `Host`.
-pub(crate) fn validate_request_authority(request: &Request) -> Result<Option<String>, &'static str> {
+pub(crate) fn validate_request_authority(
+    request: &Request,
+) -> Result<Option<http::uri::Authority>, &'static str> {
     let mut hosts = request.headers().get_all(http::header::HOST).iter();
     let host_raw = match (hosts.next(), hosts.next()) {
         (None, _) => None,
@@ -61,7 +63,7 @@ pub(crate) fn validate_request_authority(request: &Request) -> Result<Option<Str
         {
             return Err("conflicting URI authority and Host header");
         }
-        return Ok(Some(uri_auth.as_str().to_string()));
+        return Ok(Some(uri_auth.clone()));
     }
 
     let Some(host_text) = host_raw.filter(|text| !text.is_empty()) else {
@@ -73,7 +75,7 @@ pub(crate) fn validate_request_authority(request: &Request) -> Result<Option<Str
     if parsed.as_str().contains('@') {
         return Err("userinfo is not allowed in Host");
     }
-    Ok(Some(parsed.as_str().to_string()))
+    Ok(Some(parsed))
 }
 
 /// Extract the validated authority (`host[:port]` or `[ipv6][:port]`) the client asked for.
@@ -81,6 +83,7 @@ pub(super) fn client_authority(request: &Request) -> String {
     validate_request_authority(request)
         .ok()
         .flatten()
+        .map(|a| a.as_str().to_owned())
         .unwrap_or_default()
 }
 
