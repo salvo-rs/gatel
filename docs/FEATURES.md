@@ -288,3 +288,11 @@ background supervisor and a route table, and adopting a second set would split
 "a renewal is not a configuration change" across two places that both believe
 it.
 See [CERTON.md](CERTON.md) for the exact policy, persistence and publication split.
+
+### File worker capacity
+
+File resolution, opening and metadata checks, precompressed sibling checks and
+inline reads share a process limit of 64 queued or running blocking jobs.
+A caller waiting longer than 100 ms for a slot gets a non-cacheable 503.
+The blocking closure owns its slot even if the HTTP request is cancelled.
+Directory enumeration and streaming reads still use Tokio filesystem I/O.

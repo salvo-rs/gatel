@@ -19,6 +19,7 @@ mod encoding_accept;
 pub mod error_pages;
 mod file_body;
 mod file_encoding;
+mod file_jobs;
 mod file_listing;
 mod file_metadata;
 mod file_path;

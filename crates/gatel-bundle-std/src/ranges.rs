@@ -46,15 +46,23 @@ pub struct OpenedFile {
 
 impl OpenedFile {
     pub async fn open(path: &Path) -> Result<Self, std::io::Error> {
-        let file = tokio::fs::File::open(path).await?;
-        let metadata = file.metadata().await?;
+        let path = path.to_owned();
+        crate::file_jobs::run(move || Self::open_sync(&path)).await?
+    }
+
+    pub(crate) fn open_sync(path: &Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "not a regular file",
             ));
         }
-        Ok(Self { file, metadata })
+        Ok(Self {
+            file: tokio::fs::File::from_std(file),
+            metadata,
+        })
     }
 
     pub fn metadata(&self) -> &std::fs::Metadata {
@@ -234,24 +242,22 @@ pub(crate) async fn deliver_with_bulk(
         // the path. Read directly into the outgoing buffer in one worker.
         let mut file = file.into_std().await;
         if length < crate::file_body::POOLED_MIN as u64 {
-            let buffer = tokio::task::spawn_blocking(move || {
+            let buffer = crate::file_jobs::run(move || {
                 if start != 0 {
                     std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start))?;
                 }
                 crate::file_body::read_exact_prefix(file, length as usize)
             })
-            .await
-            .map_err(std::io::Error::other)??;
+            .await??;
             response.body(ResBody::Once(buffer.into()));
         } else {
-            let buffer = tokio::task::spawn_blocking(move || {
+            let buffer = crate::file_jobs::run(move || {
                 if start != 0 {
                     std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start))?;
                 }
                 crate::file_body::read_bytes(file, length as usize)
             })
-            .await
-            .map_err(std::io::Error::other)??;
+            .await??;
             response.body(ResBody::Once(buffer));
         }
         return Ok(());
