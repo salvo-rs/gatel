@@ -208,6 +208,7 @@ pub struct Route {
     pub duration: Histogram,
     pub response_bytes: Counter,
     pub in_flight: Gauge,
+    pub cancelled_before_head: Counter,
 }
 
 impl Route {

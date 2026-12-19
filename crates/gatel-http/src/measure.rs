@@ -23,6 +23,7 @@ use salvo_core::http::{ResBody, Response};
 pub struct Measure {
     route: Arc<RouteMetrics>,
     started: Instant,
+    completed: bool,
 }
 
 impl Measure {
@@ -33,12 +34,22 @@ impl Measure {
         Self {
             route,
             started: Instant::now(),
+            completed: false,
         }
     }
 
-    fn finish(&self, status: u16, bytes: u64) {
-        self.route.in_flight.decrement();
+    fn finish(mut self, status: u16, bytes: u64) {
+        self.completed = true;
         self.route.completed(status, self.started.elapsed(), bytes);
+    }
+}
+
+impl Drop for Measure {
+    fn drop(&mut self) {
+        self.route.in_flight.decrement();
+        if !self.completed {
+            self.route.cancelled_before_head.increment();
+        }
     }
 }
 
@@ -174,12 +185,30 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn cancelling_before_observe_only_releases_the_in_flight_request() {
+        let route = Arc::new(RouteMetrics::default());
+        let measure = Measure::start(route.clone());
+        let task = tokio::spawn(async move {
+            let _measure = measure;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(route.in_flight.get(), 1);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(route.in_flight.get(), 0);
+        assert_eq!(route.cancelled_before_head.get(), 1);
+        assert_eq!(route.requests(Class::Success), 0);
+    }
+
     #[test]
     fn a_body_already_in_memory_is_counted_at_once() {
         let route = Arc::new(RouteMetrics::default());
         let mut response = response(ResBody::Once(Bytes::from_static(b"hello")), 200);
         observe(&mut response, Measure::start(Arc::clone(&route)));
         assert_eq!(route.requests(Class::Success), 1);
+        assert_eq!(route.cancelled_before_head.get(), 0);
         assert_eq!(route.response_bytes.get(), 5);
         assert_eq!(route.in_flight.get(), 0);
     }
@@ -206,6 +235,7 @@ mod tests {
             frame.unwrap();
         }
         assert_eq!(route.requests(Class::Success), 1);
+        assert_eq!(route.cancelled_before_head.get(), 0);
         assert_eq!(route.response_bytes.get(), 3);
         assert_eq!(route.in_flight.get(), 0);
     }
@@ -220,6 +250,7 @@ mod tests {
         drop(response);
         assert_eq!(route.in_flight.get(), 0, "a dropped body is a finished request");
         assert_eq!(route.requests(Class::Success), 1);
+        assert_eq!(route.cancelled_before_head.get(), 0);
         assert_eq!(route.response_bytes.get(), 0, "nothing reached the client");
     }
 }

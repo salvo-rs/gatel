@@ -318,6 +318,23 @@ fn routes(metrics: &Metrics, out: &mut String) {
 
     family(
         out,
+        "gatel_requests_cancelled_before_head_total",
+        "Route requests cancelled before a response was observed.",
+        "counter",
+    );
+    for (labels, route) in &series {
+        point(
+            out,
+            "gatel_requests_cancelled_before_head_total",
+            SITE_ROUTE,
+            labels,
+            &[],
+            route.cancelled_before_head.get(),
+        );
+    }
+
+    family(
+        out,
         "gatel_response_bytes_total",
         "Response body bytes written to clients.",
         "counter",
