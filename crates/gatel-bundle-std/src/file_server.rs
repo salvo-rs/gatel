@@ -336,7 +336,12 @@ impl Handler for FileServer {
                 let _ = response.write_body("404 not found\n");
                 return;
             }
-            Err(error) => return unreadable(&self.root, &error, depot, response),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    tracing::warn!(target: "gatel::file", event = "resolve_task_failed", %error);
+                }
+                return file_error(&error, depot, response);
+            }
         };
         let dynamic =
             crate::file_encoding::available(depot, request, opened.metadata().len(), content_type(&file));
@@ -458,12 +463,18 @@ impl Handler for FileServer {
 
 /// The file was there a moment ago and cannot be read now.
 fn unreadable(source: &std::path::Path, error: &std::io::Error, depot: &mut Depot, response: &mut Response) {
-    tracing::warn!(
-        target: "gatel::file",
-        event = "read_failed",
-        file = %source.display(),
-        %error,
-    );
+    if error.kind() != std::io::ErrorKind::WouldBlock {
+        tracing::warn!(
+            target: "gatel::file",
+            event = "read_failed",
+            file = %source.display(),
+            %error,
+        );
+    }
+    file_error(error, depot, response);
+}
+
+fn file_error(error: &std::io::Error, depot: &mut Depot, response: &mut Response) {
     crate::generated(depot);
     let busy = error.kind() == std::io::ErrorKind::WouldBlock;
     response.status_code(if busy {
