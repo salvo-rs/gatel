@@ -353,24 +353,26 @@ async fn serve_connection(
             .hyper_handler(local.into(), peer.into(), scheme, None, ConnCtrl::new(), None);
     let (stream, output) = crate::socket_output::configure(stream, !runtime.is_tls());
     let work = crate::connection_work::ConnectionWork::default();
-    let request_work = work.clone();
     let activity = crate::connection_activity::Activity::new();
     let request_activity = activity.clone();
     let handler = Arc::new((handler, output));
     let write_stall = limits.write_stall;
     let pressure = generation.runtime.pressure.clone();
-    let replay = crate::request_budget::Replay(budgets.replay.clone(), metrics.clone());
+    let proxy = Arc::new(crate::request_budget::ProxyContext {
+        work: work.clone(),
+        replay: budgets.replay.clone(),
+        listener: metrics.clone(),
+    });
     let handler = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
         let h2 = request.version() == http::Version::HTTP_2;
         let http1 = request.version() == hyper::Version::HTTP_11;
-        request.extensions_mut().insert(request_work.clone());
         let mut active = request_activity.request();
         active.permit = budgets.requests.reserve(1);
         let rejected = active.permit.is_none();
         if rejected {
-            replay.1.requests_rejected.increment();
+            proxy.listener.requests_rejected.increment();
         } else {
-            request.extensions_mut().insert(replay.clone());
+            request.extensions_mut().insert(proxy.clone());
         }
         let handler = handler.clone();
         let delivery = write_stall.map(|d| (d, pressure.clone()));

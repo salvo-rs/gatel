@@ -454,8 +454,8 @@ impl ProxyTerminal {
                     &endpoint.id,
                     request
                         .extensions()
-                        .get::<crate::connection_work::ConnectionWork>()
-                        .cloned(),
+                        .get::<Arc<crate::request_budget::ProxyContext>>()
+                        .map(|ctx| ctx.work.clone()),
                 );
                 return Ok(attempt);
             }
@@ -516,13 +516,16 @@ impl ProxyTerminal {
             return Ok(Payload::Streaming);
         };
         let mut buffered = crate::request_budget::Buffered(Bytes::new(), None);
-        if let Some(replay) = request.extensions().get::<crate::request_budget::Replay>() {
-            let Some(permit) = replay.0.reserve(length) else {
-                replay.1.replay_rejected.increment();
+        if let Some(ctx) = request
+            .extensions()
+            .get::<Arc<crate::request_budget::ProxyContext>>()
+        {
+            let Some(permit) = ctx.replay.reserve(length) else {
+                ctx.listener.replay_rejected.increment();
                 return Err(ProxyError::ReplayFull);
             };
-            replay.1.replay_reserved.add(length as i64);
-            buffered.1 = Some((permit, replay.1.clone()));
+            ctx.listener.replay_reserved.add(length as i64);
+            buffered.1 = Some((permit, ctx.listener.clone()));
         }
         let mut body = request.take_body();
         let cap = usize::try_from(length.min(max_buffer)).unwrap_or(usize::MAX);
