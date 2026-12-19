@@ -179,6 +179,7 @@ pub struct Process {
 
 #[derive(Debug, Default)]
 pub struct Pressure {
+    pub ages: Arc<crate::ages::Ages>,
     pub pinned_generations: Gauge,
     pub drain: Histogram,
     pub transport_wait: Histogram,

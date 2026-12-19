@@ -131,7 +131,7 @@ impl Body for Delivery {
 
 pub(crate) fn response<B>(
     inner: B,
-    request: Request,
+    mut request: Request,
     h2: bool,
     timeout: Option<(Duration, Arc<Pressure>)>,
 ) -> Either<Active<B>, Delivery>
@@ -139,7 +139,11 @@ where
     B: Body<Data = Bytes> + Send + Unpin + 'static,
     B::Error: Into<salvo_core::BoxedError> + Send,
 {
-    let Some((limit, pressure)) = timeout.filter(|_| h2 && !inner.is_end_stream()) else {
+    let Some((limit, pressure)) = timeout.filter(|_| !inner.is_end_stream()) else {
+        return Either::Left(Active::new(inner, request));
+    };
+    request.age = Some(pressure.ages.begin());
+    if !h2 {
         return Either::Left(Active::new(inner, request));
     };
     let (demand, mut requests) = mpsc::channel::<oneshot::Sender<Item>>(1);

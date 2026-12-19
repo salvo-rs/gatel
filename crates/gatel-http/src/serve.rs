@@ -365,15 +365,15 @@ async fn serve_connection(
         let http1 = request.version() == hyper::Version::HTTP_11;
         request.extensions_mut().insert(request_work.clone());
         let mut active = request_activity.request();
-        active.1 = budgets.requests.reserve(1);
-        let rejected = active.1.is_none();
+        active.permit = budgets.requests.reserve(1);
+        let rejected = active.permit.is_none();
         if rejected {
             replay.1.requests_rejected.increment();
         } else {
             request.extensions_mut().insert(replay.clone());
         }
         let handler = handler.clone();
-        let delivery = write_stall.filter(|_| h2).map(|d| (d, pressure.clone()));
+        let delivery = write_stall.map(|d| (d, pressure.clone()));
         async move {
             if rejected {
                 let mut response = http::Response::new(Default::default());

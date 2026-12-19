@@ -158,6 +158,18 @@ fn process(metrics: &Metrics, out: &mut String) {
     let pressure = &process.pressure;
     family(
         out,
+        "gatel_active_responses",
+        "Outstanding application bodies by approximate age in seconds when write-stall is enabled.",
+        "gauge",
+    );
+    for (age, n) in ["lt1", "1to9", "10to59", "ge60"]
+        .into_iter()
+        .zip(pressure.ages.snapshot())
+    {
+        let _ = writeln!(out, r#"gatel_active_responses{{age="{age}"}} {n}"#);
+    }
+    family(
+        out,
         "gatel_pinned_generations",
         "Configuration generations held by live connections.",
         "gauge",
