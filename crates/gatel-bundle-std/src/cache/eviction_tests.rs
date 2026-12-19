@@ -35,10 +35,23 @@ fn a_large_insert_evicts_oldest_copies_in_bulk_and_preserves_accounting() {
     assert!(cache.get(&key(1), "").is_none());
     assert!(cache.get(&key(0), "").is_some());
     assert!(cache.get(&key(10_000), "").is_some());
-    let contents = cache.contents.lock().unwrap();
-    let charged: u64 = contents.held.values().flatten().map(|copy| copy.weight).sum();
+    let charged: u64 = (0..cache.contents.len())
+        .map(|i| {
+            let contents = cache.lock(i);
+            assert_eq!(contents.held.len(), contents.vary.len());
+            assert_eq!(
+                contents.lru.len(),
+                contents.held.values().map(Vec::len).sum::<usize>()
+            );
+            contents
+                .held
+                .values()
+                .flatten()
+                .map(|copy| copy.weight)
+                .sum::<u64>()
+        })
+        .sum();
     assert_eq!(cache.held_bytes(), charged);
-    assert_eq!(contents.held.len(), contents.vary.len());
 }
 
 #[test]
@@ -85,19 +98,51 @@ fn concurrent_hits_remain_coherent_during_large_insertions() {
 }
 
 #[test]
-fn weighted_cutoff_matches_sorted_lru_for_every_budget() {
-    for count in 1..=32u64 {
-        let input: Vec<_> = (0..count)
-            .map(|index| ((index * 13) % 37, 1 + (index * 17) % 23))
-            .collect();
-        let mut ordered = input.clone();
-        ordered.sort_unstable();
-        let mut consumed = 0;
-        for (tick, weight) in ordered {
-            for excess in consumed + 1..=consumed + weight {
-                assert_eq!(eviction_cutoff(&mut input.clone(), excess), tick);
-            }
-            consumed += weight;
+fn weighted_eviction_preserves_global_lru_across_shards() {
+    for extra in 0..=64 {
+        let weight = entry(1).weight(&key(0), "", &[]);
+        let cache = Store::new(weight * 64);
+        for i in 0..64 {
+            cache.put(key(i), String::new(), vec![], entry(1));
         }
+        // Touch the oldest and force a weighted eviction from several shards.
+        assert!(cache.get(&key(0), "").is_some());
+        let incoming = (weight * (extra + 1) / 2).max(weight);
+        cache.put(
+            key(64),
+            String::new(),
+            vec![],
+            entry((incoming - weight + 1) as usize),
+        );
+        assert!(cache.get(&key(0), "").is_some());
+        for i in 1..64 {
+            assert_eq!(
+                cache.get(&key(i), "").is_none(),
+                i as u64 <= incoming.div_ceil(weight)
+            );
+        }
+        assert!(cache.held_bytes() <= cache.max_bytes);
     }
+}
+
+#[test]
+fn concurrent_publication_never_exceeds_the_shared_charge() {
+    let store = Store::new(16 * 1024);
+    std::thread::scope(|scope| {
+        for worker in 0..8 {
+            let store = &store;
+            scope.spawn(move || {
+                for i in 0..300 {
+                    let key = key(worker * 1000 + i);
+                    store.put(key.clone(), String::new(), vec![], entry(300));
+                    let _ = store.get(&key, "");
+                    if i % 3 == 0 {
+                        store.invalidate(&key);
+                    }
+                    assert!(store.held_bytes() <= store.max_bytes);
+                }
+            });
+        }
+    });
+    assert_eq!(store.len(), store.remembered_resources());
 }
