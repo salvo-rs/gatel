@@ -187,3 +187,7 @@ Pending 达到期限会结束传输，包括升级后的阻塞写入。隧道原
 启用 write-stall 后，`gatel_write_wait_seconds` 记录传输写入从阻塞到恢复或超时的时长，
 `gatel_write_stalls_total` 和 `gatel_h2_delivery_stalls_total` 分别统计传输层与单流超时。
 这些指标不使用配置代号或流 ID 作为标签。
+
+启用 `write-stall` 时，`gatel_active_responses` 按响应头生成后仍由应用持有的正文年龄分组。
+`age` 的四个固定值为 `lt1`、`1to9`、`10to59`、`ge60`，单位秒，按单调时钟整秒近似。
+取消、超时或正文交给协议层后移除，已在内核或协议缓冲区的字节不计入。

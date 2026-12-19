@@ -34,7 +34,11 @@ impl Activity {
 
     pub fn request(&self) -> Request {
         self.0.send_modify(|state| state.active += 1);
-        Request(self.clone(), None)
+        Request {
+            activity: self.clone(),
+            permit: None,
+            age: None,
+        }
     }
 
     pub async fn expired(&self, timeout: Duration) {
@@ -54,11 +58,15 @@ impl Activity {
     }
 }
 
-pub(crate) struct Request(Activity, pub Option<crate::request_budget::Permit>);
+pub(crate) struct Request {
+    activity: Activity,
+    pub permit: Option<crate::request_budget::Permit>,
+    pub age: Option<gatel_observe::ages::Active>,
+}
 
 impl Drop for Request {
     fn drop(&mut self) {
-        self.0.0.send_modify(|state| {
+        self.activity.0.send_modify(|state| {
             state.active -= 1;
             if state.active == 0 {
                 state.idle_since = Instant::now();

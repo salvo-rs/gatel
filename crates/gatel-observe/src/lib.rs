@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod ages;
 pub mod blocking;
 pub mod health;
 pub mod instrument;
