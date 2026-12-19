@@ -223,7 +223,7 @@ async fn resetting_http2_before_response_head_does_not_leak_activity() {
 async fn request_capacity_survives_reload_and_replay_is_refused_before_dial() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let gateway = Gateway::new("request-budgets");
-        let port = free_port();
+        let port = gateway.reserve_http_port();
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = backend.local_addr().unwrap();
         let config = |requests| {
@@ -296,7 +296,7 @@ async fn stalled_h2_stream_returns_capacity_and_preserves_its_connection() {
                 }
             }
         });
-        let port = free_port();
+        let port = gateway.reserve_http_port();
         let config = format!(
             r#"
 global {{ http "127.0.0.1:{port}"; limits requests=1 write-stall="200ms" }}
