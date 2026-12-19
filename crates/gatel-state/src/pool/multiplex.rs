@@ -284,7 +284,7 @@ impl ConnectionPool {
         &self,
         endpoint: &Arc<Endpoint>,
         slot: Arc<EndpointPool>,
-        waiting_guard: &mut super::WaitingGuard,
+        waiting_guard: &mut super::WaitingGuard<'_>,
         timeouts: &Timeouts,
     ) -> Result<Lease, CheckoutError> {
         let mut queue_deadline = tokio::time::Instant::now() + timeouts.queue;
@@ -309,6 +309,7 @@ impl ConnectionPool {
                     }
                     dials += 1;
                     let started = tokio::time::Instant::now();
+                    waiting_guard.dialing = Some(std::time::Instant::now());
                     let result = self
                         .dial(
                             endpoint,
@@ -319,6 +320,7 @@ impl ConnectionPool {
                             },
                         )
                         .await;
+                    waiting_guard.dial_time += waiting_guard.dialing.take().unwrap().elapsed();
                     let elapsed = started.elapsed();
                     connect_budget = connect_budget.saturating_sub(elapsed);
                     queue_deadline += elapsed;

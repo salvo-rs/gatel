@@ -483,6 +483,163 @@ fn upstreams(metrics: &Metrics, out: &mut String) {
 
     family(
         out,
+        "gatel_upstream_pool_waiting",
+        "Checkouts awaiting capacity or H2 connection setup at census.",
+        "gauge",
+    );
+    for (labels, upstream) in &series {
+        point(
+            out,
+            "gatel_upstream_pool_waiting",
+            UPSTREAM,
+            labels,
+            &[],
+            upstream.pool_waiting.get(),
+        );
+    }
+    family(
+        out,
+        "gatel_upstream_pool_opened",
+        "Connections opened by the current pool at census.",
+        "gauge",
+    );
+    for (labels, upstream) in &series {
+        point(
+            out,
+            "gatel_upstream_pool_opened",
+            UPSTREAM,
+            labels,
+            &[],
+            upstream.pool_opened.get(),
+        );
+    }
+    family(
+        out,
+        "gatel_upstream_pool_reused",
+        "Reuses by the current pool at census.",
+        "gauge",
+    );
+    for (labels, upstream) in &series {
+        point(
+            out,
+            "gatel_upstream_pool_reused",
+            UPSTREAM,
+            labels,
+            &[],
+            upstream.pool_reused.get(),
+        );
+    }
+    family(
+        out,
+        "gatel_upstream_pool_discarded",
+        "Discards by the current pool at census.",
+        "gauge",
+    );
+    for (labels, upstream) in &series {
+        point(
+            out,
+            "gatel_upstream_pool_discarded",
+            UPSTREAM,
+            labels,
+            &[],
+            upstream.pool_discarded.get(),
+        );
+    }
+    family(
+        out,
+        "gatel_upstream_queue_full_total",
+        "Checkouts refused at waiter capacity.",
+        "counter",
+    );
+    for (labels, upstream) in &series {
+        point(
+            out,
+            "gatel_upstream_queue_full_total",
+            UPSTREAM,
+            labels,
+            &[],
+            upstream.queue_full.get(),
+        );
+    }
+    family(
+        out,
+        "gatel_upstream_queue_timeout_total",
+        "Checkouts reaching their queue deadline.",
+        "counter",
+    );
+    for (labels, upstream) in &series {
+        point(
+            out,
+            "gatel_upstream_queue_timeout_total",
+            UPSTREAM,
+            labels,
+            &[],
+            upstream.queue_timeout.get(),
+        );
+    }
+    family(
+        out,
+        "gatel_upstream_retries_total",
+        "Additional attempts started with retry budget.",
+        "counter",
+    );
+    for (labels, upstream) in &series {
+        point(
+            out,
+            "gatel_upstream_retries_total",
+            UPSTREAM,
+            labels,
+            &[],
+            upstream.retries.get(),
+        );
+    }
+    family(
+        out,
+        "gatel_upstream_queue_time_seconds",
+        "Time spent in capacity admission excluding H2 dials.",
+        "histogram",
+    );
+    for (labels, upstream) in &series {
+        histogram(
+            out,
+            "gatel_upstream_queue_time_seconds",
+            UPSTREAM,
+            labels,
+            &upstream.queue_time,
+        );
+    }
+    family(
+        out,
+        "gatel_upstream_lease_time_seconds",
+        "Time from checkout to proxy lease drop.",
+        "histogram",
+    );
+    for (labels, upstream) in &series {
+        histogram(
+            out,
+            "gatel_upstream_lease_time_seconds",
+            UPSTREAM,
+            labels,
+            &upstream.lease_time,
+        );
+    }
+    family(
+        out,
+        "gatel_upstream_head_time_seconds",
+        "Time from send to receipt of response headers.",
+        "histogram",
+    );
+    for (labels, upstream) in &series {
+        histogram(
+            out,
+            "gatel_upstream_head_time_seconds",
+            UPSTREAM,
+            labels,
+            &upstream.head_time,
+        );
+    }
+    family(
+        out,
         "gatel_upstream_duration_seconds",
         "Time from dialling a backend to its response head.",
         "histogram",

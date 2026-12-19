@@ -289,6 +289,9 @@ impl ProxyTerminal {
                 },
             };
 
+            if attempt > 1 {
+                self.metrics.retries.increment();
+            }
             let attempt_started = tokio::time::Instant::now();
             // An attempt gets its own slice of the overall budget, so one slow
             // endpoint cannot spend the time the next attempt would have used.
@@ -318,9 +321,13 @@ impl ProxyTerminal {
             // work rather than sockets.
             let in_flight = self.upstream.endpoints.claim(&endpoint);
 
-            let checkout =
-                tokio::time::timeout_at(attempt_deadline, self.upstream.pool.checkout(&endpoint, timeouts))
-                    .await;
+            let checkout = tokio::time::timeout_at(
+                attempt_deadline,
+                self.upstream
+                    .pool
+                    .checkout_observed(&endpoint, timeouts, Some(&self.metrics)),
+            )
+            .await;
 
             let mut lease = match checkout {
                 Ok(Ok(lease)) => lease,
@@ -335,7 +342,15 @@ impl ProxyTerminal {
                         attempt,
                         detail = error.summary(),
                     );
-                    self.upstream.endpoints.report_traffic(&endpoint.id, true);
+                    // Local admission pressure is not evidence of backend failure.
+                    match &error {
+                        CheckoutError::QueueFull { .. } => self.metrics.queue_full.increment(),
+                        CheckoutError::QueueTimeout(_) => self.metrics.queue_timeout.increment(),
+                        CheckoutError::Draining => {}
+                        _ => {
+                            self.upstream.endpoints.report_traffic(&endpoint.id, true);
+                        }
+                    }
                     excluded.push(endpoint.id.clone());
                     // A connection that could not be made is a failure; a queue
                     // that was full is capacity. Telling them apart is the
@@ -366,6 +381,7 @@ impl ProxyTerminal {
                 }
             };
 
+            lease.observe(self.metrics.clone());
             let request_out = self.build_request(
                 request,
                 &target,
@@ -377,10 +393,14 @@ impl ProxyTerminal {
                 &payload,
             )?;
             let head_deadline = attempt_deadline.min(tokio::time::Instant::now() + timeouts.response_head);
+            let sending = std::time::Instant::now();
             let sent = tokio::time::timeout_at(head_deadline, lease.send(request_out)).await;
 
             let upstream_response = match sent {
-                Ok(Ok(upstream_response)) => upstream_response,
+                Ok(Ok(upstream_response)) => {
+                    self.metrics.head_time.record(sending.elapsed());
+                    upstream_response
+                }
                 Ok(Err(error)) => {
                     // The request was already on the wire, so the upstream may
                     // have acted on it. Only a request that can be reproduced

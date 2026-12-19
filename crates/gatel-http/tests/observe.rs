@@ -407,3 +407,60 @@ site "*" id="all" {{
     );
     gateway.stop().await;
 }
+
+#[tokio::test]
+async fn local_queue_timeouts_do_not_eject_healthy_endpoints() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let gateway = Gateway::new("metrics-queue");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        let port = free_port();
+        let config = format!(
+            r#"
+global {{ http "127.0.0.1:{port}" }}
+upstream "api" {{
+    endpoint "{backend}"
+    pool max-per-endpoint=1 max-idle-per-endpoint=1
+    timeouts queue="40ms"
+    passive-health max-fails=1
+}}
+site "*" {{
+    route "/api" {{ proxy upstream="api" }}
+    route "/metrics" {{ metrics }}
+}}
+"#
+        );
+        let outcome = gateway.apply(&config).await;
+        assert!(
+            matches!(outcome, gatel_plan::Outcome::Started { .. }),
+            "{outcome:?}"
+        );
+        let addr = gateway.address();
+        let first = tokio::spawn(async move { get(addr, "/api").await });
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 2048];
+        assert!(peer.read(&mut buf).await.unwrap() > 0);
+        for _ in 0..2 {
+            let refused = get(addr, "/api").await;
+            assert!(refused.contains("backend at capacity"), "{refused}");
+        }
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        assert!(first.await.unwrap().ends_with("ok"));
+        let scrape = get(addr, "/metrics").await;
+        for (metric, count) in [
+            ("queue_timeout_total", 2.),
+            ("queue_time_seconds_count", 3.),
+            ("lease_time_seconds_count", 1.),
+            ("head_time_seconds_count", 1.),
+        ] {
+            let label = format!("gatel_upstream_{metric}{{upstream=\"api\"}}");
+            assert_eq!(value(&scrape, &label), Some(count), "{label}");
+        }
+        gateway.stop().await;
+    })
+    .await
+    .unwrap();
+}
