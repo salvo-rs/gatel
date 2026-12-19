@@ -113,15 +113,42 @@ pub fn decode_upstream_body(
         None => Timeouts::default(),
     };
 
+    let protocol = match node.child("protocol") {
+        Some(child) => match child.args.first().and_then(|value| value.as_str()) {
+            Some("http1") => UpstreamProtocol::Http1,
+            Some("http2") => UpstreamProtocol::Http2,
+            other => {
+                diagnostics.push(
+                    gatel_model::Diagnostic::error(
+                        Code::InvalidValue,
+                        child.origin.clone(),
+                        format!("unknown upstream protocol `{}`", other.unwrap_or("")),
+                    )
+                    .with_help("known protocols: http1, http2"),
+                );
+                return None;
+            }
+        },
+        None => UpstreamProtocol::default(),
+    };
+
+    // One H1 exchange occupies an entire connection. A wave of simultaneous
+    // returns should not force the next wave to dial most of its sockets.
+    // H2 multiplexes streams and retains its smaller idle default.
+    let mut base_pool = Pool::default();
+    if protocol == UpstreamProtocol::Http2 {
+        base_pool.max_idle_per_endpoint = 8;
+    }
     let pool = match node.child("pool") {
         Some(child) => {
             let decoded = PoolNode::from_node(child, diagnostics)?;
-            let base = Pool::default();
+            let base = base_pool;
+            let max_per_endpoint = decoded.max_per_endpoint.unwrap_or(base.max_per_endpoint);
             let pool = Pool {
-                max_per_endpoint: decoded.max_per_endpoint.unwrap_or(base.max_per_endpoint),
+                max_per_endpoint,
                 max_idle_per_endpoint: decoded
                     .max_idle_per_endpoint
-                    .unwrap_or(base.max_idle_per_endpoint),
+                    .unwrap_or(base.max_idle_per_endpoint.min(max_per_endpoint)),
                 idle_timeout: decoded.idle_timeout.unwrap_or(base.idle_timeout),
                 max_lifetime: decoded.max_lifetime.unwrap_or(base.max_lifetime),
                 max_waiters: decoded.max_waiters.unwrap_or(base.max_waiters),
@@ -155,7 +182,7 @@ pub fn decode_upstream_body(
             }
             pool
         }
-        None => Pool::default(),
+        None => base_pool,
     };
 
     let retry = match node.child("retry") {
@@ -349,25 +376,6 @@ pub fn decode_upstream_body(
             })
         }
         None => None,
-    };
-
-    let protocol = match node.child("protocol") {
-        Some(child) => match child.args.first().and_then(|value| value.as_str()) {
-            Some("http1") => UpstreamProtocol::Http1,
-            Some("http2") => UpstreamProtocol::Http2,
-            other => {
-                diagnostics.push(
-                    gatel_model::Diagnostic::error(
-                        Code::InvalidValue,
-                        child.origin.clone(),
-                        format!("unknown upstream protocol `{}`", other.unwrap_or("")),
-                    )
-                    .with_help("known protocols: http1, http2"),
-                );
-                return None;
-            }
-        },
-        None => UpstreamProtocol::default(),
     };
 
     let resolve = match node.child("resolve") {

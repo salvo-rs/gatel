@@ -100,3 +100,26 @@ fn each_h2_stream_limit_changes_inline_identity_and_explicit_defaults_share_it()
         4
     );
 }
+
+#[test]
+fn idle_defaults_follow_protocol_and_never_override_explicit_caps() {
+    for (options, expected) in [
+        ("", 32),
+        ("pool max-per-endpoint=3", 3),
+        ("pool max-per-endpoint=64", 32),
+        ("pool max-idle-per-endpoint=0", 0),
+        ("pool max-idle-per-endpoint=8", 8),
+        (r#"protocol "http2""#, 8),
+        (r#"protocol "http2"; pool max-per-endpoint=2"#, 2),
+    ] {
+        let plan = spec(&format!(
+            r#"global {{ http ":8080"; }}; site "*" {{
+            route "/" {{ proxy {{ endpoint "127.0.0.1:9000"; {options} }}; }}
+        }}"#
+        ));
+        assert_eq!(
+            plan.upstreams[0].pool.max_idle_per_endpoint, expected,
+            "{options}"
+        );
+    }
+}

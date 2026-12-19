@@ -153,3 +153,20 @@ async fn failed_h1_dials_return_the_resized_capacity() {
         assert_eq!(pool.stats()[0].in_use, 0);
     }
 }
+
+#[tokio::test]
+async fn default_h1_reuses_a_full_burst_without_reopening_sockets() {
+    let config = gatel_plan::Pool::default();
+    let (endpoints, pool) = set(backend().await, config);
+    let endpoint = &endpoints.all()[0];
+    for _ in 0..3 {
+        let mut held = Vec::new();
+        for _ in 0..config.max_per_endpoint {
+            held.push(pool.checkout(endpoint, &Timeouts::default()).await.unwrap());
+        }
+        drop(held);
+        let stats = pool.stats();
+        assert_eq!(stats[0].opened, u64::from(config.max_per_endpoint));
+        assert_eq!(stats[0].idle, config.max_per_endpoint as usize);
+    }
+}
