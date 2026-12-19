@@ -188,6 +188,24 @@ fn pool_at(address: SocketAddr, config: Pool) -> (Arc<Endpoint>, Arc<ConnectionP
     )
 }
 
+#[tokio::test]
+async fn one_endpoint_does_not_wake_another_endpoints_waiters() {
+    let address = "127.0.0.1:80".parse().unwrap();
+    let (a, pool) = pool_at(address, Pool::default());
+    let (mut b, _) = pool_at(address, Pool::default());
+    Arc::get_mut(&mut b).unwrap().id = "b".into();
+    let a = pool.slot(&a);
+    let b = pool.slot(&b);
+    assert!(!Arc::ptr_eq(&a.signals.demand, &b.signals.demand));
+    let waiting = b.signals.changed.notified();
+    tokio::pin!(waiting);
+    waiting.as_mut().enable();
+    a.h2.drain(&a);
+    assert!(!waiting.as_mut().enable());
+    b.h2.drain(&b);
+    assert!(waiting.as_mut().enable());
+}
+
 fn request(path: &str) -> http::Request<Body> {
     http::Request::builder()
         .uri(format!("http://backend{path}"))
@@ -741,7 +759,7 @@ async fn cancelling_a_waiter_preserves_zero_settings_connection_until_the_last_w
                 panic!("empty pool must dial")
             };
             let (super::Sender::Http2(sender), address) =
-                pool.dial(&endpoint, &Timeouts::default()).await.unwrap()
+                pool.dial(&endpoint, &slot, &Timeouts::default()).await.unwrap()
             else {
                 panic!("expected H2")
             };

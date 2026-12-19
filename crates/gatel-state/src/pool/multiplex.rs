@@ -117,7 +117,7 @@ impl Multiplex {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         state.config = config;
         state.prune(slot, true);
-        slot.changed.notify_waiters();
+        slot.signals.changed.notify_waiters();
     }
 
     pub fn stats(&self) -> (usize, u32, u32) {
@@ -139,7 +139,7 @@ impl Multiplex {
         state.live = Some(keep.to_vec());
         let before = state.connections.len();
         state.prune(slot, true);
-        slot.changed.notify_waiters();
+        slot.signals.changed.notify_waiters();
         before - state.connections.len()
     }
 
@@ -147,7 +147,7 @@ impl Multiplex {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         state.closed = true;
         state.prune(slot, true);
-        slot.changed.notify_waiters();
+        slot.signals.changed.notify_waiters();
     }
 }
 
@@ -212,7 +212,7 @@ impl Stream {
         // connection-level failure/GOAWAY; do not evict healthy sibling streams.
         if self.connection.sender.is_closed() {
             self.connection.retired.store(true, Ordering::Release);
-            self.slot.changed.notify_waiters();
+            self.slot.signals.changed.notify_waiters();
         }
     }
 }
@@ -231,7 +231,7 @@ impl Drop for Stream {
         }
         state.streams -= 1;
         state.prune(&self.slot, true);
-        self.slot.changed.notify_waiters();
+        self.slot.signals.changed.notify_waiters();
     }
 }
 
@@ -262,7 +262,7 @@ impl Dial {
         } else {
             self.slot.counters.discarded.fetch_add(1, Ordering::Relaxed);
         }
-        self.slot.changed.notify_waiters();
+        self.slot.signals.changed.notify_waiters();
     }
 }
 impl Drop for Dial {
@@ -274,7 +274,7 @@ impl Drop for Dial {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .connecting -= 1;
-            self.slot.changed.notify_waiters();
+            self.slot.signals.changed.notify_waiters();
         }
     }
 }
@@ -292,7 +292,7 @@ impl ConnectionPool {
         let mut dials = 0;
         let max_dials = self.policy().config.max_per_endpoint;
         loop {
-            let notified = self.h2_changed.notified();
+            let notified = slot.signals.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             match Multiplex::next(&slot) {
@@ -312,6 +312,7 @@ impl ConnectionPool {
                     let result = self
                         .dial(
                             endpoint,
+                            &slot,
                             &Timeouts {
                                 connect: connect_budget,
                                 ..*timeouts
@@ -333,7 +334,7 @@ impl ConnectionPool {
                     // Do not leave every idle H2 driver on a periodic timer.
                     // A queued checkout owns observation demand until this
                     // wait completes, times out or is cancelled.
-                    let _demand = self.h2_demand.wait();
+                    let _demand = slot.signals.demand.wait();
                     if tokio::time::Instant::now() >= queue_deadline {
                         return Err(CheckoutError::QueueTimeout(timeouts.queue));
                     }
@@ -349,7 +350,7 @@ impl ConnectionPool {
 impl Multiplex {
     pub fn finish_wait(&self, slot: &EndpointPool) {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).prune(slot, true);
-        slot.changed.notify_waiters();
+        slot.signals.changed.notify_waiters();
     }
 }
 
