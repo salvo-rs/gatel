@@ -106,6 +106,7 @@ impl Server {
         self.connection_retirements
             .retire_before(committed.number, committed.runtime.reload_drain);
         self.set_capacity(committed.runtime.limits.max_connections);
+        self.admission.budgets.resize(&committed.runtime.limits);
         for address in &wanted {
             if tasks.contains_key(address) {
                 continue;
@@ -250,10 +251,19 @@ async fn accept_loop(
 
         let _ = stream.set_nodelay(true);
         let stopped = stop.clone();
+        let budgets = admission.budgets.clone();
         connections.spawn(async move {
             // Owned by the task, including retirement and an upgraded tunnel.
             let _slot = slot;
-            let serving = serve_connection(stream, peer, address, runtime, committed, stopped, &retirement);
+            let serving = serve_connection(
+                stream,
+                peer,
+                address,
+                runtime,
+                committed,
+                stopped,
+                (&retirement, budgets),
+            );
             tokio::pin!(serving);
             tokio::select! {
                 _ = &mut serving => {},
@@ -282,8 +292,12 @@ async fn serve_connection(
     runtime: Arc<crate::prepare::ListenerRuntime>,
     generation: Arc<Committed<Arc<Runtime>>>,
     stop: watch::Receiver<bool>,
-    retirement: &crate::connection_drain::Retirement,
+    control: (
+        &crate::connection_drain::Retirement,
+        Arc<crate::request_budget::Budgets>,
+    ),
 ) {
+    let (retirement, budgets) = control;
     let limits = &generation.runtime.limits;
     let metrics = Arc::clone(&runtime.metrics);
     metrics.connections_total.increment();
@@ -343,12 +357,30 @@ async fn serve_connection(
     let activity = crate::connection_activity::Activity::new();
     let request_activity = activity.clone();
     let handler = Arc::new((handler, output));
+    let replay = crate::request_budget::Replay(budgets.replay.clone(), metrics.clone());
     let handler = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
         let http1 = request.version() == hyper::Version::HTTP_11;
         request.extensions_mut().insert(request_work.clone());
-        let active = request_activity.request();
+        let mut active = request_activity.request();
+        active.1 = budgets.requests.reserve(1);
+        let rejected = active.1.is_none();
+        if rejected {
+            replay.1.requests_rejected.increment();
+        } else {
+            request.extensions_mut().insert(replay.clone());
+        }
         let handler = handler.clone();
         async move {
+            if rejected {
+                let mut response = http::Response::new(Default::default());
+                *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+                if request.version() != http::Version::HTTP_2 {
+                    response
+                        .headers_mut()
+                        .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+                }
+                return Ok(response.map(|body| crate::connection_activity::Body::new(body, active)));
+            }
             handler.0.call(request).await.map(|response| {
                 if let Some(output) = &handler.1 {
                     output.set_file(
@@ -376,6 +408,7 @@ async fn serve_connection(
     builder
         .http2()
         .timer(TokioTimer::new())
+        .max_concurrent_streams(limits.h2_streams)
         .max_header_list_size(limits.max_header.bytes().min(u32::MAX as u64) as u32);
 
     // A client that opens a connection and never finishes the handshake must

@@ -49,6 +49,12 @@ struct LimitsNode {
     idle: Option<Duration>,
     #[gatel(prop)]
     connections: Option<u32>,
+    #[gatel(prop)]
+    requests: Option<u32>,
+    #[gatel(prop)]
+    replay_memory: Option<ByteSize>,
+    #[gatel(prop)]
+    h2_streams: Option<u32>,
 }
 
 #[derive(Debug, FromNode)]
@@ -189,6 +195,14 @@ impl Context<'_> {
                     } else {
                         saw_limits = true;
                         if let Some(decoded) = LimitsNode::from_node(child, self.diagnostics) {
+                            if decoded.requests == Some(0)
+                                || decoded.h2_streams == Some(0)
+                                || decoded
+                                    .replay_memory
+                                    .is_some_and(|n| n.bytes() == 0 || n.bytes() > i64::MAX as u64)
+                            {
+                                self.error(Code::InvalidValue, &child.origin, "requests and h2-streams must be positive and replay-memory must be between 1 and i64::MAX bytes");
+                            }
                             let base = Limits::default();
                             global.limits = Limits {
                                 max_header: decoded.header.unwrap_or(base.max_header),
@@ -198,6 +212,9 @@ impl Context<'_> {
                                     .unwrap_or(base.handshake_timeout),
                                 idle_timeout: decoded.idle.unwrap_or(base.idle_timeout),
                                 max_connections: decoded.connections.unwrap_or(base.max_connections),
+                                max_requests: decoded.requests.unwrap_or(base.max_requests),
+                                replay_memory: decoded.replay_memory.unwrap_or(base.replay_memory),
+                                h2_streams: decoded.h2_streams.unwrap_or(base.h2_streams),
                             };
                         }
                     }

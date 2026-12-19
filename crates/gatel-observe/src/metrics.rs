@@ -194,6 +194,9 @@ impl Process {
 pub struct Listener {
     pub connections_total: Counter,
     pub connections_active: Gauge,
+    pub requests_rejected: Counter,
+    pub replay_rejected: Counter,
+    pub replay_reserved: Gauge,
     pub handshakes_ok: Counter,
     pub handshakes_failed: Counter,
     /// Requests no route claimed. Counted here rather than per route, because

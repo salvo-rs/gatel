@@ -34,7 +34,7 @@ impl Activity {
 
     pub fn request(&self) -> Request {
         self.0.send_modify(|state| state.active += 1);
-        Request(self.clone())
+        Request(self.clone(), None)
     }
 
     pub async fn expired(&self, timeout: Duration) {
@@ -54,7 +54,7 @@ impl Activity {
     }
 }
 
-pub(crate) struct Request(Activity);
+pub(crate) struct Request(Activity, pub Option<crate::request_budget::Permit>);
 
 impl Drop for Request {
     fn drop(&mut self) {

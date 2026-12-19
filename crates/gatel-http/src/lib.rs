@@ -23,6 +23,7 @@ pub mod plugin_tasks;
 pub mod prepare;
 pub mod proxy;
 pub mod proxy_protocol;
+mod request_budget;
 pub mod serve;
 mod socket_output;
 pub mod upgrade;
