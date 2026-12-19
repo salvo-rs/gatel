@@ -27,6 +27,7 @@ mod request_budget;
 pub mod serve;
 mod socket_output;
 pub mod upgrade;
+mod write_stall;
 
 pub use bind::BindTable;
 pub use dispatch::{Dispatcher, NoRoute, PreparedRoute, PreparedSite, request_host};
