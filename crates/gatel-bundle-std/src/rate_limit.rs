@@ -208,7 +208,6 @@ struct Bucket {
     /// Available allowance in millionths of a token.
     tokens: u64,
     last: Instant,
-    indexed_refill: Option<Instant>,
 }
 
 const SCALE: u64 = 1_000_000;
@@ -226,6 +225,13 @@ impl Bucket {
     }
 }
 
+#[derive(Debug)]
+struct PreviousPolicy {
+    capacity: u64,
+    window: Duration,
+    deadlines: BTreeSet<(Instant, usize)>,
+}
+
 #[derive(Debug, Default)]
 struct Table {
     clients: HashMap<Arc<str>, usize>,
@@ -233,14 +239,19 @@ struct Table {
     by_use: BTreeSet<(Instant, usize)>,
     by_refill: BTreeSet<(Instant, usize)>,
     refill_policy: Option<(u64, Duration)>,
+    previous: Option<PreviousPolicy>,
 }
 
 impl Table {
     fn index(&mut self, slot: usize, capacity: u64, window: Duration) {
         let bucket = &mut self.buckets[slot];
         self.by_use.insert((bucket.last, slot));
-        bucket.indexed_refill = bucket.full_at(capacity, window);
-        if let Some(full_at) = bucket.indexed_refill {
+        if let Some(other) = &mut self.previous
+            && let Some(at) = bucket.full_at(other.capacity, other.window)
+        {
+            other.deadlines.insert((at, slot));
+        }
+        if let Some(full_at) = bucket.full_at(capacity, window) {
             self.by_refill.insert((full_at, slot));
         }
     }
@@ -248,7 +259,13 @@ impl Table {
     fn unindex(&mut self, slot: usize) {
         let bucket = &self.buckets[slot];
         self.by_use.remove(&(bucket.last, slot));
-        if let Some(full_at) = bucket.indexed_refill {
+        if let Some(other) = &mut self.previous
+            && let Some(at) = bucket.full_at(other.capacity, other.window)
+        {
+            other.deadlines.remove(&(at, slot));
+        }
+        let (capacity, window) = self.refill_policy.expect("indexed policy");
+        if let Some(full_at) = bucket.full_at(capacity, window) {
             self.by_refill.remove(&(full_at, slot));
         }
     }
@@ -294,15 +311,22 @@ impl Buckets {
         let mut indexed = *table.refill_policy.get_or_insert(policy);
         let existing = table.clients.get(key).copied();
         if indexed != policy && table.buckets.len() == self.max_keys && existing.is_none() {
-            table.by_refill = table
-                .buckets
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(slot, bucket)| {
-                    bucket.indexed_refill = bucket.full_at(capacity, window);
-                    bucket.indexed_refill.map(|at| (at, slot))
-                })
-                .collect();
+            // Keep exactly one alternate ordering while generations overlap.
+            // Both refer to the same tokens, last-use index and key limit.
+            let deadlines = match table.previous.take() {
+                Some(other) if (other.capacity, other.window) == policy => other.deadlines,
+                _ => table
+                    .buckets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, bucket)| bucket.full_at(capacity, window).map(|at| (at, slot)))
+                    .collect(),
+            };
+            table.previous = Some(PreviousPolicy {
+                capacity: indexed.0,
+                window: indexed.1,
+                deadlines: std::mem::replace(&mut table.by_refill, deadlines),
+            });
             indexed = policy;
             table.refill_policy = Some(policy);
         }
@@ -315,7 +339,6 @@ impl Buckets {
                 key: key.clone(),
                 tokens: capacity,
                 last: now,
-                indexed_refill: None,
             };
             let slot = if table.buckets.len() == self.max_keys {
                 let refilled = table.by_refill.first().filter(|(at, _)| *at <= now);
@@ -619,6 +642,34 @@ mod tests {
         assert!(!table.clients.contains_key("busy"));
         assert!(table.clients.contains_key("idle"));
         assert_eq!(buckets.evictions(), 1);
+    }
+
+    #[test]
+    fn overlapping_limits_reuse_two_coherent_refill_indexes() {
+        let buckets = Buckets::new(16);
+        let mut table = buckets.inner.lock().unwrap();
+        let now = Instant::now();
+        let window = Duration::from_secs(4);
+        for i in 0..200 {
+            let max = if i % 2 == 0 { 3 } else { 8 };
+            let at = now + Duration::from_millis(i * 40);
+            let _ = buckets.take_at(&mut table, &format!("key{i}"), max, window, at);
+            let _ = buckets.take_at(&mut table, &format!("key{i}"), max, window, at);
+            if i > 17 {
+                let expected = |capacity| {
+                    table
+                        .buckets
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, b)| b.full_at(capacity, window).map(|t| (t, slot)))
+                        .collect::<BTreeSet<_>>()
+                };
+                assert_eq!(table.by_refill, expected(u64::from(max) * SCALE));
+                let other = table.previous.as_ref().unwrap();
+                assert_eq!(other.deadlines, expected(other.capacity));
+                assert_eq!(table.clients.len(), 16);
+            }
+        }
     }
 
     #[test]
