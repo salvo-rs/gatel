@@ -438,3 +438,127 @@ site "*" id="site-{round}" {{
     .await
     .expect("identity churn drains listeners and workers");
 }
+
+/// Exercise publication while the clients are in flight. The sequential soak
+/// retains its separate plateau checks and duration contract.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_clients_keep_serving_across_rejected_and_valid_reloads() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let gateway = Gateway::new("concurrent-reloads");
+        let supervisor = gatel_state::Supervisor::new(gateway.telemetry.clone());
+        let origins = [backend("left").await, backend("right").await];
+        let port = free_port();
+        let routes = (0..64)
+            .map(|i| format!("route \"/r{i}\" {{ respond \"static\" }}\n"))
+            .collect::<String>();
+        let config = |round: usize| {
+            let endpoint = origins[round % 2];
+            let pool = if round.is_multiple_of(2) { 8 } else { 12 };
+            let probe = if round.is_multiple_of(3) {
+                "health \"tcp\" interval=\"1s\" timeout=\"500ms\""
+            } else {
+                ""
+            };
+            format!(
+                r#"
+global {{ http "127.0.0.1:{port}"; limits requests=64 }}
+upstream "api" {{
+    endpoint "{endpoint}"
+    pool max-per-endpoint={pool} max-idle-per-endpoint=4
+    {probe}
+}}
+site "*" {{
+    access-log output="file:load-{pool}.log"
+    {routes}
+    route "/version" {{ respond "v{round}" }}
+    route "/api/*" {{ proxy upstream="api" }}
+}}
+"#
+            )
+        };
+        assert!(matches!(
+            gateway.apply(&config(0)).await,
+            gatel_plan::Outcome::Started { .. }
+        ));
+        activate(&gateway, &supervisor).await;
+        let address = gateway.address();
+        let mut tasks = tokio::task::JoinSet::new();
+        let (done, stop) = tokio::sync::watch::channel(false);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        for worker in 0usize..8 {
+            let stop = stop.clone();
+            let tx = tx.clone();
+            tasks.spawn(async move {
+                let mut count = 0;
+                while !*stop.borrow() {
+                    let path = if (worker + count).is_multiple_of(2) {
+                        "/api/live"
+                    } else {
+                        "/r63"
+                    };
+                    let result = get(address, path).await;
+                    assert!(result.starts_with("HTTP/1.1 200"), "{result}");
+                    if path == "/r63" {
+                        assert!(result.ends_with("static"));
+                    } else {
+                        assert!(
+                            result.contains("left xff=") || result.contains("right xff="),
+                            "{result}"
+                        );
+                    }
+                    count += 1;
+                    if count == 1 {
+                        tx.send(()).await.unwrap();
+                    }
+                }
+                count
+            });
+        }
+        drop(tx);
+        for _ in 0..8 {
+            rx.recv().await.unwrap();
+        }
+        let mut old = Vec::new();
+        for round in 1usize..=16 {
+            let current = gateway.store.current().unwrap();
+            old.push(std::sync::Arc::downgrade(&current));
+            if round.is_multiple_of(4) {
+                let invalid = config(round).replace("requests=64", "requests=0");
+                assert!(matches!(
+                    gateway.apply(&invalid).await,
+                    gatel_plan::Outcome::Rejected(_)
+                ));
+                assert!(std::sync::Arc::ptr_eq(
+                    &current,
+                    &gateway.store.current().unwrap()
+                ));
+                assert!(
+                    get(address, "/version")
+                        .await
+                        .ends_with(&format!("v{}", round - 1))
+                );
+            }
+            assert!(matches!(
+                gateway.apply(&config(round)).await,
+                gatel_plan::Outcome::Reloaded { .. }
+            ));
+            activate(&gateway, &supervisor).await;
+            assert!(get(address, "/version").await.ends_with(&format!("v{round}")));
+        }
+        done.send_replace(true);
+        while let Some(count) = tasks.join_next().await {
+            assert!(count.unwrap() > 1);
+        }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while old.iter().any(|generation| generation.strong_count() != 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("old generations released");
+        gateway.server.shutdown().await;
+        supervisor.shutdown().await;
+    })
+    .await
+    .expect("reload and client tasks made progress");
+}

@@ -160,8 +160,8 @@ impl EndpointPool {
         // The tail tends to expire first. Lifetime and remote closure need
         // not follow return order, so also walk one rotating interior slot.
         // The checkout candidate is always validated separately.
-        if idle.back().is_some_and(|entry| !entry.is_usable(config, now)) {
-            evicted.push(idle.pop_back().unwrap());
+        if let Some(entry) = idle.pop_back_if(|entry| !entry.is_usable(config, now)) {
+            evicted.push(entry);
         }
         if idle.len() > 1 {
             let index = self.sweep.fetch_add(1, Ordering::Relaxed) as usize % (idle.len() - 1);
