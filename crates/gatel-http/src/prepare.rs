@@ -80,6 +80,7 @@ impl std::fmt::Debug for ListenerRuntime {
 /// Everything one generation needs to serve traffic.
 #[derive(Debug)]
 pub struct Runtime {
+    pub(crate) pressure: Arc<gatel_observe::metrics::Pressure>,
     sink_change: gatel_observe::sink::SinkUpdate,
     bind_change: crate::bind::BindUpdate,
     certificate_change: gatel_tls::store::CertificateUpdates,
@@ -307,6 +308,7 @@ pub fn prepare(
             .flat_map(|listener| listener.sites.iter().map(|site| site.id.clone())),
     );
     Ok(Arc::new(Runtime {
+        pressure: resources.telemetry.metrics.process.pressure.clone(),
         sink_change: sinks.finish(),
         bind_change,
         certificate_change,

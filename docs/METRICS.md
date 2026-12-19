@@ -181,3 +181,9 @@ Pending 达到期限会结束传输，包括升级后的阻塞写入。隧道原
 - `gatel_upstream_retries_total` 统计通过重试预算的额外尝试。
   `gatel_upstream_queue_full_total` 与 `gatel_upstream_queue_timeout_total` 分别统计
   等待队列满和等待超时。两者不再计为后端被动健康失败。
+
+`gatel_pinned_generations` 统计仍被连接持有的配置代数，包括持有当前配置的连接。
+`gatel_generation_drain_seconds` 从首次显式通知排空起算，直到该代最后的连接释放。
+启用 write-stall 后，`gatel_write_wait_seconds` 记录传输写入从阻塞到恢复或超时的时长，
+`gatel_write_stalls_total` 和 `gatel_h2_delivery_stalls_total` 分别统计传输层与单流超时。
+这些指标不使用配置代号或流 ID 作为标签。

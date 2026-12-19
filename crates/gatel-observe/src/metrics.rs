@@ -167,6 +167,7 @@ impl Condition {
 /// Counters and gauges that belong to the process rather than to any resource.
 #[derive(Debug, Default)]
 pub struct Process {
+    pub pressure: Arc<Pressure>,
     /// One store/boot per Process: do not reuse this watermark for a new store.
     pub generation: HighWaterMark,
     reloads: [Counter; Reload::ALL.len()],
@@ -174,6 +175,15 @@ pub struct Process {
     /// an alert tells "never started" from "has not reloaded lately".
     pub last_reload_success: Gauge,
     pub start_timestamp: Gauge,
+}
+
+#[derive(Debug, Default)]
+pub struct Pressure {
+    pub pinned_generations: Gauge,
+    pub drain: Histogram,
+    pub transport_wait: Histogram,
+    pub transport_timeouts: Counter,
+    pub stream_timeouts: Counter,
 }
 
 impl Process {
