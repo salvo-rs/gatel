@@ -138,6 +138,7 @@ struct Signals {
 pub(super) struct EndpointPool {
     h2: multiplex::Multiplex,
     signals: Signals,
+    sweep: AtomicU64,
     admission: Arc<admission::Admission>,
     pub(super) idle: Mutex<VecDeque<Idle>>,
     pub(super) waiting: AtomicU64,
@@ -156,12 +157,16 @@ impl EndpointPool {
         now: Instant,
     ) -> Vec<Idle> {
         let mut evicted = Vec::new();
-        let mut index = 0;
-        while index < idle.len() {
-            if idle[index].is_usable(config, now) {
-                index += 1;
-            } else if let Some(entry) = idle.remove(index) {
-                evicted.push(entry);
+        // The tail tends to expire first. Lifetime and remote closure need
+        // not follow return order, so also walk one rotating interior slot.
+        // The checkout candidate is always validated separately.
+        if idle.back().is_some_and(|entry| !entry.is_usable(config, now)) {
+            evicted.push(idle.pop_back().unwrap());
+        }
+        if idle.len() > 1 {
+            let index = self.sweep.fetch_add(1, Ordering::Relaxed) as usize % (idle.len() - 1);
+            if !idle[index].is_usable(config, now) {
+                evicted.push(idle.remove(index).unwrap());
             }
         }
         if !evicted.is_empty() {
@@ -296,6 +301,7 @@ impl ConnectionPool {
             Arc::new(EndpointPool {
                 h2: multiplex::Multiplex::new(config, self.draining.load(Ordering::Acquire)),
                 signals: Signals::default(),
+                sweep: AtomicU64::new(0),
                 admission: admission::Admission::new(config, self.draining.load(Ordering::Acquire)),
                 idle: Mutex::new(VecDeque::new()),
                 waiting: AtomicU64::new(0),
@@ -347,15 +353,13 @@ impl ConnectionPool {
         // socket the backend has already closed.
         let connect_started = tokio::time::Instant::now();
         loop {
-            let (candidate, evicted) = {
-                let now = Instant::now();
-                let mut idle = slot.idle.lock().unwrap_or_else(|p| p.into_inner());
-                let evicted = slot.prune_idle(&mut idle, &config, now);
-                (idle.pop_front(), evicted)
-            };
-            drop(evicted);
+            let candidate = slot.idle.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
             match candidate {
                 Some(mut entry) => {
+                    if !entry.is_usable(&config, Instant::now()) {
+                        slot.counters.discarded.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     // A response body can finish before the driver advertises
                     // readiness (or notices a peer close). Validate reuse before
                     // handing out the lease; no request has been dispatched yet.

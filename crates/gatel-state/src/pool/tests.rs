@@ -821,3 +821,52 @@ async fn lifo_reuse_prunes_expired_tail_connections_during_steady_traffic() {
     assert_eq!(stats.idle, 1, "expired tail connections must be pruned");
     assert_eq!(stats.discarded, 2);
 }
+
+#[tokio::test]
+async fn an_expired_interior_connection_is_swept_without_changing_the_lifo_winner() {
+    use http_body_util::BodyExt as _;
+    let config = gatel_plan::Pool {
+        max_idle_per_endpoint: 16,
+        ..Default::default()
+    };
+    let (set, pool) = set(backend().await, config);
+    let endpoint = &set.all()[0];
+    let timeouts = Timeouts::default();
+    let mut leases = Vec::new();
+    for _ in 0..16 {
+        let mut lease = pool.checkout(endpoint, &timeouts).await.unwrap();
+        lease
+            .send(request())
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+        leases.push(lease);
+    }
+    drop(leases);
+    let slot = pool.slot(endpoint);
+    let freshest = {
+        let mut idle = slot.idle.lock().unwrap();
+        assert_eq!(idle.len(), 16);
+        idle[7].opened -= config.max_lifetime;
+        idle[0].opened
+    };
+    for _ in 0..16 {
+        let mut lease = pool.checkout(endpoint, &timeouts).await.unwrap();
+        lease
+            .send(request())
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+        drop(lease);
+    }
+    let idle = slot.idle.lock().unwrap();
+    assert_eq!(idle.len(), 15);
+    assert_eq!(idle[0].opened, freshest);
+    assert!(idle.iter().all(|entry| entry.is_usable(&config, Instant::now())));
+}
