@@ -317,6 +317,15 @@ impl ConnectionPool {
         endpoint: &Arc<Endpoint>,
         timeouts: &Timeouts,
     ) -> Result<Lease, CheckoutError> {
+        self.checkout_observed(endpoint, timeouts, None).await
+    }
+
+    pub async fn checkout_observed(
+        &self,
+        endpoint: &Arc<Endpoint>,
+        timeouts: &Timeouts,
+        metrics: Option<&gatel_observe::metrics::Upstream>,
+    ) -> Result<Lease, CheckoutError> {
         if self.draining.load(Ordering::Acquire) {
             return Err(CheckoutError::Draining);
         }
@@ -327,6 +336,10 @@ impl ConnectionPool {
         let mut waiting_guard = WaitingGuard {
             slot: Arc::clone(&slot),
             multiplex_waited: false,
+            metrics,
+            started: Instant::now(),
+            dialing: None,
+            dial_time: Duration::ZERO,
         };
         if waiting > config.max_waiters as u64 {
             return Err(CheckoutError::QueueFull {
@@ -483,13 +496,23 @@ impl Drop for ConnectionPool {
     }
 }
 
-struct WaitingGuard {
+struct WaitingGuard<'a> {
+    metrics: Option<&'a gatel_observe::metrics::Upstream>,
+    started: Instant,
+    dialing: Option<Instant>,
+    dial_time: Duration,
     slot: Arc<EndpointPool>,
     multiplex_waited: bool,
 }
 
-impl Drop for WaitingGuard {
+impl Drop for WaitingGuard<'_> {
     fn drop(&mut self) {
+        if let Some(metrics) = self.metrics {
+            let end = self.dialing.unwrap_or_else(Instant::now);
+            metrics
+                .queue_time
+                .record(end.duration_since(self.started).saturating_sub(self.dial_time));
+        }
         self.slot.waiting.fetch_sub(1, Ordering::Relaxed);
         if self.multiplex_waited {
             self.slot.h2.finish_wait(&self.slot);

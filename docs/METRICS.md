@@ -166,3 +166,18 @@ Pending 达到期限会结束传输，包括升级后的阻塞写入。隧道原
 其他流可继续服务。对端完全不更新窗口时，协议层的流仍可能存在直到重置或连接关闭。
 等待上游生成数据本身不触发写入停滞。这个期限度量应用向传输层交付的进展，
 不保证客户端已读取套接字缓冲中的数据。
+
+## 上游压力与阶段时长
+
+以下指标只按配置中的 upstream 聚合。`gatel_upstream_pool_waiting` 包含 H2 建连期间
+的 checkout。pool_opened、pool_reused 和 pool_discarded 使用相同的 gatel_upstream_
+前缀，均为当前池的 census 快照。换池可能回落，不宜跨池直接计算累计增量。
+
+- `gatel_upstream_queue_time_seconds` 统计准入到离开等待队列的时长，含立即拒绝和取消，
+  扣除 H2 拨号。H1 在取得许可后才检查复用或拨号。
+- `gatel_upstream_head_time_seconds` 统计从开始发送至收到响应头的成功样本。
+- `gatel_upstream_lease_time_seconds` 覆盖代理持有 Lease 的时间。H2 仍在上传的请求体
+  可以继续持有底层流，升级后的隧道另受连接配额和隧道期限约束。
+- `gatel_upstream_retries_total` 统计通过重试预算的额外尝试。
+  `gatel_upstream_queue_full_total` 与 `gatel_upstream_queue_timeout_total` 分别统计
+  等待队列满和等待超时。两者不再计为后端被动健康失败。

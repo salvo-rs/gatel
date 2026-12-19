@@ -20,6 +20,7 @@ use super::{Body, EndpointPool, Idle, Sender};
 /// A borrowed connection. Returned to the pool on drop unless something made it
 /// unusable.
 pub struct Lease {
+    observation: Option<LeaseTime>,
     exclusive: Option<Exclusive>,
     multiplexed: Option<(super::dial::Http2Sender, Arc<super::multiplex::Stream>)>,
     sent: bool,
@@ -109,7 +110,18 @@ impl std::fmt::Debug for Lease {
     }
 }
 
+struct LeaseTime(Instant, Arc<gatel_observe::metrics::Upstream>);
+impl Drop for LeaseTime {
+    fn drop(&mut self) {
+        self.1.lease_time.record(self.0.elapsed());
+    }
+}
+
 impl Lease {
+    pub fn observe(&mut self, metrics: Arc<gatel_observe::metrics::Upstream>) {
+        self.observation = Some(LeaseTime(Instant::now(), metrics));
+    }
+
     pub(super) fn new(
         sender: Sender,
         address: Option<SocketAddr>,
@@ -128,6 +140,7 @@ impl Lease {
             }),
             multiplexed: None,
             sent: false,
+            observation: None,
         }
     }
 
@@ -136,6 +149,7 @@ impl Lease {
             exclusive: None,
             multiplexed: Some((stream.sender(), Arc::new(stream))),
             sent: false,
+            observation: None,
         }
     }
 

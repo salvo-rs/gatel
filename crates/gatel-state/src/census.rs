@@ -143,21 +143,23 @@ pub fn publish_one(runtime: &UpstreamRuntime, telemetry: &Telemetry) {
         metrics.census(kind, counts[kind as usize]);
     }
 
-    let (idle, in_use, streams) =
-        runtime
-            .pool
-            .stats()
+    let stats = runtime.pool.stats();
+    let total = |field: fn(&crate::pool::PoolStats) -> u64| {
+        stats
             .iter()
-            .fold((0, 0, 0), |(idle, in_use, streams), stats| {
-                (
-                    idle + stats.idle as i64,
-                    in_use + stats.in_use as i64,
-                    streams + stats.streams_in_use as i64,
-                )
-            });
-    metrics.pool_idle.set(idle);
-    metrics.pool_in_use.set(in_use);
-    metrics.pool_streams_in_use.set(streams);
+            .map(field)
+            .fold(0u64, u64::saturating_add)
+            .min(i64::MAX as u64) as i64
+    };
+    metrics.pool_idle.set(total(|s| s.idle as u64));
+    metrics.pool_in_use.set(total(|s| s.in_use as u64));
+    metrics
+        .pool_streams_in_use
+        .set(total(|s| s.streams_in_use as u64));
+    metrics.pool_waiting.set(total(|s| s.waiting));
+    metrics.pool_opened.set(total(|s| s.opened));
+    metrics.pool_reused.set(total(|s| s.reused));
+    metrics.pool_discarded.set(total(|s| s.discarded));
 
     // Not "any endpoint is healthy" but "any endpoint could take a request
     // right now", which is the question readiness is actually asking. It
