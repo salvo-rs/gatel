@@ -9,7 +9,8 @@
 //! file, or changing a header somewhere else, would otherwise send every
 //! request to the origin at once.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -120,7 +121,8 @@ impl Drop for Retirement<'_> {
 
 #[derive(Debug, Default)]
 struct Contents {
-    held: HashMap<Key, Vec<Held>>,
+    held: HashMap<Arc<Key>, Vec<Held>>,
+    lru: BTreeMap<u64, Arc<Key>>,
     vary: HashMap<Key, Vec<String>>,
     // Only active fills need an identity. Invalidation removes it, so a new
     // fill for the same URI cannot be mistaken for an older attempt.
@@ -155,7 +157,11 @@ pub(super) struct Revision<'a> {
 
 impl Drop for Revision<'_> {
     fn drop(&mut self) {
-        let mut contents = self.store.contents.lock().unwrap_or_else(|p| p.into_inner());
+        let mut contents = self.store.lock(self.store.shard(
+            &self.resource.scheme,
+            &self.resource.host,
+            &self.resource.target,
+        ));
         if let std::collections::hash_map::Entry::Occupied(mut entry) =
             contents.pending.entry(Arc::clone(&self.resource))
             && Arc::ptr_eq(entry.key(), &self.resource)
@@ -186,7 +192,11 @@ pub struct Store {
     /// Two levels because `Vary` is a property of the *response*: the headers
     /// a request must match on are not known until a response for that
     /// resource has been seen once.
-    contents: Mutex<Contents>,
+    contents: [Mutex<Contents>; 16],
+    hash: RandomState,
+    // Only publishers can increase the global charge or lock two shards.
+    // Readers, expiry and invalidation always take exactly one shard.
+    publish: Mutex<()>,
     /// Stored payload/header bytes, updated under the contents lock.
     bytes: AtomicU64,
     max_bytes: u64,
@@ -197,8 +207,18 @@ pub struct Store {
 }
 
 impl Store {
+    fn shard(&self, scheme: &str, host: &str, target: &str) -> usize {
+        self.hash.hash_one((scheme, host, target)) as usize % self.contents.len()
+    }
+    fn index(&self, key: &Key) -> usize {
+        self.shard(&key.scheme, &key.host, &key.target)
+    }
+    fn lock(&self, index: usize) -> std::sync::MutexGuard<'_, Contents> {
+        self.contents[index].lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub(super) fn observe(&self, key: &Key, headers: &http::HeaderMap) -> Option<Observed> {
-        let contents = self.contents.lock().unwrap_or_else(|p| p.into_inner());
+        let contents = self.lock(self.index(key));
         let signature = signature(headers, contents.vary.get(key)?);
         let copy = contents
             .held
@@ -220,7 +240,7 @@ impl Store {
     }
 
     fn discard_observed(&self, observed: Observed) {
-        let mut contents = self.contents.lock().unwrap_or_else(|p| p.into_inner());
+        let mut contents = self.lock(self.index(&observed.key));
         let Some(copies) = contents.held.get_mut(&observed.key) else {
             return;
         };
@@ -235,13 +255,16 @@ impl Store {
             contents.held.remove(&observed.key);
             contents.vary.remove(&observed.key);
         }
+        contents.lru.remove(&old.used);
         contents.pending.remove(&Resource::of(&observed.key));
     }
 
     pub fn new(max_bytes: u64) -> Self {
         Self {
             fills: Arc::new(super::fill::Budget::new(max_bytes)),
-            contents: Mutex::new(Contents::default()),
+            contents: Default::default(),
+            hash: RandomState::new(),
+            publish: Mutex::new(()),
             bytes: AtomicU64::new(0),
             max_bytes,
             clock: AtomicU64::new(0),
@@ -253,7 +276,7 @@ impl Store {
 
     /// Remove a stale copy and pin its URI identity under the same lock.
     pub(super) fn take_stale(&self, key: &Key, headers: &http::HeaderMap) -> Option<(Revision<'_>, Entry)> {
-        let mut contents = self.contents.lock().unwrap_or_else(|p| p.into_inner());
+        let mut contents = self.lock(self.index(key));
         let signature = signature(headers, contents.vary.get(key)?);
         let copies = contents.held.get_mut(key)?;
         let index = copies
@@ -265,17 +288,13 @@ impl Store {
             contents.held.remove(key);
             contents.vary.remove(key);
         }
+        contents.lru.remove(&held.used);
         Some((contents.track(self, key), held.entry))
     }
 
     #[cfg(test)]
     pub fn vary_for(&self, key: &Key) -> Option<Vec<String>> {
-        self.contents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .vary
-            .get(key)
-            .cloned()
+        self.lock(self.index(key)).vary.get(key).cloned()
     }
 
     /// A fresh entry for this key and signature, if there is one.
@@ -302,8 +321,8 @@ impl Store {
         signature_for: impl FnOnce(&[String]) -> String,
         accepts: impl Fn(&Entry) -> bool,
     ) -> Option<Entry> {
-        let mut contents = self.contents.lock().unwrap_or_else(|p| p.into_inner());
-        let Contents { held, vary, .. } = &mut *contents;
+        let mut contents = self.lock(self.index(key));
+        let Contents { held, vary, lru, .. } = &mut *contents;
         let signature = signature_for(vary.get(key).map(Vec::as_slice).unwrap_or_default());
         let Some(copies) = held.get_mut(key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
@@ -316,6 +335,7 @@ impl Store {
                 return true;
             }
             freed += copy.weight;
+            lru.remove(&copy.used);
             false
         });
         if freed > 0 {
@@ -327,6 +347,8 @@ impl Store {
             .iter_mut()
             .find(|copy| copy.signature == signature && accepts(&copy.entry))
             .map(|copy| {
+                let indexed = lru.remove(&copy.used).expect("each copy has an LRU position");
+                lru.insert(now, indexed);
                 copy.used = now;
                 copy.entry.clone()
             });
@@ -359,21 +381,22 @@ impl Store {
     }
 
     pub(super) fn revision(&self, key: &Key) -> Revision<'_> {
-        self.contents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .track(self, key)
+        self.lock(self.index(key)).track(self, key)
     }
 
     /// Invalidate all method and variant copies, including in-flight fills.
     pub fn invalidate(&self, key: &Key) {
-        let mut contents = self.contents.lock().unwrap_or_else(|p| p.into_inner());
+        let mut contents = self.lock(self.index(key));
         let resource = Resource::of(key);
         contents.pending.remove(&resource);
         let mut freed = 0;
-        contents.held.retain(|candidate, copies| {
+        let Contents { held, lru, .. } = &mut *contents;
+        held.retain(|candidate, copies| {
             if resource.matches(candidate) {
-                freed += copies.iter().map(|copy| copy.weight).sum::<u64>();
+                for copy in copies {
+                    freed += copy.weight;
+                    lru.remove(&copy.used);
+                }
                 false
             } else {
                 true
@@ -411,7 +434,9 @@ impl Store {
             return false;
         }
 
-        let mut contents = self.contents.lock().unwrap_or_else(|p| p.into_inner());
+        let _publisher = self.publish.lock().unwrap_or_else(|p| p.into_inner());
+        let index = self.index(&key);
+        let mut contents = self.lock(index);
         if !revision.resource.matches(&key)
             || !contents
                 .pending
@@ -429,74 +454,118 @@ impl Store {
         {
             return false;
         }
-        let Contents {
-            held, vary: varies, ..
-        } = &mut *contents;
-        if varies.get(&key).is_some_and(|old| old != &vary)
-            && let Some(old) = held.remove(&key)
-        {
-            let freed: u64 = old.iter().map(|copy| copy.weight).sum();
-            self.bytes.fetch_sub(freed, Ordering::Relaxed);
-        }
-        varies.insert(key.clone(), vary);
-        let now = self.clock.fetch_add(1, Ordering::Relaxed);
-        let copies = held.entry(key).or_default();
-        if let Some(existing) = copies.iter_mut().find(|copy| copy.signature == signature) {
-            existing.identity = Arc::new(());
-            self.bytes.fetch_sub(existing.weight, Ordering::Relaxed);
-            existing.weight = weight;
-            existing.entry = entry;
-            existing.used = now;
-        } else {
-            copies.push(Held {
-                identity: Arc::new(()),
-                entry,
-                weight,
-                signature,
-                used: now,
+        // Credit replaced variants before reserving the incoming copy.
+        let changed = contents.vary.get(&key).is_some_and(|old| old != &vary);
+        let Contents { held, lru, .. } = &mut *contents;
+        if let Some(copies) = held.get_mut(&key) {
+            copies.retain(|copy| {
+                if !changed && copy.signature != signature {
+                    return true;
+                }
+                self.bytes.fetch_sub(copy.weight, Ordering::Relaxed);
+                lru.remove(&copy.used);
+                false
             });
         }
+        self.make_room(index, &mut contents, weight);
+        contents.vary.insert(key.clone(), vary);
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        let key = contents
+            .held
+            .get_key_value(&key)
+            .map(|(key, _)| key.clone())
+            .unwrap_or_else(|| Arc::new(key));
+        contents.lru.insert(now, key.clone());
+        contents.held.entry(key).or_default().push(Held {
+            identity: Arc::new(()),
+            entry,
+            weight,
+            signature,
+            used: now,
+        });
         self.bytes.fetch_add(weight, Ordering::Relaxed);
-        self.evict_down_to_budget(&mut contents);
         true
     }
 
-    /// Throw away least-recently-used copies until the budget is met.
-    ///
-    /// Clock ticks identify copies across all resources and variants. Find
-    /// the last tick to discard, then remove that prefix without cloning keys,
-    /// signatures or maintaining a second index on ordinary hits.
-    fn evict_down_to_budget(&self, contents: &mut Contents) {
-        let excess = self.bytes.load(Ordering::Relaxed).saturating_sub(self.max_bytes);
-        if excess == 0 {
+    // Merge the heads of the per-shard LRU indexes. Hits can only advance
+    // these positions while publication is serialized. Recheck a stale head
+    // before evicting. The usual path holds at most two shards at once.
+    fn make_room(&self, own: usize, contents: &mut Contents, incoming: u64) {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let fits = || self.bytes.load(Ordering::Relaxed) <= self.max_bytes - incoming;
+        if fits() {
             return;
         }
-        let Contents { held, vary, .. } = contents;
-        let mut candidates: Vec<_> = held
-            .values()
-            .flatten()
-            .map(|copy| (copy.used, copy.weight))
-            .collect();
-        let cutoff = eviction_cutoff(&mut candidates, excess);
-        let mut freed = 0u64;
-        let mut removed = 0u64;
-        held.retain(|key, copies| {
-            copies.retain(|copy| {
-                if copy.used > cutoff {
-                    return true;
-                }
-                freed += copy.weight;
-                removed += 1;
-                false
-            });
-            if copies.is_empty() {
-                vary.remove(key);
-                return false;
+        let mut heads = BinaryHeap::with_capacity(self.contents.len());
+        let head = |shard: &Contents| shard.lru.keys().next().copied();
+        for i in 0..self.contents.len() {
+            let first = if i == own {
+                head(contents)
+            } else {
+                head(&self.lock(i))
+            };
+            if let Some(tick) = first {
+                heads.push(Reverse((tick, i)));
             }
-            true
-        });
-        self.bytes.fetch_sub(freed, Ordering::Relaxed);
-        self.evictions.fetch_add(removed, Ordering::Relaxed);
+        }
+        let mut stale = 0;
+        while !fits() {
+            // A small, constantly accessed cache may move every sampled head.
+            // Guarantee progress after two stale passes by pinning the heads
+            // just long enough to evict one copy. No other writer can nest locks.
+            if stale >= self.contents.len() * 2 {
+                let mut pinned: Vec<_> = (0..self.contents.len())
+                    .filter(|&i| i != own)
+                    .map(|i| self.lock(i))
+                    .collect();
+                let oldest = pinned
+                    .iter_mut()
+                    .map(|s| &mut **s)
+                    .chain(std::iter::once(&mut *contents))
+                    .filter_map(|shard| head(shard).map(|tick| (tick, shard)))
+                    .min_by_key(|(tick, _)| *tick);
+                if let Some((tick, shard)) = oldest
+                    && !fits()
+                {
+                    self.evict(shard, tick);
+                }
+                stale = 0;
+                continue;
+            }
+            let Some(Reverse((tick, i))) = heads.pop() else {
+                break;
+            };
+            let mut other;
+            let shard = if i == own {
+                &mut *contents
+            } else {
+                other = self.lock(i);
+                &mut *other
+            };
+            if head(shard) == Some(tick) && !fits() {
+                self.evict(shard, tick);
+                stale = 0;
+            } else {
+                stale += 1;
+            }
+            if let Some(next) = head(shard) {
+                heads.push(Reverse((next, i)));
+            }
+        }
+    }
+
+    fn evict(&self, shard: &mut Contents, tick: u64) {
+        let key = shard.lru.remove(&tick).unwrap();
+        let copies = shard.held.get_mut(&key).unwrap();
+        let position = copies.iter().position(|copy| copy.used == tick).unwrap();
+        let old = copies.swap_remove(position);
+        self.bytes.fetch_sub(old.weight, Ordering::Relaxed);
+        self.evictions.fetch_add(1, Ordering::Relaxed);
+        if copies.is_empty() {
+            shard.held.remove(&key);
+            shard.vary.remove(key.as_ref());
+        }
     }
 
     pub fn held_bytes(&self) -> u64 {
@@ -504,13 +573,7 @@ impl Store {
     }
 
     pub fn len(&self) -> usize {
-        self.contents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .held
-            .values()
-            .map(Vec::len)
-            .sum()
+        (0..self.contents.len()).map(|i| self.lock(i).lru.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -522,26 +585,7 @@ impl Store {
     /// Exposed because it is the one thing here that the byte budget does not
     /// bound, so it is the one thing that needs watching.
     pub fn remembered_resources(&self) -> usize {
-        self.contents.lock().unwrap_or_else(|p| p.into_inner()).vary.len()
-    }
-}
-
-/// Find the oldest prefix covering the excess bytes. Each partition halves
-/// the remaining search space, so selection takes linear time in total.
-/// Caller holds the contents lock and 0 < excess <= total weight.
-fn eviction_cutoff(mut candidates: &mut [(u64, u64)], mut excess: u64) -> u64 {
-    loop {
-        let median = candidates.len() / 2;
-        let (older, pivot, newer) = candidates.select_nth_unstable_by_key(median, |&(tick, _)| tick);
-        let before: u64 = older.iter().map(|&(_, weight)| weight).sum();
-        if before >= excess {
-            candidates = older;
-        } else if before + pivot.1 >= excess {
-            return pivot.0;
-        } else {
-            excess -= before + pivot.1;
-            candidates = newer;
-        }
+        (0..self.contents.len()).map(|i| self.lock(i).vary.len()).sum()
     }
 }
 
@@ -740,7 +784,7 @@ mod tests {
         assert!(!store.put_if_current(old, key("/a"), String::new(), vec![], entry("old", MINUTE)));
         assert!(store.put_if_current(other, key("/b"), String::new(), vec![], entry("other", MINUTE)));
         assert!(store.put_if_current(new, key("/a"), String::new(), vec![], entry("fresh", MINUTE)));
-        assert!(store.contents.lock().unwrap().pending.is_empty());
+        assert!((0..store.contents.len()).all(|i| store.lock(i).pending.is_empty()));
     }
 
     #[test]
@@ -762,7 +806,7 @@ mod tests {
             );
         }
         assert_eq!(store.len(), 96);
-        assert!(store.contents.lock().unwrap().pending.is_empty());
+        assert!((0..store.contents.len()).all(|i| store.lock(i).pending.is_empty()));
     }
 
     #[test]
@@ -773,7 +817,7 @@ mod tests {
             drop(store.revision(&uri));
             store.invalidate(&uri);
         }
-        assert!(store.contents.lock().unwrap().pending.is_empty());
+        assert!((0..store.contents.len()).all(|i| store.lock(i).pending.is_empty()));
     }
 
     #[test]
