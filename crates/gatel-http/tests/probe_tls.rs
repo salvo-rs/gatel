@@ -116,7 +116,7 @@ async fn http_health_uses_tls_and_reloads_its_verification_policy() {
         std::fs::write(gateway.directory.join("ca.pem"), ca).unwrap();
         let unrelated = rcgen::generate_simple_self_signed(vec!["other.internal".into()]).unwrap();
         std::fs::write(gateway.directory.join("other.pem"), unrelated.cert.pem()).unwrap();
-        let port = free_port();
+        let port = gateway.reserve_http_port();
         let protocol = if h2 { "http2" } else { "http1" };
         let supervisor = gatel_state::Supervisor::new(Arc::clone(&gateway.telemetry));
         for (name, ca, expected) in [
@@ -164,7 +164,7 @@ async fn tls_handshake_shares_the_probe_timeout_but_tcp_checks_remain_connect_on
                     assert!(bytes.is_empty(), "TCP health must not start TLS");
                 }
             });
-            let port = free_port();
+            let port = gateway.reserve_http_port();
             let kind = if http {
                 r#""http" path="/healthz""#
             } else {
@@ -212,7 +212,7 @@ async fn mutual_tls_health_requires_the_trusted_client_and_tracks_identity_reloa
         }
         let (address, ca, _backend) = tls_backend_with_client(h2, Some(client.cert.der().clone())).await;
         std::fs::write(gateway.directory.join("ca.pem"), ca).unwrap();
-        let port = free_port();
+        let port = gateway.reserve_http_port();
         let protocol = if h2 { "http2" } else { "http1" };
         let supervisor = gatel_state::Supervisor::new(Arc::clone(&gateway.telemetry));
         // Each failure starts from healthy (and vice versa), so a retained
@@ -257,7 +257,7 @@ async fn prepared_reload_tracks_same_path_ca_and_client_material() {
                 let other = rcgen::generate_simple_self_signed(vec!["other.internal".into()]).unwrap();
                 let (address, ca, _backend) =
                     tls_backend_with_client(h2, rotate_client.then(|| client.cert.der().clone())).await;
-                let port = free_port();
+                let port = gateway.reserve_http_port();
                 let protocol = if h2 { "http2" } else { "http1" };
                 let identity = if rotate_client {
                     r#"client-cert="file:client.pem" client-key="file:client.key""#

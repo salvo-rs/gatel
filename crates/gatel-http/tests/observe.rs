@@ -415,7 +415,7 @@ async fn local_queue_timeouts_do_not_eject_healthy_endpoints() {
         let gateway = Gateway::new("metrics-queue");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend = listener.local_addr().unwrap();
-        let port = free_port();
+        let port = gateway.reserve_http_port();
         let config = format!(
             r#"
 global {{ http "127.0.0.1:{port}" }}

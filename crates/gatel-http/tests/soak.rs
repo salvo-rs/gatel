@@ -447,7 +447,7 @@ async fn concurrent_clients_keep_serving_across_rejected_and_valid_reloads() {
         let gateway = Gateway::new("concurrent-reloads");
         let supervisor = gatel_state::Supervisor::new(gateway.telemetry.clone());
         let origins = [backend("left").await, backend("right").await];
-        let port = free_port();
+        let port = gateway.reserve_http_port();
         let routes = (0..64)
             .map(|i| format!("route \"/r{i}\" {{ respond \"static\" }}\n"))
             .collect::<String>();
