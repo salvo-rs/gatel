@@ -155,6 +155,48 @@ fn process(metrics: &Metrics, out: &mut String) {
         "gauge",
     );
     let _ = writeln!(out, "gatel_generation {}", process.generation.get());
+    let pressure = &process.pressure;
+    family(
+        out,
+        "gatel_pinned_generations",
+        "Configuration generations held by live connections.",
+        "gauge",
+    );
+    let _ = writeln!(
+        out,
+        "gatel_pinned_generations {}",
+        pressure.pinned_generations.get()
+    );
+    for (name, help, count) in [
+        (
+            "gatel_write_stalls_total",
+            "Transport write deadlines reached.",
+            pressure.transport_timeouts.get(),
+        ),
+        (
+            "gatel_h2_delivery_stalls_total",
+            "H2 streams with a ready frame that exceeded the delivery deadline.",
+            pressure.stream_timeouts.get(),
+        ),
+    ] {
+        family(out, name, help, "counter");
+        let _ = writeln!(out, "{name} {count}");
+    }
+    for (name, help, values) in [
+        (
+            "gatel_generation_drain_seconds",
+            "Retirement announcement to final connection release.",
+            &pressure.drain,
+        ),
+        (
+            "gatel_write_wait_seconds",
+            "Pending transport write duration when write-stall is enabled.",
+            &pressure.transport_wait,
+        ),
+    ] {
+        family(out, name, help, "histogram");
+        histogram(out, name, &[], &Vec::new(), values);
+    }
 
     family(
         out,

@@ -14,7 +14,19 @@ use crate::connection_work::ConnectionWork;
 use crate::prepare::Runtime;
 use crate::serve::Store;
 
-type Signal = watch::Sender<Option<Instant>>;
+struct Signal {
+    deadline: watch::Sender<Option<Instant>>,
+    draining: std::sync::OnceLock<Instant>,
+    pressure: Arc<gatel_observe::metrics::Pressure>,
+}
+impl Drop for Signal {
+    fn drop(&mut self) {
+        self.pressure.pinned_generations.decrement();
+        if let Some(since) = self.draining.get() {
+            self.pressure.drain.record(since.elapsed());
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Retirements(Mutex<BTreeMap<Generation, Weak<Signal>>>);
@@ -30,7 +42,13 @@ impl Retirements {
             .get(&committed.number)
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| {
-                let signal = Arc::new(watch::channel(None).0);
+                let pressure = committed.runtime.pressure.clone();
+                pressure.pinned_generations.increment();
+                let signal = Arc::new(Signal {
+                    deadline: watch::channel(None).0,
+                    draining: Default::default(),
+                    pressure,
+                });
                 entries.insert(committed.number, Arc::downgrade(&signal));
                 signal
             });
@@ -47,7 +65,8 @@ impl Retirements {
                 && let Some(grace) = grace
             {
                 let deadline = Instant::now() + grace;
-                signal.send_if_modified(|previous| {
+                signal.draining.get_or_init(Instant::now);
+                signal.deadline.send_if_modified(|previous| {
                     if previous.is_none() {
                         *previous = Some(deadline);
                         true
@@ -66,7 +85,7 @@ pub(crate) struct Retirement(Arc<Signal>);
 
 impl Retirement {
     pub async fn deadline(&self) -> Instant {
-        let mut receiver = self.0.subscribe();
+        let mut receiver = self.0.deadline.subscribe();
         loop {
             if let Some(deadline) = *receiver.borrow_and_update() {
                 return deadline;

@@ -38,6 +38,16 @@ async fn default_keeps_old_connection_but_enabling_drain_retires_it() {
         let first = client.send_request(request()).await.unwrap();
         assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), "old");
         gateway.apply(&config(port, "", "new")).await;
+        assert_eq!(
+            gateway
+                .telemetry
+                .metrics
+                .process
+                .pressure
+                .pinned_generations
+                .get(),
+            1
+        );
         let pinned = client.send_request(request()).await.unwrap();
         assert_eq!(pinned.into_body().collect().await.unwrap().to_bytes(), "old");
         gateway
@@ -45,6 +55,9 @@ async fn default_keeps_old_connection_but_enabling_drain_retires_it() {
             .await;
         driver.await.unwrap().unwrap();
         assert!(get(gateway.address(), "/").await.ends_with("latest"));
+        while gateway.telemetry.metrics.process.pressure.drain.count() == 0 {
+            tokio::task::yield_now().await;
+        }
         gateway.stop().await;
     })
     .await
@@ -170,6 +183,9 @@ async fn a_tunnel_deadline_survives_another_reload_disabling_the_policy() {
         assert_eq!(stream.read(&mut echo).await.unwrap(), 0);
         // The old generation and its process connection permit are released.
         assert!(get(gateway.address(), "/").await.ends_with("latest"));
+        while gateway.telemetry.metrics.process.pressure.drain.count()==0 {
+            tokio::task::yield_now().await;
+        }
         assert!(old.upgrade().is_none());
         gateway.stop().await;
     }).await.unwrap();

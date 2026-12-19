@@ -358,6 +358,7 @@ async fn serve_connection(
     let request_activity = activity.clone();
     let handler = Arc::new((handler, output));
     let write_stall = limits.write_stall;
+    let pressure = generation.runtime.pressure.clone();
     let replay = crate::request_budget::Replay(budgets.replay.clone(), metrics.clone());
     let handler = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
         let h2 = request.version() == http::Version::HTTP_2;
@@ -372,6 +373,7 @@ async fn serve_connection(
             request.extensions_mut().insert(replay.clone());
         }
         let handler = handler.clone();
+        let delivery = write_stall.filter(|_| h2).map(|d| (d, pressure.clone()));
         async move {
             if rejected {
                 let mut response = http::Response::new(Default::default());
@@ -381,7 +383,7 @@ async fn serve_connection(
                         .headers_mut()
                         .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
                 }
-                return Ok(response.map(|body| crate::write_stall::response(body, active, h2, write_stall)));
+                return Ok(response.map(|body| crate::write_stall::response(body, active, h2, delivery)));
             }
             handler.0.call(request).await.map(|response| {
                 if let Some(output) = &handler.1 {
@@ -393,7 +395,7 @@ async fn serve_connection(
                                 .is_some(),
                     );
                 }
-                response.map(|body| crate::write_stall::response(body, active, h2, write_stall))
+                response.map(|body| crate::write_stall::response(body, active, h2, delivery))
             })
         }
     });
@@ -419,7 +421,11 @@ async fn serve_connection(
     let result = match &runtime.tls {
         None => {
             let connection = builder.serve_connection_with_upgrades(
-                TokioIo::new(crate::write_stall::Transport::new(stream, write_stall)),
+                TokioIo::new(crate::write_stall::Transport::new(
+                    stream,
+                    write_stall,
+                    generation.runtime.pressure.clone(),
+                )),
                 handler,
             );
             crate::connection_drain::http(
@@ -438,7 +444,11 @@ async fn serve_connection(
                 Ok(Ok(stream)) => {
                     metrics.handshakes_ok.increment();
                     let connection = builder.serve_connection_with_upgrades(
-                        TokioIo::new(crate::write_stall::Transport::new(stream, write_stall)),
+                        TokioIo::new(crate::write_stall::Transport::new(
+                            stream,
+                            write_stall,
+                            generation.runtime.pressure.clone(),
+                        )),
                         handler,
                     );
                     crate::connection_drain::http(
