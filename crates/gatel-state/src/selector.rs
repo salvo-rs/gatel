@@ -78,12 +78,45 @@ pub fn select(
     state: &SelectorState,
     key: &RequestKey<'_>,
 ) -> Option<Selection> {
+    choose(balance, eligible, state, key)
+}
+
+/// Borrow the original slice until an unavailable or already tried endpoint
+/// creates a gap. Only a filtered set needs scratch storage.
+pub fn select_available(
+    balance: &Balance,
+    endpoints: &[Arc<Endpoint>],
+    excluded: &[String],
+    state: &SelectorState,
+    key: &RequestKey<'_>,
+) -> Option<Selection> {
+    let now = std::time::Instant::now();
+    let available = |ep: &Arc<Endpoint>| !excluded.contains(&ep.id) && ep.is_eligible(now);
+    let Some(gap) = endpoints.iter().position(|ep| !available(ep)) else {
+        return select(balance, endpoints, state, key);
+    };
+    if gap + 1 == endpoints.len() {
+        return select(balance, &endpoints[..gap], state, key);
+    }
+    let candidates: Vec<_> = endpoints[..gap]
+        .iter()
+        .chain(endpoints[gap + 1..].iter().filter(|ep| available(ep)))
+        .collect();
+    choose(balance, &candidates, state, key)
+}
+
+fn choose(
+    balance: &Balance,
+    eligible: &[impl std::borrow::Borrow<Arc<Endpoint>>],
+    state: &SelectorState,
+    key: &RequestKey<'_>,
+) -> Option<Selection> {
     if eligible.is_empty() {
         return None;
     }
     if eligible.len() == 1 {
         return Some(Selection {
-            endpoint: Arc::clone(&eligible[0]),
+            endpoint: Arc::clone(eligible[0].borrow()),
             effective: name(balance),
             fell_back: false,
         });
@@ -92,7 +125,9 @@ pub fn select(
     let chosen = match balance {
         Balance::RoundRobin => round_robin(eligible, state),
         Balance::WeightedRoundRobin => weighted_round_robin(eligible),
-        Balance::Random => Arc::clone(&eligible[(state.next_random() % eligible.len() as u64) as usize]),
+        Balance::Random => {
+            Arc::clone(eligible[(state.next_random() % eligible.len() as u64) as usize].borrow())
+        }
         Balance::TwoRandomChoices => two_random_choices(eligible, state),
         Balance::LeastConn => least_conn(eligible),
         Balance::First => first(eligible),
@@ -127,7 +162,10 @@ pub fn select(
 
 /// A hash strategy with no key to hash falls back to round robin rather than
 /// pinning every anonymous request to one backend.
-fn fallback(eligible: &[Arc<Endpoint>], state: &SelectorState) -> Option<Selection> {
+fn fallback(
+    eligible: &[impl std::borrow::Borrow<Arc<Endpoint>>],
+    state: &SelectorState,
+) -> Option<Selection> {
     Some(Selection {
         endpoint: round_robin(eligible, state),
         effective: "round-robin",
@@ -150,18 +188,22 @@ fn name(balance: &Balance) -> &'static str {
     }
 }
 
-fn round_robin(eligible: &[Arc<Endpoint>], state: &SelectorState) -> Arc<Endpoint> {
+fn round_robin(eligible: &[impl std::borrow::Borrow<Arc<Endpoint>>], state: &SelectorState) -> Arc<Endpoint> {
     let index = state.cursor.fetch_add(1, Ordering::Relaxed) % eligible.len() as u64;
-    Arc::clone(&eligible[index as usize])
+    Arc::clone(eligible[index as usize].borrow())
 }
 
 /// Smooth weighted round robin, as nginx does it: weights are distributed
 /// evenly through the sequence rather than in runs, so `3:1` alternates
 /// `a b a a` rather than sending three requests to `a` and then one to `b`.
-fn weighted_round_robin(eligible: &[Arc<Endpoint>]) -> Arc<Endpoint> {
-    let total: i64 = eligible.iter().map(|endpoint| endpoint.weight as i64).sum();
+fn weighted_round_robin(eligible: &[impl std::borrow::Borrow<Arc<Endpoint>>]) -> Arc<Endpoint> {
+    let total: i64 = eligible
+        .iter()
+        .map(|endpoint| endpoint.borrow().weight as i64)
+        .sum();
     let mut best: Option<(&Arc<Endpoint>, i64)> = None;
     for endpoint in eligible {
+        let endpoint = endpoint.borrow();
         let credit = endpoint
             .current_weight()
             .fetch_add(endpoint.weight as i64, Ordering::Relaxed)
@@ -177,21 +219,25 @@ fn weighted_round_robin(eligible: &[Arc<Endpoint>]) -> Arc<Endpoint> {
 
 /// Pick two at random and take the less busy one. Avoids the stampede that
 /// plain least-connections causes when a fresh backend appears.
-fn two_random_choices(eligible: &[Arc<Endpoint>], state: &SelectorState) -> Arc<Endpoint> {
+fn two_random_choices(
+    eligible: &[impl std::borrow::Borrow<Arc<Endpoint>>],
+    state: &SelectorState,
+) -> Arc<Endpoint> {
     let length = eligible.len() as u64;
     let first = (state.next_random() % length) as usize;
     let mut second = (state.next_random() % length) as usize;
     if second == first {
         second = (second + 1) % eligible.len();
     }
-    let a = &eligible[first];
-    let b = &eligible[second];
+    let a = eligible[first].borrow();
+    let b = eligible[second].borrow();
     Arc::clone(if a.in_flight() <= b.in_flight() { a } else { b })
 }
 
-fn least_conn(eligible: &[Arc<Endpoint>]) -> Arc<Endpoint> {
-    let mut best = &eligible[0];
+fn least_conn(eligible: &[impl std::borrow::Borrow<Arc<Endpoint>>]) -> Arc<Endpoint> {
+    let mut best = eligible[0].borrow();
     for endpoint in &eligible[1..] {
+        let endpoint = endpoint.borrow();
         // Ties break on identity, never on position, so the same set always
         // makes the same choice.
         if (endpoint.in_flight(), endpoint.id.as_str()) < (best.in_flight(), best.id.as_str()) {
@@ -201,9 +247,10 @@ fn least_conn(eligible: &[Arc<Endpoint>]) -> Arc<Endpoint> {
     Arc::clone(best)
 }
 
-fn first(eligible: &[Arc<Endpoint>]) -> Arc<Endpoint> {
-    let mut best = &eligible[0];
+fn first(eligible: &[impl std::borrow::Borrow<Arc<Endpoint>>]) -> Arc<Endpoint> {
+    let mut best = eligible[0].borrow();
     for endpoint in &eligible[1..] {
+        let endpoint = endpoint.borrow();
         if (endpoint.priority, endpoint.id.as_str()) < (best.priority, best.id.as_str()) {
             best = endpoint;
         }
@@ -215,10 +262,11 @@ fn first(eligible: &[Arc<Endpoint>]) -> Arc<Endpoint> {
 ///
 /// Chosen over modulo hashing because removing one backend only moves the keys
 /// that pointed at it, instead of remapping nearly everything.
-fn rendezvous(eligible: &[Arc<Endpoint>], key: &str) -> Arc<Endpoint> {
-    let mut best = &eligible[0];
-    let mut best_score = score(key, &eligible[0].id);
+fn rendezvous(eligible: &[impl std::borrow::Borrow<Arc<Endpoint>>], key: &str) -> Arc<Endpoint> {
+    let mut best = eligible[0].borrow();
+    let mut best_score = score(key, &eligible[0].borrow().id);
     for endpoint in &eligible[1..] {
+        let endpoint = endpoint.borrow();
         let candidate = score(key, &endpoint.id);
         if (candidate, endpoint.id.as_str()) > (best_score, best.id.as_str()) {
             best = endpoint;
@@ -286,6 +334,23 @@ mod tests {
             .endpoint
             .id
             .clone()
+    }
+
+    #[test]
+    fn available_selection_preserves_order_and_filters_drained_or_tried_endpoints() {
+        let endpoints = plain();
+        let state = SelectorState::new();
+        let pick = |all: &[Arc<Endpoint>], excluded: &[String]| {
+            select_available(&Balance::First, all, excluded, &state, &RequestKey::default())
+                .map(|choice| choice.endpoint.id.clone())
+        };
+        let all = endpoints.all();
+        assert_eq!(pick(&all[..1], &[]).as_deref(), Some("a"));
+        assert!(pick(&all[..1], &["a".into()]).is_none());
+        endpoints.drain("a");
+        assert!(pick(&all[..1], &[]).is_none());
+        assert_eq!(pick(all, &["b".into()]).as_deref(), Some("c"));
+        assert!(pick(all, &["b".into(), "c".into()]).is_none());
     }
 
     #[test]

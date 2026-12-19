@@ -34,7 +34,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use gatel_state::{CheckoutError, Endpoint, RequestKey, UpstreamRuntime, select};
+use gatel_state::selector::select_available;
+use gatel_state::{CheckoutError, RequestKey, UpstreamRuntime};
 use http_body_util::BodyExt;
 pub(crate) use outbound::validate_request_authority;
 use salvo_core::http::{Request, Response, StatusCode};
@@ -294,19 +295,17 @@ impl ProxyTerminal {
                 }
             };
 
-            let eligible: Vec<Arc<Endpoint>> = self
-                .upstream
-                .endpoints
-                .eligible()
-                .into_iter()
-                .filter(|endpoint| !excluded.contains(&endpoint.id))
-                .collect();
-
-            let Some(selection) = select(&spec.balance, &eligible, &self.upstream.selector, &key) else {
+            let Some(selection) = select_available(
+                &spec.balance,
+                self.upstream.endpoints.all(),
+                &excluded,
+                &self.upstream.selector,
+                &key,
+            ) else {
                 self.attempted(gatel_observe::Attempt::Unavailable, attempt_started);
                 return Err(last.unwrap_or(ProxyError::NoEndpoint));
             };
-            let endpoint = Arc::clone(&selection.endpoint);
+            let endpoint = selection.endpoint;
             // Held until the response body finishes, so `least-conn` counts
             // work rather than sockets.
             let in_flight = self.upstream.endpoints.claim(&endpoint);
