@@ -397,7 +397,7 @@ impl Renewal {
         let resource = self.issuer.certificates.load_cached(host).ok()??;
         certon::Certificate::from_pem(&resource.certificate_pem, &resource.private_key_pem)
             .ok()
-            .map(|certificate| certificate.not_after.timestamp())
+            .map(|certificate| certificate.not_after.as_second())
     }
 }
 

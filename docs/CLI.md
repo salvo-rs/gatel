@@ -212,7 +212,7 @@ gatel journal-inspect --directory /private/gatel-journal --instance deployment-i
 
 ## ACME 缓存目录与升级
 
-certon 0.3 的证书持久化使用 `CertStore` 接口，新写入为同一账户命名空间内的
+certon 0.7 的证书持久化使用 `CertStore` 接口，新写入为同一账户命名空间内的
 `certificate-<hash>.identity`，同时保存证书、私钥和 issuer 元数据。
 旧 `<host>.identity` 与 `.crt`/`.key` 在新记录缺失时仍可读取，不要求立即重新签发。
 新记录损坏不回退旧记录；删除标记阻止旧缓存复活。详见 [CERTON.md](CERTON.md)。
@@ -223,7 +223,10 @@ certon 0.3 的证书持久化使用 `CertStore` 接口，新写入为同一账�
 根据 [RFC 8555 §7.3.1](https://www.rfc-editor.org/rfc/rfc8555.html#section-7.3.1)，
 同一账户密钥可以重新取得已有账户 URL；这不等于保证任意文件系统的断电持久性。
 
-账户注册信息与私钥现在保存在同一 `account-<hash>.key` 原子记录中。
+账户注册信息与私钥保存在同一 `account-v2-<hash>.key` 快照中。
+从 0.3 升级前请停止旧进程并备份账户目录。首次签发或续期时，旧的
+`account-<hash>.key` 需与同目录的 `registration-intent.key` 匹配才能迁移。
+迁移失败时请检查原账户备份，详见 [账户迁移](CERTON.md)。
 旧的独立账户 JSON/KEY 文件保留，但不会自动导入；已有证书身份缓存仍可复用，
 下一次需要签发时可能注册新账户。升级前应备份账户目录并评估 CA 注册限额。
 损坏的新账户记录明确报错，不会静默回退到旧文件或反复创建新账户。

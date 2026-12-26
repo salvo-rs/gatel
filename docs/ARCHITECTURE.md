@@ -801,7 +801,7 @@ preparation, already-running CA orders or their disk-cache writes, emergency
 connection revocation, or an atomic snapshot across credential files. Internal
 authority directory/material rotation still needs an explicit identity policy.
 
-Issued certificates now use certon 0.3's `CertStore` contract through
+Issued certificates now use certon 0.7's `CertStore` contract through
 `AtomicCertStore`: a bounded `certificate-<hash>.identity` JSON record stores
 version, resource metadata and both PEM values. Readers open one file and validate
 the complete resource. Writers validate first, create a unique
@@ -872,22 +872,19 @@ from old/nonparticipating writers, remote CA/disk transactions, or shared
 HTTP-01 challenge routing across replicas. Direct `Issuer::issue` also locks but
 does not perform the manager's cache reuse/publication workflow.
 
-The private storage adapter now translates certon 0.3's registration-then-key
-save sequence into a single versioned `account-<hash>.key` record. Registration
-is staged in memory; the key write validates both components and publishes one
-bounded record using a synced private temporary file and rename. Unix also syncs
-the namespace directory. Readers validate magic, exact lengths, JSON and private
-key decoding; truncated, trailing or corrupt records fail closed. Certon's rollback
-after a failed second write removes staging, not the last good record. Deleting
-either component without a staged save removes the complete account record.
+Certon 0.7 writes one account snapshot bound to the CA directory and configured
+email. The adapter maps snapshots and migration receipts to separate private
+`account-v2-<hash>.key` files. It validates the private key before replacing a
+snapshot, bounds reads and writes, and syncs the parent directory on Unix.
+Only known account paths and `registration-intent.key` are accepted.
+Enumeration remains disabled.
 
-This is intentionally a scoped protocol adapter, not a general transactional
-implementation of Storage: the first component is not durable until the second
-write succeeds, and enumeration is explicitly unsupported. Its key allowlist
-accepts only canonical certon account components and the registration-intent
-file. Unknown layouts, unexpected filenames, path aliases, traversal and alternate
-stream spellings fail before filesystem access instead of falling through to
-ordinary file storage. Dependency changes requiring new keys need explicit review.
+The original `account-<hash>.key` pairs are read-only. Under the account lock,
+Gatel checks the original scoped record against the pre-registration key before
+calling certon's migration API. Missing or conflicting evidence stops migration.
+The full directory URL and email already scope Gatel's certificate records,
+so they retain the original issuer field across upgrades.
+
 Certon's distributed-solver wrapper is disabled: Gatel's HTTP-01 listener reads
 its own Challenges table, not that wrapper's disk-token handler. This removes
 unused duplicate challenge persistence, not an implemented replica-sharing feature.

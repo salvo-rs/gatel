@@ -1,5 +1,6 @@
 //! Persist the account signing identity before any newAccount request.
 use std::path::Path;
+use std::sync::Arc;
 
 use certon::storage::Storage;
 
@@ -7,17 +8,31 @@ const FILE: &str = "registration-intent.key";
 
 pub(super) async fn prepare(
     directory: &Path,
-    storage: &dyn Storage,
+    storage: Arc<dyn Storage>,
     ca: &str,
     email: &str,
 ) -> Result<String, String> {
-    // A corrupt committed account remains an error, not permission to create one.
-    let account = certon::account::get_account(storage, ca, email)
-        .await
-        .map_err(|error| format!("cannot load account for registration recovery: {error}"))?;
-    if let Some(bytes) =
-        crate::certificate::read_optional(&directory.join(FILE), crate::certificate::Secrecy::Private)?
-    {
+    let intent =
+        crate::certificate::read_optional(&directory.join(FILE), crate::certificate::Secrecy::Private)?;
+    let account = match certon::account::get_account(storage.as_ref(), ca, email).await {
+        Ok(account) => account,
+        Err(certon::Error::Config(_))
+            if !storage
+                .exists(&super::account_pair::snapshot(ca, email))
+                .await
+                .map_err(|e| e.to_string())? =>
+        {
+            // Only a Gatel pair in the directory scoped by full CA URL and
+            // configured email, corroborated by the pre-registration key.
+            let expected = super::account_pair::legacy(directory, ca, email, intent.as_deref())?;
+            certon::account::migrate_account_ca_identity(storage.clone(), ca, email, &expected)
+                .await
+                .map_err(|e| format!("cannot migrate ACME account: {e}"))?;
+            Some(expected)
+        }
+        Err(error) => return Err(format!("cannot load account for registration recovery: {error}")),
+    };
+    if let Some(bytes) = intent {
         let key = String::from_utf8(bytes).map_err(|_| "invalid registration intent encoding")?;
         certon::crypto::decode_private_key_pem(&key)
             .map_err(|_| "invalid registration intent private key")?;
