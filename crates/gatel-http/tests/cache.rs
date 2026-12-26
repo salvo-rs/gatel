@@ -155,6 +155,10 @@ async fn fresh_cache_evaluates_client_validators_without_contacting_origin() {
     get(gateway.address(), "/").await;
     for (headers, status) in [
         ("If-None-Match: W/\"a,b\", \"other\"\r\n", 304),
+        (
+            "Cache-Control: only-if-cached, max-age=\"120\"\r\nCache-Control: min-fresh=30\r\nIf-None-Match: \"other\"\r\nIf-None-Match: W/\"a,b\"\r\n",
+            304,
+        ),
         ("If-None-Match: *\r\n", 304),
         ("If-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\n", 304),
         (
@@ -181,6 +185,7 @@ async fn fresh_cache_evaluates_client_validators_without_contacting_origin() {
         "If-Match: \"a,b\"\r\n",
         "Range: bytes=0-1\r\n",
         "If-None-Match: malformed\r\n",
+        "If-None-Match: \"a,b\"\r\nIf-None-Match: malformed\r\n",
     ] {
         request(
             gateway.address(),
@@ -188,7 +193,7 @@ async fn fresh_cache_evaluates_client_validators_without_contacting_origin() {
         )
         .await;
     }
-    assert_eq!(reached.load(Ordering::SeqCst), 4);
+    assert_eq!(reached.load(Ordering::SeqCst), 5);
 }
 
 #[tokio::test]

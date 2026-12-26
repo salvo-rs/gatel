@@ -68,46 +68,42 @@ impl Refusal {
     }
 }
 
-/// Whether this request may be answered from a cache at all.
-pub fn only_if_cached(request: &Request) -> bool {
-    Control::parse(request.headers()).is_ok_and(|control| control.contains("only-if-cached"))
+/// Snapshot of the request controls needed for admission and reuse. Parsing
+/// and numeric conversion are complete before the cache shard is locked.
+pub(super) struct RequestPolicy {
+    pub only_if_cached: bool,
+    pub cacheable: Result<(), Refusal>,
+    pub may_serve: bool,
+    max_age: Option<Duration>,
+    min_fresh: Duration,
 }
 
-pub fn request_is_cacheable(request: &Request) -> Result<(), Refusal> {
-    if !matches!(*request.method(), http::Method::GET | http::Method::HEAD) {
-        return Err(Refusal::Method);
+impl RequestPolicy {
+    pub fn parse(request: &Request) -> Self {
+        let parsed = Control::parse(request.headers());
+        let valid = parsed.is_ok();
+        let control = parsed.unwrap_or_default();
+        let cacheable = if !matches!(*request.method(), http::Method::GET | http::Method::HEAD) {
+            Err(Refusal::Method)
+        } else if !valid || control.no_store {
+            Err(Refusal::ClientSaidNo)
+        } else {
+            Ok(())
+        };
+        Self {
+            only_if_cached: control.only_if_cached,
+            cacheable,
+            may_serve: cacheable.is_ok() && !control.no_cache && control.max_age != Some(0),
+            max_age: control.max_age.map(Duration::from_secs),
+            min_fresh: Duration::from_secs(control.min_fresh.unwrap_or_default()),
+        }
     }
-    let control = Control::parse(request.headers()).map_err(|_| Refusal::ClientSaidNo)?;
-    if control.contains("no-store") {
-        return Err(Refusal::ClientSaidNo);
-    }
-    Ok(())
-}
 
-/// Whether a stored entry may be handed to this request, as opposed to being
-/// kept but not used.
-pub fn may_serve_from_cache(request: &Request) -> bool {
-    let Ok(control) = Control::parse(request.headers()) else {
-        return false;
-    };
-    // `no-cache` means "check with the origin first". This cache does not
-    // revalidate, so honouring it means going to the origin.
-    !control.contains("no-cache") && control.seconds("max-age") != Ok(Some(0))
-}
-
-/// Request freshness constraints apply to total age, not just local residence.
-pub fn entry_satisfies_request(request: &Request, entry: &super::store::Entry) -> bool {
-    let Ok(control) = Control::parse(request.headers()) else {
-        return false;
-    };
-    let age = entry.current_age();
-    if let Ok(Some(max)) = control.seconds("max-age")
-        && age > Duration::from_secs(max)
-    {
-        return false;
+    /// Request freshness constraints apply to total age, including origin age.
+    pub fn accepts(&self, entry: &super::store::Entry) -> bool {
+        let age = entry.current_age();
+        self.max_age.is_none_or(|max| age <= max) && age.saturating_add(self.min_fresh) < entry.ttl
     }
-    let min = control.seconds("min-fresh").ok().flatten().unwrap_or(0);
-    age.saturating_add(Duration::from_secs(min)) < entry.ttl
 }
 
 /// How long a response may be reused, or why it may not be stored.
@@ -128,10 +124,8 @@ pub fn freshness(
     let headers = response.headers();
     let control = Control::parse(headers).map_err(|_| Refusal::ResponseSaidNo)?;
 
-    for refused in ["no-store", "private", "no-cache"] {
-        if control.contains(refused) {
-            return Err(Refusal::ResponseSaidNo);
-        }
+    if control.no_store || control.private || control.no_cache {
+        return Err(Refusal::ResponseSaidNo);
     }
     if headers.contains_key(http::header::SET_COOKIE) {
         return Err(Refusal::SetsACookie);
@@ -144,19 +138,14 @@ pub fn freshness(
     // RFC 9111 allows a few more directives here; `public` and `s-maxage` are
     // the two that unambiguously mean "a shared cache may keep this".
     if request.headers().contains_key(http::header::AUTHORIZATION)
-        && !control.contains("public")
-        && control.seconds("s-maxage").ok().flatten().is_none()
+        && !control.public
+        && control.s_maxage.is_none()
     {
         return Err(Refusal::Authorised);
     }
 
     // A shared cache prefers `s-maxage`, then `max-age`, then `Expires`.
-    if let Some(seconds) = control
-        .seconds("s-maxage")
-        .ok()
-        .flatten()
-        .or_else(|| control.seconds("max-age").ok().flatten())
-    {
+    if let Some(seconds) = control.s_maxage.or(control.max_age) {
         return if seconds == 0 {
             Err(Refusal::NoFreshness)
         } else {
@@ -254,10 +243,21 @@ mod tests {
 
     #[test]
     fn only_methods_whose_answer_can_be_reused() {
-        assert!(request_is_cacheable(&request(http::Method::GET, &[])).is_ok());
-        assert!(request_is_cacheable(&request(http::Method::HEAD, &[])).is_ok());
+        assert!(
+            RequestPolicy::parse(&request(http::Method::GET, &[]))
+                .cacheable
+                .is_ok()
+        );
+        assert!(
+            RequestPolicy::parse(&request(http::Method::HEAD, &[]))
+                .cacheable
+                .is_ok()
+        );
         for method in [http::Method::POST, http::Method::PUT, http::Method::DELETE] {
-            assert_eq!(request_is_cacheable(&request(method, &[])), Err(Refusal::Method));
+            assert_eq!(
+                RequestPolicy::parse(&request(method, &[])).cacheable,
+                Err(Refusal::Method)
+            );
         }
     }
 
@@ -456,14 +456,13 @@ mod tests {
     #[test]
     fn a_client_can_refuse_the_cache() {
         assert_eq!(
-            request_is_cacheable(&request(http::Method::GET, &[("cache-control", "no-store")])),
+            RequestPolicy::parse(&request(http::Method::GET, &[("cache-control", "no-store")])).cacheable,
             Err(Refusal::ClientSaidNo)
         );
-        assert!(!may_serve_from_cache(&request(
-            http::Method::GET,
-            &[("cache-control", "no-cache")]
-        )));
-        assert!(may_serve_from_cache(&plain()));
+        assert!(
+            !RequestPolicy::parse(&request(http::Method::GET, &[("cache-control", "no-cache")])).may_serve
+        );
+        assert!(RequestPolicy::parse(&plain()).may_serve);
     }
 
     #[test]

@@ -13,7 +13,7 @@ pub(crate) fn single_date(headers: &HeaderMap, name: HeaderName) -> Option<Syste
     values.next().is_none().then_some(date)
 }
 
-fn tag(bytes: &[u8]) -> Option<(bool, &[u8])> {
+pub(crate) fn tag(bytes: &[u8]) -> Option<(bool, &[u8])> {
     let weak = bytes.starts_with(b"W/");
     let bytes = bytes.strip_prefix(b"W/").unwrap_or(bytes);
     let opaque = bytes.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
@@ -28,13 +28,7 @@ pub(crate) fn strong_equal(left: &[u8], right: &[u8]) -> bool {
     matches!((tag(left), tag(right)), (Some((false, a)), Some((false, b))) if a == b)
 }
 
-#[cfg(feature = "cache")]
-pub(crate) fn valid_tag(bytes: &[u8]) -> bool {
-    tag(bytes).is_some()
-}
-
-/// Match all field lines as one list. None means invalid syntax. Wildcards
-/// cannot coexist with tags, even on different lines. A representation exists.
+#[cfg(any(feature = "files", test))]
 pub(crate) fn tags_match(
     headers: &HeaderMap,
     name: HeaderName,
@@ -43,6 +37,20 @@ pub(crate) fn tags_match(
 ) -> Option<bool> {
     let current = current.and_then(tag);
     let mut matched = false;
+    let wildcard = visit_tags(headers, name, |is_weak, opaque| {
+        matched |= current
+            .is_some_and(|(current_weak, value)| value == opaque && (weak || (!is_weak && !current_weak)));
+    })?;
+    Some(wildcard || matched)
+}
+
+/// Validate all field lines as one list. Return whether the list is a
+/// wildcard. Even a matching tag cannot short-circuit syntax checks.
+pub(crate) fn visit_tags<'a>(
+    headers: &'a HeaderMap,
+    name: HeaderName,
+    mut visit: impl FnMut(bool, &'a [u8]),
+) -> Option<bool> {
     let mut wildcards = 0;
     let mut tags = 0;
     for field in headers.get_all(name) {
@@ -63,9 +71,7 @@ pub(crate) fn tags_match(
             let end = prefix + 1 + input[prefix + 1..].iter().position(|b| *b == b'"')?;
             let (is_weak, opaque) = tag(&input[..=end])?;
             tags += 1;
-            matched |= current.is_some_and(|(current_weak, value)| {
-                value == opaque && (weak || (!is_weak && !current_weak))
-            });
+            visit(is_weak, opaque);
             input = input[end + 1..].trim_ascii_start();
             if !input.is_empty() && input[0] != b',' {
                 return None;
@@ -75,7 +81,7 @@ pub(crate) fn tags_match(
     if wildcards > 1 || (wildcards != 0 && tags != 0) {
         return None;
     }
-    Some(wildcards == 1 || matched)
+    Some(wildcards == 1)
 }
 
 /// Origin evaluation after normal resource checks, before ranges. Invalid

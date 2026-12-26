@@ -215,6 +215,27 @@ impl CacheHandler {
         );
         response.body(ResBody::Once(entry.body.clone()));
     }
+
+    fn lookup(
+        &self,
+        key: &store::Key,
+        headers: &http::HeaderMap,
+        policy: &policy::RequestPolicy,
+    ) -> Option<(store::Entry, conditional::Decision)> {
+        if !policy.may_serve {
+            return None;
+        }
+        let condition = conditional::Condition::parse(headers);
+        let mut decision = conditional::Decision::Forward;
+        let entry = self.store.get_matching(key, headers, |entry| {
+            if !policy.accepts(entry) {
+                return false;
+            }
+            decision = condition.evaluate(entry);
+            decision != conditional::Decision::Forward
+        })?;
+        Some((entry, decision))
+    }
 }
 
 /// RFC 9211 `Cache-Status`, so "why did this not cache" has an answer on the
@@ -234,7 +255,8 @@ impl Handler for CacheHandler {
         response: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let only_if_cached = policy::only_if_cached(request);
+        let policy = policy::RequestPolicy::parse(request);
+        let only_if_cached = policy.only_if_cached;
         let Some(key) = self.key(request, depot) else {
             if only_if_cached {
                 cache_only_miss(request, depot, response, ctrl);
@@ -244,7 +266,7 @@ impl Handler for CacheHandler {
             }
             return;
         };
-        if let Err(refusal) = policy::request_is_cacheable(request) {
+        if let Err(refusal) = policy.cacheable {
             if only_if_cached {
                 cache_only_miss(request, depot, response, ctrl);
                 return;
@@ -274,16 +296,11 @@ impl Handler for CacheHandler {
         } else {
             None
         };
-        if policy::may_serve_from_cache(request)
-            && let Some(entry) = self.store.get_matching(&key, request.headers(), |entry| {
-                policy::entry_satisfies_request(request, entry)
-                    && conditional::evaluate(request.headers(), entry) != conditional::Decision::Forward
-            })
-        {
+        if let Some((entry, decision)) = self.lookup(&key, request.headers(), &policy) {
             // The terminal is never reached, which is the point.
             crate::generated(depot);
             self.serve(&entry, response);
-            if conditional::evaluate(request.headers(), &entry) == conditional::Decision::NotModified {
+            if decision == conditional::Decision::NotModified {
                 response.status_code(StatusCode::NOT_MODIFIED);
                 *response.body_mut() = ResBody::None;
                 response.headers_mut().remove(http::header::CONTENT_LENGTH);
