@@ -13,13 +13,15 @@ mod precompress;
 mod probe;
 mod serve;
 mod trust;
+use gatel_control::watch;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use gatel_control::watch;
 use gatel_engine::{App, NamedFile};
+
 use gatel_plan::Outcome;
 
 const CONFIG_REJECTED: u8 = 1;

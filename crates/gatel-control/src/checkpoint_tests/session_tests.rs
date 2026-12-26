@@ -1,7 +1,6 @@
-use gatel_engine::CheckpointSession;
-
 use super::*;
 use crate::admin::server::AdminServer;
+use gatel_engine::CheckpointSession;
 
 #[tokio::test]
 async fn checkpoint_watcher_retries_after_precommit_storage_failure() {

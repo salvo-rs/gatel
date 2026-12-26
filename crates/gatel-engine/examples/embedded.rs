@@ -1,8 +1,6 @@
 //! Run an existing KDL configuration on the embedding application's runtime.
-use std::path::PathBuf;
-use std::sync::Arc;
-
 use gatel_engine::Host;
+use std::{path::PathBuf, sync::Arc};
 
 #[tokio::main]
 async fn main() -> Result<(), String> {

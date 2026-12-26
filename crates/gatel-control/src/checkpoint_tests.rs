@@ -1,11 +1,13 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gatel_model::{BootId, Hasher, SourceId, SourceRev, SourceSnapshot};
+
 use gatel_engine::App;
-use gatel_model::{BootId, Hasher, Snapshot, SourceId, SourceRev, SourceSnapshot};
+use gatel_model::Snapshot;
 use gatel_plan::{Outcome, SourceWriteError};
 use gatel_wal::CheckpointWriter;
+use std::sync::{Arc, Mutex};
 
 struct Fixture {
     app: Arc<App>,

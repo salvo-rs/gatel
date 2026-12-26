@@ -48,6 +48,7 @@ mod tests {
     #[tokio::test]
     async fn blocking_completion_checkpoints_serving_and_rejected_observation() {
         use gatel_model::{BootId, Hasher, Snapshot, SourceId, SourceRev, SourceSnapshot};
+
         use gatel_wal::CheckpointWriter;
         struct Directory(std::path::PathBuf);
         impl Drop for Directory {

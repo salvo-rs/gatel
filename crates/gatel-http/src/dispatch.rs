@@ -7,15 +7,16 @@
 mod filesystem;
 mod resolve;
 mod router;
+pub use filesystem::FilePredicate;
+use gatel_plugin_runtime::RequestMatch;
+use router::Target;
+
 use std::net::IpAddr;
 use std::sync::Arc;
 
-pub use filesystem::FilePredicate;
 use gatel_model::ResourceId;
 use gatel_observe::metrics::{Listener as ListenerMetrics, Route as RouteMetrics};
 use gatel_plan::{HeaderLookup, HostMatch, MatchContext, Matcher, MethodMatch, PathMatch};
-use gatel_plugin_runtime::RequestMatch;
-use router::Target;
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 

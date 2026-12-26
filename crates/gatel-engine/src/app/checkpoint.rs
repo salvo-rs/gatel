@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use gatel_model::Snapshot;
 use gatel_plan::{Conflict, Outcome, SourceWriteError, Version};
-use gatel_wal::CheckpointWriter;
 
 use super::App;
+use gatel_wal::CheckpointWriter;
 
 pub(super) mod session;
 

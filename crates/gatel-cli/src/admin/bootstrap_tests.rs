@@ -1,10 +1,10 @@
-use std::fs::File;
-use std::path::{Path, PathBuf};
-
 use clap::Parser;
+
 use gatel_model::{Hasher, Snapshot, SourceId, SourceRev, SourceSnapshot};
 use gatel_plan::{ConfigurationCapture, GenerationStore, Outcome, Registry};
 use gatel_wal::{Decision, Journal};
+use std::fs::File;
+use std::path::{Path, PathBuf};
 const INSTANCE: &str = "checkpoint-disk-fixture";
 struct Directory(PathBuf);
 impl Directory {

@@ -1,10 +1,9 @@
 //! Lower the already sorted plan into Salvo routes. Keep each site's
 //! not-found chain inside its branch so a miss never falls into another site.
 
+use super::*;
 use salvo_core::Router;
 use salvo_core::routing::MethodFilter;
-
-use super::*;
 
 const TAIL: &str = "{**gatel_tail}";
 

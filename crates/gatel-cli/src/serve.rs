@@ -2,8 +2,9 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use gatel_engine::App;
 use gatel_model::{Hasher, Node, Origin, Snapshot, SourceId, SourceRev, SourceSnapshot, Value};
+
+use gatel_engine::App;
 
 pub(crate) fn app(root: PathBuf, address: SocketAddr, browse: bool) -> Result<App, String> {
     let root = root

@@ -1,10 +1,8 @@
 //! The files-only build must negotiate existing siblings without a dynamic encoder.
 #![cfg(feature = "files")]
 
-use std::path::PathBuf;
-use std::sync::Arc;
-
 use gatel_engine::Host;
+use std::{path::PathBuf, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Root(PathBuf);

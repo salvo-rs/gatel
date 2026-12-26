@@ -1,7 +1,6 @@
 //! Explicit offline history compaction; no automatic deployment switch.
-use gatel_wal::Journal;
-
 use super::*;
+use gatel_wal::Journal;
 
 #[derive(clap::Args)]
 #[group(id = "JournalCompactOptions")]
