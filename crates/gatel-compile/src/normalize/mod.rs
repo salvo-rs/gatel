@@ -10,7 +10,7 @@ use gatel_model::{
 };
 
 use crate::directive::{Registry, Scope};
-use crate::matcher::{HostMatch, MethodMatch, PathMatch, parse_match_node};
+use crate::matcher::{HostMatch, MethodMatch, parse_match_node};
 use crate::spec::{Global, Listener, Route, Site, Spec, Terminal};
 use crate::upstream::Upstream;
 
@@ -323,7 +323,7 @@ impl Context<'_> {
             );
             return None;
         };
-        let path = match PathMatch::parse(raw_path) {
+        let path = match self.registry.parse_path(raw_path) {
             Ok(path) => path,
             Err(message) => {
                 self.error(Code::InvalidValue, &node.args[0].origin, message);
@@ -445,6 +445,38 @@ impl Context<'_> {
                 return None;
             }
         };
+
+        let mut seen_file = false;
+        for m in &mut matchers {
+            if let crate::Matcher::Filesystem { root, .. } = m {
+                if seen_file {
+                    self.error(
+                        Code::Duplicate,
+                        &node.origin,
+                        "a route accepts only one file or directory condition",
+                    );
+                    return None;
+                }
+                seen_file = true;
+                if root.is_empty() {
+                    let Some(base) = node
+                        .children
+                        .iter()
+                        .find(|n| n.name == "file-server")
+                        .and_then(|n| n.prop("root"))
+                        .and_then(|p| p.value.as_str())
+                    else {
+                        self.error(
+                            Code::MissingField,
+                            &node.origin,
+                            "file or directory matching requires a match root or a file-server root",
+                        );
+                        return None;
+                    };
+                    *root = base.to_owned();
+                }
+            }
+        }
 
         let id = match explicit_id {
             Some(name) => {

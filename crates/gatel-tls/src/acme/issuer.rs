@@ -91,7 +91,9 @@ impl Issuer {
             storage_tasks: Arc::default(),
             certificates: super::AtomicCertStore::new(
                 directory.clone(),
-                certon::storage::issuer_key(&config.directory),
+                // Preserve the issuer field in Gatel v1 certificate records.
+                // The parent directory already binds the full URL and email.
+                certon::storage::legacy_issuer_key(&config.directory),
             ),
             directory,
         })
@@ -107,7 +109,7 @@ impl Issuer {
         ));
         let registration_key = super::registration_intent::prepare(
             &self.directory,
-            storage.as_ref(),
+            storage.clone(),
             &self.config.directory,
             &self.config.email,
         )
@@ -167,7 +169,7 @@ impl Issuer {
         account: Arc<std::fs::File>,
     ) -> Result<Issued, String> {
         let (csr, key_pem) = request_for(name)?;
-        let issued = self
+        let mut issued = self
             .inner(account)
             .await?
             .issue(csr.as_ref(), std::slice::from_ref(&name.to_string()))
@@ -179,17 +181,17 @@ impl Issuer {
         let key_pem = if issued.private_key_pem.is_empty() {
             key_pem.into_bytes()
         } else {
-            issued.private_key_pem
+            std::mem::take(&mut issued.private_key_pem)
         };
         let certificate = Certificate::from_pem(&issued.certificate_pem, &key_pem, "acme")?;
         let not_after = expiry(&issued.certificate_pem, &key_pem)?;
 
         Ok(Issued {
             certificate,
-            chain_pem: issued.certificate_pem,
+            chain_pem: std::mem::take(&mut issued.certificate_pem),
             key_pem,
             not_after,
-            issuer_data: (!issued.metadata.is_null()).then_some(issued.metadata),
+            issuer_data: (!issued.metadata.is_null()).then(|| issued.metadata.take()),
         })
     }
 
@@ -233,7 +235,7 @@ fn request_for(
 /// When the leaf stops being usable, in unix seconds.
 fn expiry(chain_pem: &[u8], key_pem: &[u8]) -> Result<i64, String> {
     certon::Certificate::from_pem(chain_pem, key_pem)
-        .map(|parsed| parsed.not_after.timestamp())
+        .map(|parsed| parsed.not_after.as_second())
         .map_err(|error| format!("the issued certificate cannot be read: {error}"))
 }
 

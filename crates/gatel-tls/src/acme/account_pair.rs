@@ -1,8 +1,5 @@
-//! Adapter for certon 0.3's registration-then-private-key save protocol.
-//! The first write stages only memory; the second publishes one private record.
-use std::collections::BTreeMap;
+//! Private certon snapshots and read-only support for Gatel's 0.3 pairs.
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use certon::error::{Error, Result, StorageError};
 use certon::storage::Storage;
@@ -12,7 +9,33 @@ const LIMIT: usize = crate::certificate::MAX_PEM_BYTES as usize;
 
 pub(super) struct Key {
     pub(super) record: String,
-    registration: bool,
+    component: Component,
+}
+
+enum Component {
+    Registration,
+    Private,
+    Snapshot,
+    Receipt,
+}
+
+fn digest(part: &str) -> bool {
+    part.len() == 64
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub(super) fn snapshot(ca: &str, email: &str) -> String {
+    let prefix = certon::storage::account_key_prefix(&certon::storage::issuer_key(ca), email);
+    format!("{prefix}/_certon/account.v1.key")
+}
+
+fn record(prefix: &str) -> String {
+    let mut hash = gatel_model::Hasher::new();
+    hash.update_str("acme-account-record-v1");
+    hash.update_str(prefix);
+    format!("account-{}.key", hash.finish())
 }
 
 pub(super) fn key(key: &str) -> Result<Option<Key>> {
@@ -33,33 +56,121 @@ pub(super) fn key(key: &str) -> Result<Option<Key>> {
             Err(invalid("unsupported key in scoped ACME storage"))
         };
     }
-    if parts.len() != 5 || parts[0] != "acme" || parts[2] != "users" {
-        return Err(invalid("unsupported ACME account storage layout"));
-    }
-    let username = match parts[3].split_once('@') {
+    // Keep certon's virtual paths out of the filesystem. Only the original
+    // 0.3 pair shares a record, and that record is now read-only.
+    let bound = |component| {
+        let mut hash = gatel_model::Hasher::new();
+        hash.update_str("acme-account-snapshot-v2");
+        hash.update_str(key);
+        Ok(Some(Key {
+            record: format!("account-v2-{}.key", hash.finish()),
+            component,
+        }))
+    };
+    let absent = || Err(Error::from(StorageError::NotFound(key.into())));
+    let (email, file) = match parts.as_slice() {
+        [
+            "acme",
+            "_certon-ca-v2",
+            ca,
+            "users",
+            "_certon-account-v2",
+            id,
+            "_certon",
+            "account.v1.key",
+        ] if digest(ca) && digest(id) => return bound(Component::Snapshot),
+        [
+            "acme",
+            "_certon-ca-v2",
+            ca,
+            "_certon",
+            "account-migrations",
+            id,
+            file,
+        ] if digest(ca) && digest(id) && file.strip_suffix(".key").is_some_and(digest) => {
+            return bound(Component::Receipt);
+        }
+        // Probes for intermediate layouts Gatel never wrote, including
+        // cleanup of obsolete split files during delete_account_locally.
+        [
+            "acme",
+            "_certon-ca-v2",
+            ca,
+            "users",
+            "_certon-account-v2",
+            id,
+            file,
+        ] if digest(ca) && digest(id) && component_file(file) => return absent(),
+        ["acme", "_certon-ca-v2", ca, "users", _, file] if digest(ca) && component_file(file) => {
+            return absent();
+        }
+        [
+            "acme",
+            "_certon-ca-v2",
+            ca,
+            "users",
+            _,
+            "_certon",
+            "account.v1.key",
+        ] if digest(ca) => return absent(),
+        ["acme", _, "users", _, "_certon", "account.v1.key"] => return absent(),
+        ["acme", _, "users", email, file] => (*email, *file),
+        _ => return Err(invalid("unsupported ACME account storage layout")),
+    };
+    let username = match email.split_once('@') {
         Some(("", rest)) => rest,
         Some((name, _)) => name,
-        None => parts[3],
+        None => email,
     };
-    let registration = if parts[4] == format!("{username}.json") {
-        true
-    } else if parts[4] == format!("{username}.key") {
-        false
+    let component = if file == format!("{username}.json") {
+        Component::Registration
+    } else if file == format!("{username}.key") {
+        Component::Private
     } else {
         return Err(invalid("unsupported ACME account component"));
     };
-    let mut hash = gatel_model::Hasher::new();
-    hash.update_str("acme-account-record-v1");
-    hash.update_str(key.rsplit_once('/').unwrap().0);
     Ok(Some(Key {
-        record: format!("account-{}.key", hash.finish()),
-        registration,
+        record: record(key.rsplit_once('/').unwrap().0),
+        component,
     }))
+}
+
+pub(super) fn legacy(
+    directory: &Path,
+    ca: &str,
+    email: &str,
+    intent: Option<&[u8]>,
+) -> std::result::Result<certon::account::AcmeAccount, String> {
+    let issuer = certon::storage::legacy_issuer_key(ca);
+    let email = email.strip_prefix("mailto:").unwrap_or(email).trim();
+    let identity = if email.is_empty() { "default" } else { email };
+    let prefix = format!(
+        "{}/users/{}",
+        certon::storage::acme_ca_prefix(&issuer),
+        certon::storage::safe_key(identity)
+    );
+    let bytes = crate::certificate::read_optional(
+        &directory.join(record(&prefix)),
+        crate::certificate::Secrecy::Private,
+    )?
+    .ok_or("missing scoped legacy ACME account")?;
+    let (registration, private) = decode(&bytes).map_err(|e| e.to_string())?;
+    if Some(private) != intent {
+        return Err("legacy ACME account conflicts with registration intent".into());
+    }
+    let mut account: certon::account::AcmeAccount =
+        serde_json::from_slice(registration).map_err(|_| "invalid ACME registration")?;
+    account.private_key_pem =
+        String::from_utf8(private.to_vec()).map_err(|_| "invalid account key encoding")?;
+    Ok(account)
+}
+
+fn component_file(file: &str) -> bool {
+    file.ends_with(".json") || file.ends_with(".key")
 }
 
 pub(super) struct Accounts {
     directory: PathBuf,
-    pending: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -70,46 +181,29 @@ impl Accounts {
     pub(super) fn new(directory: &Path) -> Self {
         Self {
             directory: directory.to_owned(),
-            pending: Mutex::default(),
         }
     }
 
     pub(super) async fn store(&self, inner: &dyn Storage, key: Key, value: &[u8]) -> Result<()> {
         if value.len() > LIMIT {
-            return Err(invalid("ACME account component exceeds size limit"));
-        }
-        if key.registration {
-            serde_json::from_slice::<certon::account::AcmeAccount>(value)
-                .map_err(|_| invalid("invalid ACME account registration"))?;
-            let mut pending = self.pending.lock().unwrap();
-            if !pending.is_empty() {
-                return Err(invalid("ACME registration save already pending"));
-            }
-            pending.insert(key.record, value.to_vec());
-            return Ok(());
-        }
-        let registration = self
-            .pending
-            .lock()
-            .unwrap()
-            .get(&key.record)
-            .cloned()
-            .ok_or_else(|| invalid("ACME key write requires staged registration"))?;
-        validate(&registration, value)?;
-        let size = MAGIC.len() + 8 + registration.len() + value.len();
-        if size > LIMIT {
             return Err(invalid("ACME account record exceeds size limit"));
         }
-        let mut bytes = Vec::with_capacity(size);
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&(registration.len() as u32).to_be_bytes());
-        bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
-        bytes.extend_from_slice(&registration);
-        bytes.extend_from_slice(value);
-        // FileStorage syncs a private temporary file and atomically renames it.
-        // Keep pending until every step succeeds: certon's rollback then removes
-        // staging, never the previous (or just-published) complete record.
-        inner.store(&key.record, &bytes).await?;
+        match key.component {
+            Component::Snapshot => {
+                // certon serializes even invalid keys. Reject them before
+                // replacing the last usable snapshot.
+                let snapshot: serde_json::Value =
+                    serde_json::from_slice(value).map_err(|_| invalid("invalid ACME account snapshot"))?;
+                let pem = snapshot["private_key_pem"]
+                    .as_str()
+                    .ok_or_else(|| invalid("missing ACME account key"))?;
+                certon::crypto::decode_private_key_pem(pem)
+                    .map_err(|_| invalid("invalid ACME account private key"))?;
+            }
+            Component::Receipt => {}
+            _ => return Err(invalid("legacy ACME account is read-only")),
+        }
+        inner.store(&key.record, value).await?;
         #[cfg(unix)]
         {
             let directory = self.directory.clone();
@@ -120,7 +214,6 @@ impl Accounts {
             .map_err(|error| invalid(format!("ACME account directory sync task failed: {error}")))?
             .map_err(|error| invalid(format!("ACME account directory sync failed: {error}")))?;
         }
-        self.pending.lock().unwrap().remove(&key.record);
         Ok(())
     }
 
@@ -131,13 +224,16 @@ impl Accounts {
         )
         .map_err(invalid)?
         .ok_or_else(|| Error::from(StorageError::NotFound(original.into())))?;
-        let (registration, private) = decode(&bytes)?;
-        Ok(if key.registration { registration } else { private }.to_vec())
+        match key.component {
+            Component::Registration => Ok(decode(&bytes)?.0.to_vec()),
+            Component::Private => Ok(decode(&bytes)?.1.to_vec()),
+            _ => Ok(bytes),
+        }
     }
 
     pub(super) async fn delete(&self, inner: &dyn Storage, key: Key) -> Result<()> {
-        if self.pending.lock().unwrap().remove(&key.record).is_some() {
-            return Ok(()); // Roll back the staged save, not the last good account.
+        if !matches!(key.component, Component::Snapshot) {
+            return Err(invalid("cannot delete legacy ACME account or migration receipt"));
         }
         inner.delete(&key.record).await?;
         #[cfg(unix)]

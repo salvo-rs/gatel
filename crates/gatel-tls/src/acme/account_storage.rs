@@ -153,12 +153,12 @@ impl Storage for AccountStorage {
         self.inner.stat(key).await
     }
 
-    async fn lock(&self, _name: &str) -> Result<()> {
+    async fn lock(&self, _name: &str) -> Result<certon::LockToken> {
         // Only one order uses this adapter, already exclusively locked.
-        Ok(())
+        Ok(certon::LockToken::new())
     }
 
-    async fn unlock(&self, _name: &str) -> Result<()> {
+    async fn unlock(&self, _name: &str, _token: &certon::LockToken) -> Result<()> {
         // Scope exit, not a nested library call, releases the account lock.
         Ok(())
     }
@@ -171,7 +171,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn account_protocol_publishes_pairs_and_preserves_last_good_on_interruption() {
+    async fn account_snapshots_preserve_last_good_and_reject_corruption() {
         const CA: &str = "https://fixture.example/directory";
         const EMAIL: &str = "ops@example.com";
         let directory = std::env::temp_dir().join(format!(
@@ -220,15 +220,18 @@ mod tests {
         assert_eq!(loaded.private_key_pem, first.private_key_pem);
         let mut second = certon::account::new_account(EMAIL, certon::crypto::KeyType::default()).unwrap();
         second.location = "https://fixture.example/accounts/second".into();
-        let registration = format!(
+        let snapshot = super::super::account_pair::snapshot(CA, EMAIL);
+        // Split saves are no longer accepted, even for the same account.
+        let split = format!(
             "{}/ops.json",
             certon::storage::account_key_prefix(&certon::storage::issuer_key(CA), EMAIL)
         );
-        storage
-            .store(&registration, &serde_json::to_vec(&second).unwrap())
-            .await
-            .unwrap();
-        // Simulate loss between the two library writes: only staging is lost.
+        assert!(
+            storage
+                .store(&split, &serde_json::to_vec(&second).unwrap())
+                .await
+                .is_err()
+        );
         drop(storage);
         storage = open();
         let loaded = certon::account::get_account(&storage, CA, EMAIL)
@@ -270,7 +273,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // Old separate records have no atomic-pair evidence. Retain, do not import.
+        // A raw, unscoped file tree must never shadow a Gatel snapshot.
         certon::account::save_account(storage.inner.as_ref(), CA, &first)
             .await
             .unwrap();
@@ -280,16 +283,16 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(!storage.exists(&registration).await.unwrap());
+        assert!(!storage.exists(&snapshot).await.unwrap());
         certon::account::save_account(&storage, CA, &second)
             .await
             .unwrap();
-        assert!(storage.exists(&registration).await.unwrap());
+        assert!(storage.exists(&snapshot).await.unwrap());
         assert_eq!(
-            storage.stat(&registration).await.unwrap().size,
-            storage.load(&registration).await.unwrap().len() as u64
+            storage.stat(&snapshot).await.unwrap().size,
+            storage.load(&snapshot).await.unwrap().len() as u64
         );
-        let record = super::super::account_pair::key(&registration)
+        let record = super::super::account_pair::key(&snapshot)
             .unwrap()
             .unwrap()
             .record;
@@ -317,6 +320,56 @@ mod tests {
         drop(lock);
         std::fs::remove_file(directory.join("account.lock")).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrate_scoped_pair_only_with_matching_intent_and_do_not_resurrect_it() {
+        const CA: &str = "https://fixture.example/directory";
+        const EMAIL: &str = "ops@example.com";
+        let directory = std::env::temp_dir().join(format!("gatel-migrate-pair-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let lock = super::super::account_lock::acquire(&directory).await.unwrap();
+        let storage = Arc::new(AccountStorage::new(&directory, lock, Arc::default()));
+        let mut old = certon::account::new_account(EMAIL, certon::crypto::KeyType::EcdsaP256).unwrap();
+        old.location = "https://fixture.example/accounts/old".into();
+        let json = serde_json::to_vec(&old).unwrap();
+        let pem = old.private_key_pem.as_bytes();
+        let mut pair = b"GATEL-ACCOUNT-1\n".to_vec();
+        pair.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        pair.extend_from_slice(&(pem.len() as u32).to_be_bytes());
+        pair.extend_from_slice(&json);
+        pair.extend_from_slice(pem);
+        let mut hash = gatel_model::Hasher::new();
+        hash.update_str("acme-account-record-v1");
+        hash.update_str("acme/fixture.example-directory/users/ops@example.com");
+        let file = format!("account-{}.key", hash.finish());
+        storage.inner.store(&file, &pair).await.unwrap();
+        let prepare = || super::super::registration_intent::prepare(&directory, storage.clone(), CA, EMAIL);
+        storage
+            .store("registration-intent.key", b"mismatch")
+            .await
+            .unwrap();
+        assert!(prepare().await.unwrap_err().contains("conflicts"));
+        storage.store("registration-intent.key", pem).await.unwrap();
+        assert_eq!(prepare().await.unwrap(), old.private_key_pem);
+        let loaded = certon::account::get_account(storage.as_ref(), CA, EMAIL)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.location, old.location);
+        assert_eq!(loaded.private_key_pem, old.private_key_pem);
+        assert_eq!(storage.inner.load(&file).await.unwrap(), pair);
+        certon::account::delete_account_locally(storage.as_ref(), CA, &loaded)
+            .await
+            .unwrap();
+        assert!(
+            certon::account::get_account(storage.as_ref(), CA, EMAIL)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]
@@ -355,11 +408,11 @@ mod tests {
         let lock = super::super::account_lock::acquire(&directory).await.unwrap();
         let tasks = Arc::new(StorageTasks::default());
         let storage = AccountStorage::new(&directory, lock, tasks.clone());
-        storage.lock("nested").await.unwrap();
+        let token = storage.lock("nested").await.unwrap();
         storage.store("registration-intent.key", b"value").await.unwrap();
         assert_eq!(storage.load("registration-intent.key").await.unwrap(), b"value");
         assert_eq!(storage.stat("registration-intent.key").await.unwrap().size, 5);
-        storage.unlock("nested").await.unwrap();
+        storage.unlock("nested", &token).await.unwrap();
         assert!(!directory.join("locks").exists(), "no lease keepalive is created");
         let (started, running) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();

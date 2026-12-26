@@ -109,7 +109,7 @@ pub(super) fn check_uniqueness(spec: &Spec, diagnostics: &mut Diagnostics) {
         for route in &site.routes {
             let group = groups
                 .entry((
-                    route.path.describe(),
+                    route.path.group(),
                     route.methods.specificity(),
                     route.matchers.len(),
                 ))
@@ -117,7 +117,8 @@ pub(super) fn check_uniqueness(spec: &Spec, diagnostics: &mut Diagnostics) {
             if let Some(first) = group.iter().find(|other| {
                 // Priority cannot make a duplicate reachable. Predicate order
                 // has no meaning in a conjunction.
-                (route.priority == other.priority || same_conditions(route, other))
+                !route.path.disjoint(&other.path)
+                    && (route.priority == other.priority || same_conditions(route, other))
                     && methods_overlap(&route.methods, &other.methods)
                     && !route
                         .matchers
@@ -154,7 +155,8 @@ pub(super) fn check_uniqueness(spec: &Spec, diagnostics: &mut Diagnostics) {
 }
 
 fn same_conditions(a: &crate::Route, b: &crate::Route) -> bool {
-    a.methods == b.methods
+    a.path.same_pattern(&b.path)
+        && a.methods == b.methods
         && a.matchers.iter().all(|m| b.matchers.contains(m))
         && b.matchers.iter().all(|m| a.matchers.contains(m))
 }
@@ -190,6 +192,16 @@ fn disjoint(a: &crate::Matcher, b: &crate::Matcher) -> bool {
             ) => r >= l && crate::ip_in_network(*subnet, *outer, *l),
             _ => inner.as_ref() == other,
         },
+        (
+            Filesystem {
+                root: a,
+                directory: x,
+            },
+            Filesystem {
+                root: b,
+                directory: y,
+            },
+        ) => a == b && x != y,
         (Tls(left), Tls(right)) => left != right,
         (
             Header {

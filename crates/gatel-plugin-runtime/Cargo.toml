@@ -11,7 +11,7 @@ zeroize.workspace = true
 gatel-model.workspace = true
 gatel-plugin-api.workspace = true
 gatel-observe.workspace = true
-salvo_core.workspace = true
+salvo_core = { workspace = true, features = ["routing-regex"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]

@@ -30,11 +30,31 @@ pub trait DirectiveSchema: Send + Sync + 'static {
     fn decode(&self, node: &Node, diagnostics: &mut Diagnostics) -> Option<Arc<dyn CompiledConfig>>;
 }
 
+/// Structural information for deterministic route ordering. The HTTP host
+/// supplies the parser and the reusable matcher, keeping this layer portable.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathPart {
+    Tail,
+    Optional,
+    NonEmptyTail,
+    Parameter,
+    Constrained,
+    Literal(String),
+}
+
+pub trait PathPattern: Any + Send + Sync + std::fmt::Debug {
+    fn parts(&self) -> Vec<PathPart>;
+    fn matches_decoded(&self, path: &str) -> bool;
+}
+
+pub type PathCompiler = fn(&str) -> Result<Arc<dyn PathPattern>, String>;
+
 /// A named group of directives, shipped and trimmed as a unit.
 pub struct Bundle {
     pub name: &'static str,
     pub version: &'static str,
     pub directives: Vec<Arc<dyn DirectiveSchema>>,
+    pub path_compiler: Option<PathCompiler>,
 }
 
 impl Bundle {
@@ -43,6 +63,7 @@ impl Bundle {
             name,
             version,
             directives: Vec::new(),
+            path_compiler: None,
         }
     }
 

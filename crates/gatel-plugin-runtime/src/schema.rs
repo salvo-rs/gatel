@@ -23,14 +23,52 @@ impl Compiled {
 
 impl From<Bundle> for gatel_plugin_api::Bundle {
     fn from(bundle: Bundle) -> Self {
+        let mut schemas = Self::new(bundle.name, bundle.version);
+        schemas.path_compiler = Some(compile_path);
         bundle
             .directives
             .into_iter()
-            .fold(Self::new(bundle.name, bundle.version), |schemas, directive| {
-                schemas.with(Adapter(directive))
-            })
+            .fold(schemas, |schemas, directive| schemas.with(Adapter(directive)))
     }
 }
+
+#[derive(Debug)]
+struct NativePath(salvo_core::routing::PathFilter);
+
+fn compile_path(raw: &str) -> Result<Arc<dyn gatel_plugin_api::PathPattern>, String> {
+    let filter = salvo_core::routing::PathFilter::try_new(raw)?;
+    Ok(Arc::new(NativePath(filter)))
+}
+
+impl gatel_plugin_api::PathPattern for NativePath {
+    fn parts(&self) -> Vec<gatel_plugin_api::PathPart> {
+        use gatel_plugin_api::PathPart as Part;
+        use salvo_core::routing::PathSegment as Segment;
+        self.0
+            .segments()
+            .map(|segment| match segment {
+                Segment::Literal(text) => Part::Literal(text.to_owned()),
+                Segment::Parameter => Part::Parameter,
+                Segment::Constrained => Part::Constrained,
+                Segment::Tail => Part::Tail,
+                Segment::NonEmptyTail => Part::NonEmptyTail,
+                Segment::Optional => Part::Optional,
+            })
+            .collect()
+    }
+
+    fn matches_decoded(&self, path: &str) -> bool {
+        self.0.capture_decoded(path).is_some()
+    }
+}
+
+/// Reuse the parsed filter in Salvo's router and canonical fallback.
+pub fn path_filter(pattern: &dyn gatel_plugin_api::PathPattern) -> Option<&salvo_core::routing::PathFilter> {
+    (pattern as &dyn std::any::Any)
+        .downcast_ref::<NativePath>()
+        .map(|path| &path.0)
+}
+
 impl DirectiveSchema for Adapter {
     fn meta(&self) -> &DirectiveMeta {
         self.0.meta()

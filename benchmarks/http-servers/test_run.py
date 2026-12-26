@@ -11,6 +11,13 @@ import run as bench
 
 
 class HarnessTests(unittest.TestCase):
+    def test_native_table_exercises_salvo_captures(self):
+        text = route_table.configuration(10_000, native=True)
+        self.assertEqual(text.count('route "'), 10_000)
+        self.assertEqual(text.count('/{id}"'), 5000)
+        self.assertEqual(text.count('/{*+path}"'), 4999)
+        self.assertIn('route "/{**rest}" { file-server root="/srv/www"; }', text)
+
     def test_large_table_falls_through_to_the_same_file(self):
         for count in [1, 31, 32, 10_000]:
             with self.subTest(count=count):

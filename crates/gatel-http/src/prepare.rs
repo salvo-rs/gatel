@@ -250,12 +250,19 @@ pub fn prepare(
                     &plugins,
                     route.id.name(),
                 )?);
+                let mut matchers = route.matchers.clone();
+                let filesystem = crate::dispatch::FilePredicate::prepare(
+                    &mut matchers,
+                    resources.root,
+                    resources.blocking,
+                )?;
                 routes.push(PreparedRoute {
                     execution: crate::execution::identity(route, plan),
                     id: route.id.clone(),
                     path: route.path.clone(),
                     methods: route.methods.clone(),
-                    matchers: route.matchers.clone(),
+                    matchers,
+                    filesystem,
                     chain,
                     terminal_name: terminal_name(&route.terminal),
                     metrics: resources.telemetry.metrics.route(site.id.name(), route.id.name()),

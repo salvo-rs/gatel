@@ -18,7 +18,7 @@ The [proxy benchmarks](../benchmarks/http-servers/proxy-2026-12-26.md)
 compare allocators with the same release settings and upstream limits.
 
 The HTTP listener uses Salvo Router, Handler, FlowCtrl and typed Depot.
-The Cargo workspaces pin the same Salvo revision for route compilation.
+Both Cargo workspaces pin the same Salvo Git revision for route compilation.
 Each exact site uses HostFilter, and route predicates stay on the original
 path node. Salvo compiles host and path indexes and shares handler chains.
 Gatel retains site-specific fallbacks and canonical path checks. See
@@ -59,7 +59,11 @@ optional storage dependency must be published before the engine.
 
 The plan compiler orders sites and routes once. The same order drives
 `gatel explain` and the Salvo Router built for each listener. Exact hosts,
-literal paths, segment wildcards and methods use Salvo's built-in filters.
+literal paths, parameterized paths, segment wildcards and methods use Salvo's built-in filters.
+The runtime bundle supplies a path compiler through the schema registry. The
+WASM-capable compiler reads structural parts from the parsed Salvo filter to
+order routes and check conflicts. The HTTP host reuses that filter, including
+its regexes, when lowering the plan. See [route syntax](ROUTING.md).
 GET also registers HEAD at the same rank, before any less specific fallback.
 A site's final wildcard runs that site's 404 chain, so a path miss cannot
 fall through to another site. Host suffixes, partial-segment prefixes,
@@ -81,14 +85,19 @@ such as `/docs` and `/docs/`. For an encoded separator, a conflicting literal,
 the asterisk request target or whitespace around Host, the gateway skips the
 initial chain and uses the ordered plan to resolve the original URI. This
 keeps the public synchronous resolver usable for the same cases. There is
-no second route index.
+no second route index. The fallback clears wire captures and calls
+`PathFilter::capture_decoded` once per candidate to restore the winning
+parameters. The synchronous reference resolver may perform filesystem I/O.
+Live file and directory predicates use a bounded blocking executor on both
+paths, share the file terminal's public-name and containment checks, and
+test the original target before any index lookup, rewrite or SPA fallback.
 
 Gateway path validation uses one level of URL decoding and normalizes
 repeated separators and dot components before running plugins. Backslash
 is treated as a separator on every platform. Route declarations use the same
-identity, and overlap checks run on those normalized patterns. Only a literal
-final `*` in the declaration selects prefix syntax; an encoded asterisk remains
-a literal character. Malformed percent escaping, invalid UTF-8 and decoded
+identity for exact paths and legacy prefixes. A final `*` outside templates
+selects prefix syntax and `%2A` in an exact path remains literal. Inside
+templates the Salvo parser handles constraints and wildcard modifiers. Malformed percent escaping, invalid UTF-8 and decoded
 control characters produce a 400 response before running route handlers.
 
 The original escaped URI and query remain unchanged for the terminal, cache key
@@ -792,7 +801,7 @@ preparation, already-running CA orders or their disk-cache writes, emergency
 connection revocation, or an atomic snapshot across credential files. Internal
 authority directory/material rotation still needs an explicit identity policy.
 
-Issued certificates now use certon 0.3's `CertStore` contract through
+Issued certificates now use certon 0.7's `CertStore` contract through
 `AtomicCertStore`: a bounded `certificate-<hash>.identity` JSON record stores
 version, resource metadata and both PEM values. Readers open one file and validate
 the complete resource. Writers validate first, create a unique
@@ -863,22 +872,19 @@ from old/nonparticipating writers, remote CA/disk transactions, or shared
 HTTP-01 challenge routing across replicas. Direct `Issuer::issue` also locks but
 does not perform the manager's cache reuse/publication workflow.
 
-The private storage adapter now translates certon 0.3's registration-then-key
-save sequence into a single versioned `account-<hash>.key` record. Registration
-is staged in memory; the key write validates both components and publishes one
-bounded record using a synced private temporary file and rename. Unix also syncs
-the namespace directory. Readers validate magic, exact lengths, JSON and private
-key decoding; truncated, trailing or corrupt records fail closed. Certon's rollback
-after a failed second write removes staging, not the last good record. Deleting
-either component without a staged save removes the complete account record.
+Certon 0.7 writes one account snapshot bound to the CA directory and configured
+email. The adapter maps snapshots and migration receipts to separate private
+`account-v2-<hash>.key` files. It validates the private key before replacing a
+snapshot, bounds reads and writes, and syncs the parent directory on Unix.
+Only known account paths and `registration-intent.key` are accepted.
+Enumeration remains disabled.
 
-This is intentionally a scoped protocol adapter, not a general transactional
-implementation of Storage: the first component is not durable until the second
-write succeeds, and enumeration is explicitly unsupported. Its key allowlist
-accepts only canonical certon account components and the registration-intent
-file. Unknown layouts, unexpected filenames, path aliases, traversal and alternate
-stream spellings fail before filesystem access instead of falling through to
-ordinary file storage. Dependency changes requiring new keys need explicit review.
+The original `account-<hash>.key` pairs are read-only. Under the account lock,
+Gatel checks the original scoped record against the pre-registration key before
+calling certon's migration API. Missing or conflicting evidence stops migration.
+The full directory URL and email already scope Gatel's certificate records,
+so they retain the original issuer field across upgrades.
+
 Certon's distributed-solver wrapper is disabled: Gatel's HTTP-01 listener reads
 its own Challenges table, not that wrapper's disk-token handler. This removes
 unused duplicate challenge persistence, not an implemented replica-sharing feature.
@@ -1094,10 +1100,9 @@ miss every request to an unknown path — the ones most worth seeing — and a
 site-wide error page could not cover its own 404. A request whose host no site
 claims runs nothing, because no site's directives apply to it.
 
-Routes are sorted by specificity at compile time — exact host over wildcard over
-catch-all, exact path over longest prefix — so the request path walks a fixed
-list and takes the first match. Two routes that would claim the same request are
-a compile error, because otherwise the winner would depend on declaration order.
+Routes are sorted at compile time by host, path specificity, method and
+condition count. Explicit priority breaks remaining ties. Conflicting routes
+of equal rank and duplicate routes are compile errors.
 
 ## What the process says about itself
 
