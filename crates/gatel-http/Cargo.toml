@@ -30,12 +30,12 @@ tracing.workspace = true
 
 [dev-dependencies]
 stats_alloc = "0.1.10"
-gatel-decode = { version = "0.2.0", path = "../../plugins/decode" }
+gatel-decode = { version = "0.3.0", path = "../../plugins/decode" }
 async-compression.workspace = true
 gatel-cgi-http.workspace = true
-gatel-cgi = { version = "0.2.0", path = "../../plugins/cgi" }
-gatel-scgi = { version = "0.2.0", path = "../../plugins/scgi" }
-gatel-fastcgi = { version = "0.2.0", path = "../../plugins/fastcgi" }
+gatel-cgi = { version = "0.3.0", path = "../../plugins/cgi" }
+gatel-scgi = { version = "0.3.0", path = "../../plugins/scgi" }
+gatel-fastcgi = { version = "0.3.0", path = "../../plugins/fastcgi" }
 bcrypt.workspace = true
 # `start_paused` lets the watchdog tests run in milliseconds rather than minutes.
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

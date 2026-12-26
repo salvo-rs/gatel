@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-bundle-std"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-compression",
  "bytes",
@@ -464,14 +464,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-cgi-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "http",
 ]
 
 [[package]]
 name = "gatel-compile"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-model",
  "gatel-plugin-api",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-kdl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-model",
  "kdl",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-macros"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-model"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "zeroize",
@@ -527,14 +527,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-observe"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "time",
 ]
 
 [[package]]
 name = "gatel-password"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "bcrypt",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-plan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-compile",
  "gatel-model",
@@ -552,14 +552,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-plugin-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-model",
 ]
 
 [[package]]
 name = "gatel-plugin-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-model",
  "gatel-observe",

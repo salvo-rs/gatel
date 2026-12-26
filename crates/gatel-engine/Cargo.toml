@@ -20,11 +20,11 @@ gatel-tls.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 gatel-wal = { workspace = true, optional = true }
-gatel-decode = { version = "0.2.0", path = "../../plugins/decode", optional = true }
-gatel-cgi = { version = "0.2.0", path = "../../plugins/cgi", optional = true }
-gatel-scgi = { version = "0.2.0", path = "../../plugins/scgi", optional = true }
-gatel-fastcgi = { version = "0.2.0", path = "../../plugins/fastcgi", optional = true }
-gatel-maintenance = { version = "0.2.0", path = "../../plugins/maintenance", optional = true }
+gatel-decode = { version = "0.3.0", path = "../../plugins/decode", optional = true }
+gatel-cgi = { version = "0.3.0", path = "../../plugins/cgi", optional = true }
+gatel-scgi = { version = "0.3.0", path = "../../plugins/scgi", optional = true }
+gatel-fastcgi = { version = "0.3.0", path = "../../plugins/fastcgi", optional = true }
+gatel-maintenance = { version = "0.3.0", path = "../../plugins/maintenance", optional = true }
 
 [features]
 default = ["files", "auth", "cache", "compress", "ratelimit"]

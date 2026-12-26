@@ -24,16 +24,16 @@ bytes = "1"
 futures-util = "0.3"
 http-body = "1"
 http-body-util = "0.1"
-gatel-plugin-runtime = { version = "0.2.0", path = "../crates/gatel-plugin-runtime" }
+gatel-plugin-runtime = { version = "0.3.0", path = "../crates/gatel-plugin-runtime" }
 tokio = { version = "1", features = ["rt", "time", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
-gatel-password = { version = "0.2.0", path = "../crates/gatel-password", features = ["argon2"] }
-gatel-cgi-protocol = { version = "0.2.0", path = "../crates/gatel-cgi-protocol" }
+gatel-password = { version = "0.3.0", path = "../crates/gatel-password", features = ["argon2"] }
+gatel-cgi-protocol = { version = "0.3.0", path = "../crates/gatel-cgi-protocol" }
 libfuzzer-sys = "0.4"
-gatel-kdl = { version = "0.2.0", path = "../crates/gatel-kdl" }
-gatel-model = { version = "0.2.0", path = "../crates/gatel-model" }
-gatel-plan = { version = "0.2.0", path = "../crates/gatel-plan" }
-gatel-bundle-std = { version = "0.2.0", path = "../crates/gatel-bundle-std" }
+gatel-kdl = { version = "0.3.0", path = "../crates/gatel-kdl" }
+gatel-model = { version = "0.3.0", path = "../crates/gatel-model" }
+gatel-plan = { version = "0.3.0", path = "../crates/gatel-plan" }
+gatel-bundle-std = { version = "0.3.0", path = "../crates/gatel-bundle-std" }
 salvo_core = { version = "2.0.0-rc.3", default-features = false }
 http = "1"
 

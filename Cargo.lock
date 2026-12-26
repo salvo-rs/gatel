@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "gatel"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-compression",
  "bcrypt",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-bundle-std"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-compression",
  "bcrypt",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-cgi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "gatel-cgi-http",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-cgi-http"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -962,14 +962,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-cgi-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "http",
 ]
 
 [[package]]
 name = "gatel-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-compression",
  "bcrypt",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-compile"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-kdl",
  "gatel-model",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-control"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "gatel-engine",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-decode"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-compression",
  "bytes",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bcrypt",
  "gatel-bundle-std",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-fastcgi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-cgi-http",
  "gatel-cgi-protocol",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-http"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-compression",
  "base64 0.23.1",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-kdl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-model",
  "kdl",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-macros"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-model",
  "proc-macro2",
@@ -1136,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-maintenance"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-macros",
  "gatel-model",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-model"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "zeroize",
@@ -1156,14 +1156,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-observe"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "time",
 ]
 
 [[package]]
 name = "gatel-password"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "bcrypt",
@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-plan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-compile",
  "gatel-kdl",
@@ -1184,14 +1184,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-plugin-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-model",
 ]
 
 [[package]]
 name = "gatel-plugin-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-model",
  "gatel-observe",
@@ -1203,14 +1203,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-process-windows"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "gatel-scgi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-cgi-http",
  "gatel-cgi-protocol",
@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-state"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "gatel-kdl",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-tls"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "certon",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-wal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gatel-kdl",
  "gatel-model",
@@ -3704,7 +3704,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "serde_json",

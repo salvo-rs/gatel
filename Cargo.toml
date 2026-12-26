@@ -33,7 +33,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -41,26 +41,26 @@ repository = "https://github.com/salvo-rs/gatel"
 readme = "README.md"
 
 [workspace.dependencies]
-gatel-engine = { version = "0.2.0", path = "crates/gatel-engine" }
-gatel-wal = { version = "0.2.0", path = "crates/gatel-wal" }
-gatel-control = { version = "0.2.0", path = "crates/gatel-control" }
-gatel-cli = { version = "0.2.0", path = "crates/gatel-cli" }
+gatel-engine = { version = "0.3.0", path = "crates/gatel-engine" }
+gatel-wal = { version = "0.3.0", path = "crates/gatel-wal" }
+gatel-control = { version = "0.3.0", path = "crates/gatel-control" }
+gatel-cli = { version = "0.3.0", path = "crates/gatel-cli" }
 zeroize = "1"
-gatel-password = { version = "0.2.0", path = "crates/gatel-password" }
-gatel-cgi-http = { version = "0.2.0", path = "crates/gatel-cgi-http" }
-gatel-cgi-protocol = { version = "0.2.0", path = "crates/gatel-cgi-protocol" }
-gatel-plugin-runtime = { version = "0.2.0", path = "crates/gatel-plugin-runtime" }
-gatel-plugin-api = { version = "0.2.0", path = "crates/gatel-plugin-api" }
-gatel-model = { version = "0.2.0", path = "crates/gatel-model" }
-gatel-macros = { version = "0.2.0", path = "crates/gatel-macros" }
-gatel-kdl = { version = "0.2.0", path = "crates/gatel-kdl" }
-gatel-compile = { version = "0.2.0", path = "crates/gatel-compile" }
-gatel-plan = { version = "0.2.0", path = "crates/gatel-plan" }
-gatel-observe = { version = "0.2.0", path = "crates/gatel-observe" }
-gatel-state = { version = "0.2.0", path = "crates/gatel-state" }
-gatel-http = { version = "0.2.0", path = "crates/gatel-http" }
-gatel-tls = { version = "0.2.0", path = "crates/gatel-tls" }
-gatel-bundle-std = { version = "0.2.0", path = "crates/gatel-bundle-std", default-features = false }
+gatel-password = { version = "0.3.0", path = "crates/gatel-password" }
+gatel-cgi-http = { version = "0.3.0", path = "crates/gatel-cgi-http" }
+gatel-cgi-protocol = { version = "0.3.0", path = "crates/gatel-cgi-protocol" }
+gatel-plugin-runtime = { version = "0.3.0", path = "crates/gatel-plugin-runtime" }
+gatel-plugin-api = { version = "0.3.0", path = "crates/gatel-plugin-api" }
+gatel-model = { version = "0.3.0", path = "crates/gatel-model" }
+gatel-macros = { version = "0.3.0", path = "crates/gatel-macros" }
+gatel-kdl = { version = "0.3.0", path = "crates/gatel-kdl" }
+gatel-compile = { version = "0.3.0", path = "crates/gatel-compile" }
+gatel-plan = { version = "0.3.0", path = "crates/gatel-plan" }
+gatel-observe = { version = "0.3.0", path = "crates/gatel-observe" }
+gatel-state = { version = "0.3.0", path = "crates/gatel-state" }
+gatel-http = { version = "0.3.0", path = "crates/gatel-http" }
+gatel-tls = { version = "0.3.0", path = "crates/gatel-tls" }
+gatel-bundle-std = { version = "0.3.0", path = "crates/gatel-bundle-std", default-features = false }
 
 async-trait = "0.1"
 async-compression = { version = "0.4.51", features = ["tokio", "gzip", "brotli", "zstd", "zlib"] }
