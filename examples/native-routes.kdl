@@ -1,0 +1,24 @@
+// Create www/assets/ beside this configuration before starting the server.
+global { http "127.0.0.1:8080" }
+
+site "*" {
+    route "/api/{id:num}" { respond "numeric identifier" }
+    route "/api/*" { respond "other API request" }
+
+    // A single path segment can name a real file or a real directory.
+    route "/assets/{entry}" {
+        match file="exists"
+        file-server root="www"
+    }
+    route "/assets/{entry}" {
+        match directory="exists" root="www"
+        respond "directory"
+    }
+
+    // Serve nested files as well. No implicit index or SPA fallback here.
+    route "/assets/{*+path}" {
+        match file="exists"
+        file-server root="www"
+    }
+    route "/*" { respond status=404 "not found" }
+}

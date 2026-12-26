@@ -116,87 +116,8 @@ impl HostMatch {
     }
 }
 
-/// The path a route claims.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PathMatch {
-    Exact(String),
-    /// From `/api/*`. Stores `/api/`, and also matches the bare `/api`.
-    Prefix(String),
-}
-
-impl PathMatch {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        if !raw.starts_with('/') {
-            return Err(format!("`{raw}` must start with `/`"));
-        }
-        if raw.contains('?') || raw.contains('#') {
-            return Err(format!("`{raw}` must not contain a query or fragment"));
-        }
-        let prefix = raw.ends_with('*');
-        let pattern = raw.strip_suffix('*').unwrap_or(raw);
-        if pattern.contains('*') {
-            return Err(format!("`{raw}` may only use `*` at the end"));
-        }
-        let canonical = crate::routing_path(pattern)
-            .ok_or_else(|| format!("`{raw}` contains invalid path escaping or control characters"))?;
-        if prefix {
-            Ok(PathMatch::Prefix(canonical.into_owned()))
-        } else {
-            Ok(PathMatch::Exact(canonical.into_owned()))
-        }
-    }
-
-    pub fn matches(&self, path: &str) -> bool {
-        match self {
-            PathMatch::Exact(expected) => path == expected,
-            PathMatch::Prefix(prefix) => {
-                if path.starts_with(prefix) {
-                    return true;
-                }
-                // `/api/*` should also answer `/api`, which is what an operator
-                // means and what every other proxy does.
-                prefix.strip_suffix('/').is_some_and(|bare| path == bare)
-            }
-        }
-    }
-
-    /// Higher wins: exact beats any prefix, longer prefix beats shorter.
-    pub fn specificity(&self) -> (u8, usize) {
-        match self {
-            PathMatch::Exact(path) => (1, path.len()),
-            PathMatch::Prefix(prefix) => (0, prefix.len()),
-        }
-    }
-
-    pub fn describe(&self) -> String {
-        match self {
-            PathMatch::Exact(path) => escape_path_pattern(path),
-            PathMatch::Prefix(prefix) => format!("{}*", escape_path_pattern(prefix)),
-        }
-    }
-
-    pub fn hash_into(&self, hasher: &mut Hasher) {
-        match self {
-            Self::Exact(path) => {
-                hasher.update_str("exact");
-                hasher.update_str(path);
-            }
-            Self::Prefix(path) => {
-                hasher.update_str("prefix");
-                hasher.update_str(path);
-            }
-        }
-    }
-}
-
-// Keep descriptions parseable and unambiguous: they also contribute to derived
-// route identities. A literal encoded star must not become a prefix pattern.
-fn escape_path_pattern(path: &str) -> String {
-    path.replace('%', "%25")
-        .replace('*', "%2A")
-        .replace('?', "%3F")
-        .replace('#', "%23")
-}
+mod path;
+pub use path::PathMatch;
 
 /// The methods a route accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +186,11 @@ impl MethodMatch {
 /// An additional condition beyond host, path and method.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Matcher {
+    /// Prepared as an asynchronous filesystem filter by the HTTP host.
+    Filesystem {
+        root: String,
+        directory: bool,
+    },
     Header {
         name: String,
         value: Option<String>,
@@ -295,6 +221,8 @@ impl Matcher {
             Matcher::ClientIp { network, prefix } => context
                 .client_ip
                 .is_some_and(|ip| ip_in_network(ip, *network, *prefix)),
+            // The pure compiler cannot make a positive filesystem decision.
+            Matcher::Filesystem { .. } => false,
             Matcher::Tls(expected) => context.tls == *expected,
             Matcher::Not(inner) => !inner.matches(context),
         }
@@ -306,6 +234,10 @@ impl Matcher {
             Matcher::Query { name, value } => describe_pair("query", name, value.as_deref()),
             Matcher::Cookie { name, value } => describe_pair("cookie", name, value.as_deref()),
             Matcher::ClientIp { network, prefix } => format!("client-ip {network}/{prefix}"),
+            Matcher::Filesystem { root, directory } => format!(
+                "{} exists root={root:?}",
+                if *directory { "directory" } else { "file" }
+            ),
             Matcher::Tls(expected) => format!("tls {expected}"),
             Matcher::Not(inner) => format!("not({})", inner.describe()),
         }
@@ -343,6 +275,7 @@ pub use gatel_model::{ip_in_network, parse_cidr};
 /// Decode a `match` node into extra conditions.
 pub fn parse_match_node(node: &Node, diagnostics: &mut Diagnostics) -> Vec<Matcher> {
     let mut matchers = Vec::new();
+    let filesystem = node.prop("file").is_some() || node.prop("directory").is_some();
     fn report(diagnostics: &mut Diagnostics, origin: &Origin, message: String) {
         diagnostics.error(Code::InvalidValue, origin.clone(), message);
     }
@@ -365,6 +298,33 @@ pub fn parse_match_node(node: &Node, diagnostics: &mut Diagnostics) -> Vec<Match
         let kind = negated.unwrap_or(&property.name);
         let before = matchers.len();
         match kind {
+            "root" if filesystem && negated.is_none() => {
+                if text.trim().is_empty() || property.value.as_str().is_none() {
+                    report(
+                        diagnostics,
+                        &property.origin,
+                        "match root must be a non-empty string".into(),
+                    );
+                }
+            }
+            "file" | "directory" if negated.is_none() => {
+                if text != "exists" {
+                    report(
+                        diagnostics,
+                        &property.origin,
+                        format!("`{kind}` must be \"exists\""),
+                    );
+                    continue;
+                }
+                let root = node
+                    .prop("root")
+                    .and_then(|p| p.value.as_str())
+                    .unwrap_or_default();
+                matchers.push(Matcher::Filesystem {
+                    root: root.into(),
+                    directory: kind == "directory",
+                });
+            }
             "header" | "query" | "cookie" => {
                 let (name, value) = match text.split_once('=') {
                     Some((name, value)) => (name.to_string(), Some(value.to_string())),
@@ -406,6 +366,9 @@ pub fn parse_match_node(node: &Node, diagnostics: &mut Diagnostics) -> Vec<Match
                     "cookie",
                     "client-ip",
                     "tls",
+                    "file",
+                    "directory",
+                    "root",
                     "not-header",
                     "not-query",
                     "not-cookie",
@@ -483,7 +446,7 @@ pub fn compare_specificity(
 ) -> Ordering {
     b.0.specificity()
         .cmp(&a.0.specificity())
-        .then_with(|| b.1.specificity().cmp(&a.1.specificity()))
+        .then_with(|| b.1.compare(a.1))
         .then_with(|| b.2.specificity().cmp(&a.2.specificity()))
         .then_with(|| b.3.cmp(&a.3))
 }

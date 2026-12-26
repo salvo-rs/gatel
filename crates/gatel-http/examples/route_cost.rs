@@ -116,11 +116,15 @@ fn fixture(
         }
         text.push_str("}\n");
     }
-    let input = snapshot(&text);
+    build_service(reg, &text, hoops, count == 10000)
+}
+
+fn build_service(reg: &Registry, text: &str, hoops: usize, diagnose: bool) -> Service {
+    let input = snapshot(text);
     let start = Instant::now();
     let plan = compile(Arc::new(normalize(&input, reg).unwrap()), reg);
     let compile_ms = start.elapsed().as_secs_f64() * 1000.0;
-    if count == 10000 {
+    if diagnose {
         let conflict = snapshot(&text.replacen(
             "}\n}\n",
             "}\nroute \"/r09999\" id=\"dup\" { respond \"dup\" }\n}\n",
@@ -144,6 +148,7 @@ fn fixture(
         chain.push(Arc::new(Pass));
     }
     chain.push(Arc::new(End));
+    let executor = gatel_plugin_runtime::blocking::Executor::process_default();
     let dispatcher = Dispatcher {
         sites: plan.listeners[0]
             .sites
@@ -156,15 +161,25 @@ fn fixture(
                 routes: site
                     .routes
                     .iter()
-                    .map(|r| PreparedRoute {
-                        execution,
-                        id: r.id.clone(),
-                        path: r.path.clone(),
-                        methods: r.methods.clone(),
-                        matchers: r.matchers.clone(),
-                        chain: chain.clone(),
-                        terminal_name: "bench",
-                        metrics: Arc::default(),
+                    .map(|r| {
+                        let mut matchers = r.matchers.clone();
+                        let filesystem = gatel_http::dispatch::FilePredicate::prepare(
+                            &mut matchers,
+                            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+                            &executor,
+                        )
+                        .unwrap();
+                        PreparedRoute {
+                            execution,
+                            id: r.id.clone(),
+                            path: r.path.clone(),
+                            methods: r.methods.clone(),
+                            matchers,
+                            filesystem,
+                            chain: chain.clone(),
+                            terminal_name: "bench",
+                            metrics: Arc::default(),
+                        }
                     })
                     .collect(),
             })
@@ -177,7 +192,7 @@ fn fixture(
     };
     let start = Instant::now();
     let service = Service::new(dispatcher.into_router().unwrap());
-    if count == 10000 {
+    if diagnose {
         println!(
             "10k normalize + compile {compile_ms:.2} ms, lower to Router {:.2} ms",
             start.elapsed().as_secs_f64() * 1000.0
@@ -260,5 +275,67 @@ async fn main() {
             measure!(format!("{name} last"),n,_=>request(&host,"/r09999"),r=>run(r,StatusCode::NO_CONTENT).await);
             measure!(format!("{name} 90% first"),n,i=>request(&host,if i%10==0 {"/r09999"} else {path}),r=>{let expected=if r.uri().path()==path {status} else {StatusCode::NO_CONTENT};run(r,expected).await});
         }
+    }
+
+    // Use separate fixtures so a broader route cannot hide an incorrect miss.
+    for (name, pattern, hit, miss) in [
+        ("legacy subtree", "/api/*", "/api/a/b", "/apix"),
+        ("native subtree", "/api/{**rest}", "/api/a/b", "/apix"),
+        ("descendants", "/api/{*+rest}", "/api/a/b", "/api"),
+        ("optional segment", "/api/{*?item}", "/api/a", "/api/a/b"),
+        ("one segment", "/api/{id}", "/api/42", "/api/a/b"),
+        ("numeric", "/api/{id:num}", "/api/42", "/api/xyz"),
+        ("mixed", "/api/{name}.css", "/api/app.css", "/api/app.js"),
+        ("regex", "/api/{slug|[a-z]+}", "/api/abc", "/api/42"),
+        ("decoded separator", "/api/{id}", "/api%2F42", "/api%2Fx/y"),
+    ] {
+        let text = format!(
+            r#"global {{ http ":8080" }}
+site "{host}" {{ route "{pattern}" {{ respond "ok" }} }}"#
+        );
+        let service = build_service(&reg, &text, 0, false);
+        assert_eq!(
+            service.handle(request(host, miss)).await.status_code,
+            Some(StatusCode::NOT_FOUND),
+            "{name}"
+        );
+        measure!(name,4000,_=>request(host,hit),r=>{
+            let res=service.handle(r).await;
+            assert_eq!(res.status_code,Some(StatusCode::NO_CONTENT),"{name}");
+            black_box(res);
+        });
+    }
+    let mut text = format!("global {{ http \":8080\" }}\nsite \"{host}\" {{\n");
+    for i in 0..10000 {
+        writeln!(text, r#"route "/r{i:05}/{{id}}" {{ respond "ok" }}"#).unwrap();
+    }
+    text.push('}');
+    let service = build_service(&reg, &text, 0, false);
+    println!("10k parameters {:?}", service.router_compilation());
+    measure!("10k parameters last",4000,_=>request(host,"/r09999/42"),r=>{
+        let res=service.handle(r).await;
+        assert_eq!(res.status_code,Some(StatusCode::NO_CONTENT));
+        black_box(res);
+    });
+
+    // Probe real entries in the crate directory. The terminal does no file I/O.
+    for (kind, hit, miss) in [
+        ("file", "/Cargo.toml", "/src"),
+        ("directory", "/src", "/Cargo.toml"),
+    ] {
+        let text = format!(
+            r#"global {{ http ":8080" }}
+site "{host}" {{ route "/{{entry}}" {{ match {kind}="exists" root="."; respond "ok" }} }}"#
+        );
+        let service = build_service(&reg, &text, 0, false);
+        assert_eq!(
+            service.handle(request(host, miss)).await.status_code,
+            Some(StatusCode::NOT_FOUND)
+        );
+        measure!(format!("probe {kind}"),400,_=>request(host,hit),r=>{
+            let res=service.handle(r).await;
+            assert_eq!(res.status_code,Some(StatusCode::NO_CONTENT));
+            black_box(res);
+        });
     }
 }

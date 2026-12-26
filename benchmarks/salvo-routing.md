@@ -1,5 +1,7 @@
 # 本地 Salvo 与 Gatel 路由性能
 
+原生模板、单层文件和目录条件的最新数据见[原生路由基准](native-routing.md)。
+
 2026-12-26 在 Windows 本机测试。Gatel 已移除单站点 Host 检查中间件、精确路径条件分组和嵌套路由执行器。所有精确域名使用 `Router::with_host`，条件仍然在原路径节点上执行。Salvo 的 `Service::router_compilation()` 会初始化并报告编译结果。
 
 ## Salvo 独立对照

@@ -82,7 +82,13 @@ fn route_node(dispatcher: &Arc<Dispatcher>, i: usize, j: usize, mut path: Router
     }
     let target = Target::Site(i, Some(j));
     let identity = site.identity(Some(route));
-    let bind = |router| bind(router, dispatcher, target, &identity, &route.chain);
+    let bind = |router: Router| {
+        let router = match &route.filesystem {
+            Some(filter) => router.filter(filter.clone()),
+            None => router,
+        };
+        bind(router, dispatcher, target, &identity, &route.chain)
+    };
     let node = match &route.methods {
         MethodMatch::Any => bind(path)?,
         MethodMatch::Only(methods) => {
@@ -126,6 +132,11 @@ fn bind(
 
 fn path_router(pattern: &PathMatch) -> Result<Router, String> {
     let (literal, suffix) = match pattern {
+        PathMatch::Template(template) => {
+            let filter = gatel_plugin_runtime::path_filter(template.filter.as_ref())
+                .ok_or("route template has no Salvo path filter")?;
+            return Ok(Router::with_filter(filter.clone()));
+        }
         PathMatch::Exact(path) if path == "/" => return Ok(Router::new()),
         PathMatch::Exact(path) => (path.as_str(), ""),
         PathMatch::Prefix(path) if path.ends_with('/') => (path.as_str(), TAIL),
@@ -146,27 +157,35 @@ fn predicate_path(pattern: PathMatch) -> Router {
     .path(TAIL)
 }
 
+pub(super) fn needs_canonical_request(request: &Request) -> bool {
+    let raw = request.uri().path();
+    // A decoded separator splits a segment for gateway access control,
+    // but stays inside a Salvo path parameter. Never rewrite the wire URI.
+    if raw == "*"
+        || (raw.contains('%')
+            && raw
+                .as_bytes()
+                .windows(3)
+                .any(|s| s.eq_ignore_ascii_case(b"%2f") || s.eq_ignore_ascii_case(b"%5c")))
+    {
+        return true;
+    }
+    // Authority validation trims optional whitespace on a header.
+    if request.headers().get(http::header::HOST).is_some_and(|value| {
+        value.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
+            || value.as_bytes().last().is_some_and(u8::is_ascii_whitespace)
+    }) {
+        return true;
+    }
+    false
+}
+
 impl Enter {
     fn needs_canonical_lookup(&self, request: &Request) -> bool {
+        if needs_canonical_request(request) {
+            return true;
+        }
         let raw = request.uri().path();
-        // A decoded separator splits a segment for gateway access control,
-        // but stays inside a Salvo path parameter. Never rewrite the wire URI.
-        if raw == "*"
-            || (raw.contains('%')
-                && raw
-                    .as_bytes()
-                    .windows(3)
-                    .any(|s| s.eq_ignore_ascii_case(b"%2f") || s.eq_ignore_ascii_case(b"%5c")))
-        {
-            return true;
-        }
-        // Authority validation trims optional whitespace on a header.
-        if request.headers().get(http::header::HOST).is_some_and(|value| {
-            value.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
-                || value.as_bytes().last().is_some_and(u8::is_ascii_whitespace)
-        }) {
-            return true;
-        }
         // Salvo ignores the trailing slash. If the winning literal differs,
         // a distinct exact route or a prefix can still be the correct winner.
         if let Target::Site(i, Some(j)) = self.target

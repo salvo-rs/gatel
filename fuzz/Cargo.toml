@@ -11,9 +11,9 @@ license = "Apache-2.0"
 # to build something that needs nightly.
 [workspace]
 
-# Host and mixed-route compilation, pending the next Salvo release.
+# Pin the native route inspection and decoded capture APIs until the next Salvo release.
 [patch.crates-io]
-salvo_core = { git = "https://github.com/salvo-rs/salvo.git", rev = "7cc0d2546e18323f4af031d8d592625b7a7542ff" }
+salvo_core = { git = "https://github.com/salvo-rs/salvo.git", rev = "11d69a115d804bb9299ddc661facaffac133fccc" }
 
 [package.metadata]
 cargo-fuzz = true

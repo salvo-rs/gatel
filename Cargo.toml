@@ -106,9 +106,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-# Host and mixed-route compilation, pending the next Salvo release.
+# Pin the native route inspection and decoded capture APIs until the next Salvo release.
 [patch.crates-io]
-salvo_core = { git = "https://github.com/salvo-rs/salvo.git", rev = "7cc0d2546e18323f4af031d8d592625b7a7542ff" }
+salvo_core = { git = "https://github.com/salvo-rs/salvo.git", rev = "11d69a115d804bb9299ddc661facaffac133fccc" }
 
 [profile.release]
 lto = true

@@ -37,7 +37,7 @@ mod file_listing;
 #[cfg(feature = "files")]
 mod file_metadata;
 #[cfg(feature = "files")]
-mod file_path;
+use gatel_plugin_runtime::file_path;
 #[cfg(feature = "files")]
 pub mod file_server;
 #[cfg(feature = "core")]

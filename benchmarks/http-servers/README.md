@@ -216,6 +216,8 @@ and prefix the run command with `COMPOSE_FILE="compose.yml:$profile"`.
 Pass `--mixed` to the generator to use the exact host `gatel-static` and a single
 conditional exact route without a same-path fallback. This exercises Salvo's
 partial plan and uses the same 4 KiB payload.
+Pass `--native` to alternate single-segment and nonempty descendant templates
+and serve the measured file through `/{**rest}`. Cargo fetches the pinned Salvo revision during the Compose build.
 Use `--image` on the generator to select a locally tagged Gatel image and
 `--routes 1` to remove the competing paths. Only compare Gatel runs under
 this override. The other servers still have their usual configurations.

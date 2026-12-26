@@ -8,6 +8,7 @@ pub use gatel_plugin_api::{DirectiveMeta, Effect, FailurePolicy, Phase, Role, Sc
 use salvo_core::Handler;
 pub mod blocking;
 mod body_error;
+pub mod file_path;
 mod secret_provider;
 pub mod secrets;
 pub use secrets::SecretDependencies;
@@ -15,7 +16,7 @@ pub mod subrequest;
 pub mod task;
 pub use body_error::{BodyTooLarge, RequestBodyLimit};
 mod schema;
-pub use schema::executor;
+pub use schema::{executor, path_filter};
 pub use subrequest::*;
 pub use task::{BackgroundTask, Shutdown, ShutdownSignal};
 

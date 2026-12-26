@@ -2406,6 +2406,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2598,7 +2610,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "salvo-serde-util"
 version = "2.0.0-rc.3"
-source = "git+https://github.com/salvo-rs/salvo.git?rev=7cc0d2546e18323f4af031d8d592625b7a7542ff#7cc0d2546e18323f4af031d8d592625b7a7542ff"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=11d69a115d804bb9299ddc661facaffac133fccc#11d69a115d804bb9299ddc661facaffac133fccc"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2609,7 +2621,7 @@ dependencies = [
 [[package]]
 name = "salvo_core"
 version = "2.0.0-rc.3"
-source = "git+https://github.com/salvo-rs/salvo.git?rev=7cc0d2546e18323f4af031d8d592625b7a7542ff#7cc0d2546e18323f4af031d8d592625b7a7542ff"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=11d69a115d804bb9299ddc661facaffac133fccc#11d69a115d804bb9299ddc661facaffac133fccc"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2627,6 +2639,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "percent-encoding",
  "pin-project",
+ "regex",
  "salvo_macros",
  "serde",
  "serde_json",
@@ -2641,7 +2654,7 @@ dependencies = [
 [[package]]
 name = "salvo_macros"
 version = "2.0.0-rc.3"
-source = "git+https://github.com/salvo-rs/salvo.git?rev=7cc0d2546e18323f4af031d8d592625b7a7542ff#7cc0d2546e18323f4af031d8d592625b7a7542ff"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=11d69a115d804bb9299ddc661facaffac133fccc#11d69a115d804bb9299ddc661facaffac133fccc"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -1,0 +1,7 @@
+table,scenario,target,round_id,requests_per_sec,transfer_bytes_per_sec,latency_avg_ms,latency_stdev_ms,latency_max_ms,p50_ms,p75_ms,p90_ms,p99_ms,total_requests,duration_seconds,total_read_bytes,non_2xx_3xx,socket_errors,timeout_errors
+legacy,static-4k,gatel,1,8998.73,39027998.72,14.05,3.16,31.26,12.97,14.64,18.22,26.17,45496,5.06,197321031.68,0,0,0
+legacy,static-4k,gatel,2,8900.76,38598082.56,14.26,2.8,41.22,13.56,15.0,17.65,25.27,44845,5.04,194489876.48,0,0,0
+legacy,static-4k,gatel,3,8649.69,37518049.28,14.59,4.44,37.26,13.0,15.14,21.95,30.31,44105,5.1,191281233.92,0,0,0
+native,static-4k,gatel,1,8996.11,39017512.96,13.99,3.24,31.19,13.09,14.53,18.5,25.49,45875,5.1,198956810.24,0,0,0
+native,static-4k,gatel,2,8471.28,36742103.04,14.98,3.63,34.87,13.71,15.88,20.92,26.92,42683,5.04,185115607.04,0,0,0
+native,static-4k,gatel,3,8988.54,38986055.68,14.17,3.75,45.68,12.9,14.61,19.25,28.89,45220,5.03,196115169.28,0,0,0

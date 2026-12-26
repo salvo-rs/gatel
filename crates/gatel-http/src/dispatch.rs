@@ -4,7 +4,10 @@
 //! Router tree, including middleware and terminals. The linear resolver is
 //! also the reference for spellings whose segment boundaries differ.
 
+mod filesystem;
+mod resolve;
 mod router;
+pub use filesystem::FilePredicate;
 use gatel_plugin_runtime::RequestMatch;
 use router::Target;
 
@@ -24,6 +27,7 @@ pub struct PreparedRoute {
     pub path: PathMatch,
     pub methods: MethodMatch,
     pub matchers: Vec<Matcher>,
+    pub filesystem: Option<FilePredicate>,
     /// Middleware in execution order, with the terminal last. Built once per
     /// generation; a request never assembles a chain.
     pub chain: Vec<Arc<dyn Handler>>,
@@ -41,14 +45,6 @@ impl std::fmt::Debug for PreparedRoute {
             .field("methods", &self.methods.describe())
             .field("chain", &self.chain.len())
             .finish()
-    }
-}
-
-impl PreparedRoute {
-    fn accepts(&self, context: &MatchContext<'_>) -> bool {
-        self.path.matches(context.path)
-            && self.methods.matches(context.method)
-            && self.matchers.iter().all(|matcher| matcher.matches(context))
     }
 }
 
@@ -120,6 +116,8 @@ pub enum NoRoute {
 /// it.
 #[derive(Debug)]
 pub enum NoMatch<'a> {
+    /// The bounded file worker pool could not admit a required probe.
+    Unavailable,
     Misdirected,
     /// The URI cannot have an unambiguous decoded routing identity.
     InvalidPath,
@@ -156,62 +154,6 @@ impl HeaderLookup for SalvoHeaders<'_> {
 }
 
 impl Dispatcher {
-    /// The site and route that claim a request, or why none did.
-    pub fn resolve<'a>(
-        &'a self,
-        request: &Request,
-    ) -> Result<(&'a PreparedSite, &'a PreparedRoute), NoMatch<'a>> {
-        self.resolve_with_client_ip(request, self.client_ip(request), &request_host(request), None)
-    }
-
-    fn resolve_with_client_ip<'a>(
-        &'a self,
-        request: &Request,
-        client_ip: Option<IpAddr>,
-        host: &str,
-        target: Option<Target>,
-    ) -> Result<(&'a PreparedSite, &'a PreparedRoute), NoMatch<'a>> {
-        let method = request.method().as_str();
-        let uri = request.uri();
-        let path = gatel_plan::routing_path(uri.path()).ok_or(NoMatch::InvalidPath)?;
-        let query = uri.query();
-
-        let headers = SalvoHeaders(request);
-        let context = MatchContext {
-            host,
-            method,
-            path: &path,
-            query,
-            headers: &headers,
-            client_ip,
-            tls: self.tls,
-        };
-
-        let site = match target {
-            Some(Target::Site(index, _)) => &self.sites[index],
-            Some(Target::Unknown) => return Err(NoMatch::Host),
-            None => self
-                .sites
-                .iter()
-                .find(|site| site.host.matches(host))
-                .ok_or(NoMatch::Host)?,
-        };
-        // A client cannot handshake with a public SNI and request a site
-        // requiring a client certificate via Host or :authority.
-        if let Some(selected) = request.extensions().get::<TlsSite>()
-            && selected.0.as_ref() != &site.id
-        {
-            return Err(NoMatch::Misdirected);
-        }
-        let route = match target {
-            Some(Target::Site(_, index)) => index.map(|i| &site.routes[i]),
-            Some(Target::Unknown) => None,
-            None => site.routes.iter().find(|route| route.accepts(&context)),
-        }
-        .ok_or(NoMatch::Site(site))?;
-        Ok((site, route))
-    }
-
     /// The address to attribute the request to.
     ///
     /// A forwarding header is only believed when the immediate peer is a
@@ -304,7 +246,7 @@ struct Selected<'a> {
 }
 
 impl Dispatcher {
-    fn select_chain<'a>(
+    async fn select_chain<'a>(
         &'a self,
         request: &mut Request,
         depot: &mut Depot,
@@ -353,7 +295,17 @@ impl Dispatcher {
         // not a label, so an unmatched request is counted on the listener.
         let target = entry.map(|e| e.target);
         let identity = entry.and_then(|e| e.identity.clone());
-        let (chain, measure) = match self.resolve_with_client_ip(request, context.client_ip, &host, target) {
+        let result = match target {
+            Some(target) => self.selected_route(request, &host, target),
+            None => self.canonical_route(request, context.client_ip, &host).await,
+        };
+        let (chain, measure) = match result {
+            Err(NoMatch::Unavailable) => {
+                self.metrics.unmatched_requests.increment();
+                depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
+                response.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                return None;
+            }
             Err(NoMatch::Misdirected) => {
                 self.metrics.unmatched_requests.increment();
                 depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
@@ -415,7 +367,9 @@ impl Dispatcher {
     ) {
         let entry = matched.as_ref().map(|(which, _)| *which);
         let mut context = gatel_plugin_runtime::RequestContext::new(self.client_ip(request), self.tls);
-        let selected = self.select_chain(request, depot, response, &mut context, entry);
+        let selected = self
+            .select_chain(request, depot, response, &mut context, entry)
+            .await;
         // Even host misses and early responses carry the same listener facts.
         context.install(depot);
         let Some(Selected { chain, measure }) = selected else {
@@ -487,9 +441,15 @@ mod tests {
         PreparedRoute {
             execution: gatel_plugin_runtime::ExecutionIdentity(gatel_model::Hasher::new().finish()),
             id: ResourceId::new(ResourceKind::Route, id),
-            path: PathMatch::parse(path).unwrap(),
+            path: gatel_plan::Registry::builder()
+                .bundle(gatel_bundle_std::bundle())
+                .build()
+                .unwrap()
+                .parse_path(path)
+                .unwrap(),
             methods,
             matchers,
+            filesystem: None,
             chain: Vec::new(),
             terminal_name: "respond",
             metrics: Arc::new(RouteMetrics::default()),
@@ -523,6 +483,11 @@ mod tests {
             if let Some(capture) = req.extensions().get::<Capture>() {
                 capture.set(Arc::clone(matched)).unwrap();
             }
+            for name in ["id", "stale"] {
+                if let Some(value) = req.params().get(name) {
+                    res.headers_mut().insert(name, value.parse().unwrap());
+                }
+            }
             let mark = format!("{}:{}", matched.site, matched.route.as_deref().unwrap_or("miss"));
             res.headers_mut().insert("x-gatel-test", mark.parse().unwrap());
             res.headers_mut()
@@ -538,6 +503,69 @@ mod tests {
             }
         }
         salvo_core::Service::new(dispatcher(sites).into_router().unwrap())
+    }
+
+    #[tokio::test]
+    async fn canonical_lookup_replaces_wire_captures_and_preserves_percent_literals() {
+        let service = service(vec![site(
+            "*",
+            vec![
+                route(
+                    "item",
+                    "/api/{id}",
+                    MethodMatch::parse(&["GET".into()]).unwrap(),
+                    vec![],
+                ),
+                route("other", "/{stale}", MethodMatch::Any, vec![]),
+            ],
+        )]);
+        for (method, path, id) in [
+            ("GET", "/api/42", "42"),
+            ("HEAD", "/api/42", "42"),
+            ("GET", "/api%2F42", "42"),
+            ("GET", "/api/%252F", "%2F"),
+            ("GET", "/api%2F%252F", "%2F"),
+        ] {
+            let res = service.handle(request("local", method, path)).await;
+            assert_eq!(res.headers()["id"], id, "{path}");
+            assert!(!res.headers().contains_key("stale"));
+            assert_eq!(res.headers()["x-test-uri"], path);
+        }
+        let options = service.handle(request("local", "OPTIONS", "*")).await;
+        assert_eq!(options.headers()["x-gatel-test"], "*:miss");
+        let res = service.handle(request("local", "POST", "/api%2F42")).await;
+        assert!(!res.headers().contains_key("stale"));
+        assert!(!res.headers().contains_key("id"));
+    }
+
+    #[tokio::test]
+    async fn unavailable_probe_never_falls_through_to_an_unconditional_route() {
+        let budget = gatel_plugin_runtime::blocking::Budget::new(Default::default()).unwrap();
+        let mut guarded = route(
+            "guarded",
+            "/api/{name}",
+            MethodMatch::Any,
+            vec![Matcher::Filesystem {
+                root: ".".into(),
+                directory: false,
+            }],
+        );
+        guarded.filesystem = FilePredicate::prepare(
+            &mut guarded.matchers,
+            std::path::Path::new("."),
+            &budget.executor(),
+        )
+        .unwrap();
+        budget.close();
+        let service = service(vec![site(
+            "*",
+            vec![guarded, route("fallback", "/*", MethodMatch::Any, vec![])],
+        )]);
+        for path in ["/api/file", "/api%2ffile"] {
+            let res = service.handle(request("local", "GET", path)).await;
+            assert_eq!(res.status_code, Some(StatusCode::SERVICE_UNAVAILABLE));
+            assert!(!res.headers().contains_key("x-gatel-test"));
+        }
     }
 
     #[tokio::test]

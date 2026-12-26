@@ -95,6 +95,7 @@ impl fmt::Debug for DirectiveInstance {
 
 /// The immutable set of directives this binary contains.
 pub struct Registry {
+    path_compiler: Option<gatel_plugin_api::PathCompiler>,
     directives: BTreeMap<&'static str, Arc<dyn Directive>>,
     bundles: Vec<(&'static str, &'static str)>,
 }
@@ -114,7 +115,13 @@ impl Registry {
             directives: BTreeMap::new(),
             bundles: Vec::new(),
             conflicts: Vec::new(),
+            path_compiler: None,
         }
+    }
+
+    /// Parse the path using the same syntax provider as configuration normalization.
+    pub fn parse_path(&self, raw: &str) -> Result<crate::PathMatch, String> {
+        crate::PathMatch::parse_with(raw, self.path_compiler)
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Directive>> {
@@ -262,6 +269,7 @@ impl Registry {
 }
 
 pub struct RegistryBuilder {
+    path_compiler: Option<gatel_plugin_api::PathCompiler>,
     directives: BTreeMap<&'static str, Arc<dyn Directive>>,
     bundles: Vec<(&'static str, &'static str)>,
     conflicts: Vec<String>,
@@ -270,6 +278,7 @@ pub struct RegistryBuilder {
 impl RegistryBuilder {
     pub fn bundle(mut self, bundle: impl Into<Bundle>) -> Self {
         let bundle = bundle.into();
+        self.path_compiler = self.path_compiler.or(bundle.path_compiler);
         if self.bundles.iter().any(|(name, _)| *name == bundle.name) {
             self.conflicts
                 .push(format!("bundle `{}` is registered more than once", bundle.name));
@@ -299,6 +308,7 @@ impl RegistryBuilder {
         // Registration order is a host implementation detail, not behaviour.
         self.bundles.sort_unstable();
         Ok(Registry {
+            path_compiler: self.path_compiler,
             directives: self.directives,
             bundles: self.bundles,
         })

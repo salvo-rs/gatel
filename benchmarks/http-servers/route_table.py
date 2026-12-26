@@ -5,22 +5,29 @@ import json
 from pathlib import Path
 
 
-def configuration(count: int, *, mixed: bool = False) -> str:
+def configuration(count: int, *, mixed: bool = False, native: bool = False) -> str:
     """Place the measured file behind unrelated exact paths and prefixes."""
     host = "gatel-static" if mixed else "*"
     routes = ['global { http ":8080"; }', f'site "{host}" {{']
     for n in range(1, count):
-        path = f"/unused/{n:05d}" + ("/*" if n % 2 else "")
+        path = f"/unused/{n:05d}"
+        if native:
+            path += "/{id}" if n % 2 else "/{*+path}"
+        elif n % 2:
+            path += "/*"
         condition = 'match header="x-canary=1"; ' if mixed and n == 2 else ""
         routes.append(f'    route "{path}" {{ {condition}respond status=404 "unused"; }}')
-    routes.extend(['    route "/*" { file-server root="/srv/www"; }', '}', ''])
+    fallback = "/{**rest}" if native else "/*"
+    routes.extend([f'    route "{fallback}" {{ file-server root="/srv/www"; }}', '}', ''])
     return "\n".join(routes)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native", action="store_true",
+                        help="use Salvo parameter, descendant and catch-all templates")
     parser.add_argument("--mixed", action="store_true",
-                        help="use the exact benchmark host and one conditional exact route")
+                        help="use the exact benchmark host and one conditional route")
     parser.add_argument("--routes", type=int, default=10_000)
     parser.add_argument("--image", default="gatel-http-bench-gatel:local")
     parser.add_argument("--output-dir", required=True, type=Path)
@@ -32,7 +39,7 @@ def main() -> None:
     folder = args.output_dir.resolve()
     folder.mkdir(parents=True, exist_ok=True)
     config = folder / "routes.kdl"
-    config.write_text(configuration(args.routes, mixed=args.mixed), encoding="utf-8")
+    config.write_text(configuration(args.routes, mixed=args.mixed, native=args.native), encoding="utf-8")
     services = {
         "gatel-static": {
             "image": args.image,

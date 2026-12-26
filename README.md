@@ -57,8 +57,10 @@ can still require a resource refresh.
 of phases — observe, guard, request, response — so writing `basic-auth` after
 `proxy` cannot move authentication after the terminal. Routes are sorted by
 specificity at compile time, so an exact path always beats a prefix regardless
-of where each was written. Two routes that would match the same request are a
-compile error rather than a race between them.
+of where each was written. [Salvo templates and file conditions](docs/ROUTING.md)
+cover one segment (`/{name}`), descendants (`/{*+path}`) and the entire
+subtree (`/{**path}`, also spelled `/*`). Ambiguous ties are diagnosed at
+compile time. See the [runnable example](examples/native-routes.kdl).
 
 **State outlives configuration where it should.** Raising a pool's size limit
 keeps every live connection. Changing the backend list does not, and says so.
@@ -80,7 +82,7 @@ error[unknown-property]: `balance "round-robin"` has no property `header`
 | | |
 |---|---|
 | Serving | HTTP/1.1 and HTTP/2, keep-alive, graceful drain, WebSocket and other upgrades, PROXY protocol v1/v2 for the client address behind a layer-4 balancer |
-| Routing | host (exact, wildcard, catch-all), path (exact, prefix), method, header/query/cookie/client-ip matchers |
+| Routing | host (exact, wildcard, catch-all), Salvo path templates, legacy prefixes, method, header/query/cookie/client-ip and file/directory conditions |
 | Reverse proxy | backends by name, by address, or over a Unix socket — a name is the endpoint's identity, and what it resolves to changes under it without resetting health or pools — TLS to backends with a private authority and client identity, 10 balancing strategies, bounded connection pool with reuse, per-stage timeouts, active and passive health, and retry that honours what it says — pre-send failures on any method, replayed bodies when asked and bounded, a per-attempt deadline, and a budget so a failing backend is not handed twice the load |
 | TLS | manual PEM certificates, SNI, mutual TLS, automatic certificates over ACME (HTTP-01), and a development authority; eligible TLS-only local sites infer an internal certificate, while `tls internal` selects one explicitly. Client trust is a separate, platform-dependent setup step |
 | Reload | file watching with a polling fallback, transactional commit, last-known-good, no-op detection, listener add/remove without restart |
@@ -116,11 +118,9 @@ plan is [ROADMAP.md](docs/ROADMAP.md); this branch does not yet restore all v1 f
 
 ## Building
 
-Both Cargo workspaces pin the same Salvo revision for host and mixed-route
-compilation. To test edits in a sibling checkout, replace the `salvo_core`
-entry under `[patch.crates-io]` with `{ path = "../salvo/crates/core" }`
-(use `../../salvo/crates/core` in `fuzz`) and regenerate the local lockfiles.
-Restore the pinned revision and lockfiles before publishing changes.
+Both Cargo workspaces pin the same [Salvo revision](https://github.com/salvo-rs/salvo/commit/11d69a115d804bb9299ddc661facaffac133fccc)
+for native route inspection and decoded path captures. Cargo fetches this
+revision automatically. Source images build with `docker build .`.
 
 Requires Rust 1.95 or newer (2024 edition). Use the committed lockfile for
 reproducible dependency resolution. Optional plugins are checked together with

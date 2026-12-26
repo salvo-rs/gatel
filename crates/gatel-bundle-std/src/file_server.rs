@@ -5,7 +5,7 @@
 //! links are followed, rather than on the request text — a check on the text
 //! alone is defeated by a link inside the root pointing outside it.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::SystemTime;
@@ -202,21 +202,7 @@ impl FileServer {
 
     /// Turn a request path into a file, refusing anything that leaves the root.
     fn resolve(&self, request_path: &str) -> Target {
-        let Some(relative) = safe_relative(request_path) else {
-            return Target::NotFound;
-        };
-        let candidate = self.root.join(&relative);
-
-        // Canonicalizing follows symbolic links, so this catches a link inside
-        // the root that points outside it — which a check on the request text
-        // alone would not.
-        let Ok(resolved) = std::fs::canonicalize(&candidate) else {
-            return Target::NotFound;
-        };
-        if !crate::file_path::public_target(&self.root, &candidate, &resolved) {
-            return Target::NotFound;
-        }
-        let Ok(metadata) = std::fs::metadata(&resolved) else {
+        let Some((resolved, metadata)) = crate::file_path::public_entry(&self.root, request_path) else {
             return Target::NotFound;
         };
 
@@ -523,52 +509,6 @@ fn file_error(error: &std::io::Error, depot: &mut Depot, response: &mut Response
     });
 }
 
-/// Turn a request path into a relative path, or refuse it.
-///
-/// Percent-decoding happens first, because `%2e%2e` is `..`; anything that is
-/// not a plain name after decoding is refused rather than normalised, so there
-/// is nothing to be clever about.
-fn safe_relative(request_path: &str) -> Option<PathBuf> {
-    let decoded = percent_decode(request_path.trim_start_matches('/'))?;
-    if decoded.contains('\0') {
-        return None;
-    }
-    let mut relative = PathBuf::new();
-    for component in Path::new(&decoded).components() {
-        match component {
-            Component::Normal(part) => {
-                let text = part.to_str()?;
-                // A leading dot is not inherently dangerous, but `.git` and
-                // `.env` are the files a directory should least often serve.
-                if !crate::file_path::public_component(text) {
-                    return None;
-                }
-                relative.push(part);
-            }
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    Some(relative)
-}
-
-fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let hex = input.get(index + 1..index + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
 /// A small table rather than a dependency: these are the types a gateway
 /// actually serves, and an unknown extension is a byte stream.
 fn content_type(path: &Path) -> &'static str {
@@ -763,7 +703,7 @@ mod tests {
 
     #[test]
     fn a_null_byte_is_refused() {
-        assert!(safe_relative("/page%00.html").is_none());
+        assert!(crate::file_path::safe_relative("/page%00.html").is_none());
     }
 
     #[test]
