@@ -1,0 +1,5 @@
+# Append after proxy-workers.yml or proxy-workers-7.yml.
+services:
+  gatel-proxy:
+    environment:
+      GATEL_HTTP_LOCAL_REUSE: "1"

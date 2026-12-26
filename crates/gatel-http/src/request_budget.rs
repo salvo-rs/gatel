@@ -53,6 +53,7 @@ impl Drop for Permit {
 /// Resolved once per connection. Ordinary requests carry one local handle
 /// without cloning the shared replay budget and listener on every exchange.
 pub(crate) struct ProxyContext {
+    pub preferred: Option<tokio::runtime::Id>,
     pub work: crate::connection_work::ConnectionWork,
     pub replay: Arc<Budget>,
     pub listener: Arc<Listener>,

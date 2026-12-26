@@ -259,6 +259,10 @@ impl ProxyTerminal {
             cookie: hashed_cookie.as_deref(),
         };
 
+        let preferred = request
+            .extensions()
+            .get::<Arc<crate::request_budget::ProxyContext>>()
+            .and_then(|ctx| ctx.preferred);
         let mut excluded: Vec<String> = Vec::new();
         let mut last: Option<ProxyError> = None;
 
@@ -321,7 +325,7 @@ impl ProxyTerminal {
                 attempt_deadline,
                 self.upstream
                     .pool
-                    .checkout_observed(&endpoint, timeouts, Some(&self.metrics)),
+                    .checkout_preferred(&endpoint, timeouts, Some(&self.metrics), preferred),
             )
             .await;
 

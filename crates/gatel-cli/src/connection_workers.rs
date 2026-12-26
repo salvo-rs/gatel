@@ -13,6 +13,12 @@ pub(super) fn start(app: &mut super::App) -> Result<Vec<Runtime>, String> {
         .and_then(|s| s.parse::<NonZeroUsize>().ok())
         .ok_or("GATEL_HTTP_WORKERS must be a positive integer")?;
     let server = Arc::get_mut(&mut app.server).ok_or("HTTP server already shared at startup")?;
+    let local_reuse = match std::env::var("GATEL_HTTP_LOCAL_REUSE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => return Err("GATEL_HTTP_LOCAL_REUSE must be 0 or 1".into()),
+    };
+    server.set_worker_local_reuse(local_reuse);
     let mut workers = Vec::new();
     for index in 0..count.get() {
         let worker = Builder::new_multi_thread()

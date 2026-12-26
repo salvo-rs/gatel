@@ -197,6 +197,51 @@ async fn http1_reuse_waits_until_the_dispatcher_accepts_another_request() {
     peer.await.unwrap();
 }
 
+#[test]
+fn http1_prefers_local_drivers_but_can_borrow_and_return_a_remote_connection() {
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let a = runtime();
+    let b = runtime();
+    let (set, pool) = set(a.block_on(backend()), Default::default());
+    let endpoint = &set.all()[0];
+    let timeouts = Timeouts::default();
+    let checkout = |rt: &tokio::runtime::Runtime| rt.block_on(pool.checkout(endpoint, &timeouts)).unwrap();
+
+    let local = checkout(&a);
+    let remote = checkout(&b);
+    drop(local);
+    drop(remote); // The newest connection belongs to b.
+    let first = a
+        .block_on(pool.checkout_preferred(endpoint, &timeouts, None, Some(a.handle().id())))
+        .unwrap();
+    let slot = pool.slot(endpoint);
+    assert_eq!(slot.idle.lock().unwrap()[0].driver, b.handle().id());
+    let mut second = a
+        .block_on(pool.checkout_preferred(endpoint, &timeouts, None, Some(a.handle().id())))
+        .unwrap();
+    a.block_on(async {
+        use http_body_util::BodyExt as _;
+        let response = second.send(request()).await.unwrap();
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "ok");
+    });
+    drop(second);
+    assert_eq!(slot.idle.lock().unwrap()[0].driver, b.handle().id());
+    drop(first);
+    // Without the hint b must still get the newest connection, even
+    // though a driver local to b is idle further down the queue.
+    let newest = checkout(&b);
+    assert_eq!(slot.idle.lock().unwrap()[0].driver, b.handle().id());
+    drop(newest);
+    let stats = &pool.stats()[0];
+    assert_eq!((stats.opened, stats.reused, stats.idle), (2, 3, 2));
+}
+
 #[tokio::test]
 async fn http1_idle_close_is_discarded_before_dispatching_the_request() {
     let (set, pool) = set(backend().await, Default::default());
@@ -209,6 +254,7 @@ async fn http1_idle_close_is_discarded_before_dispatching_the_request() {
         .unwrap();
     assert!(!sender.is_closed(), "the driver has not observed EOF yet");
     slot.idle.lock().unwrap().push_back(Idle {
+        driver: tokio::runtime::Handle::current().id(),
         sender: Sender::Http1(sender),
         address: None,
         opened: Instant::now(),
@@ -232,6 +278,7 @@ async fn http1_readiness_wait_is_bounded_and_releases_its_permit() {
         .await
         .unwrap();
     pool.slot(endpoint).idle.lock().unwrap().push_back(Idle {
+        driver: tokio::runtime::Handle::current().id(),
         sender: Sender::Http1(sender),
         address: None,
         opened: Instant::now(),
@@ -294,6 +341,7 @@ async fn stale_readiness_checks_share_one_connect_budget() {
             .await
             .unwrap();
         pool.slot(endpoint).idle.lock().unwrap().push_back(Idle {
+            driver: tokio::runtime::Handle::current().id(),
             sender: Sender::Http1(sender),
             address: None,
             opened: Instant::now(),

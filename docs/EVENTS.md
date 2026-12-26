@@ -48,6 +48,7 @@ attempt.
 | `listener_started` | An address began accepting. |
 | `listener_stopped` | An address stopped, because a reload no longer names it. |
 | `accept_failed` | One accept failed — usually file descriptors. The loop backs off and continues. |
+| `socket_transfer_failed` | A dedicated HTTP worker could not register an accepted socket. The connection closes before the handshake. The listener continues accepting connections. |
 
 ## `gatel::connection`
 

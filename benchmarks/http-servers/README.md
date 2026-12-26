@@ -63,7 +63,17 @@ To test dedicated HTTP workers, append `;profiles/proxy-workers.yml` to
 the Compose file list on Windows or `:profiles/proxy-workers.yml` on Unix.
 This assigns connections to eight independent single-threaded I/O runtimes
 and sets the primary runtime to one worker. Compare against the same binary
-with only `profiles/backend-volume.yml`. Report both throughput and tail latency.
+with only `profiles/backend-volume.yml`. To compare seven workers, replace
+`profiles/proxy-workers.yml` with `profiles/proxy-workers-7.yml`. Keep the same
+client concurrency and CPU allocation. Append `profiles/proxy-local-reuse.yml`
+after either worker file to prefer HTTP/1 upstream connections driven by the
+same runtime. This is off by default. See the [HTTP/1 pool and tail latency
+measurements](proxy-tail.md) for the trade-off on a shared 16-CPU host.
+
+For a separate scheduling diagnostic on a host with CPUs 0–15 available,
+append `profiles/proxy-cpus-7.yml` to the same list. This gives each proxy CPUs
+0–6 and assigns the client and origin CPUs 7–15. Run only the proxy scenario.
+Keep these results separate from measurements with unrestricted CPU placement.
 
 On Unix prefix the same Python command with
 `COMPOSE_FILE=compose.yml:profiles/backend-volume.yml`.

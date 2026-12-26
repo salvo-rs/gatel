@@ -25,6 +25,12 @@ GATEL_HTTP_WORKERS=8 TOKIO_WORKER_THREADS=1 gatel run gatel.kdl
 流量集中到少数长连接时可能出现负载不均。各运行时还分别维护阻塞任务线程池。请在实际并发度下
 同时比较吞吐、P99 和资源使用量。参见[性能对照](../benchmarks/http-servers/proxy-volume.md)。
 
+独立工作线程默认复用最近归还的 HTTP/1 上游连接。设置 `GATEL_HTTP_LOCAL_REUSE=1` 后，
+优先复用由当前运行时驱动的空闲连接。此选项可能提高吞吐并增加 P99。设为 `0` 或省略即可关闭。
+它只在配置了 `GATEL_HTTP_WORKERS` 时生效。未命中时仍可借用其他线程的连接，
+每个端点的容量和排队限制由所有线程共享。代理、压测端和后端共用 CPU 时，建议同时测量
+相邻的线程数。参见[独立线程与 P99 对照](../benchmarks/http-servers/proxy-tail.md)。
+
 ## 运行时健康探测
 
 ```kdl

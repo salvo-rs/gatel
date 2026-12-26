@@ -1,0 +1,6 @@
+# Compare with proxy-workers.yml under the same CPU and client load.
+services:
+  gatel-proxy:
+    environment:
+      GATEL_HTTP_WORKERS: "7"
+      TOKIO_WORKER_THREADS: "1"

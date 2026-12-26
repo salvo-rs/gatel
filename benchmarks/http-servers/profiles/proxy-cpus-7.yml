@@ -1,0 +1,13 @@
+# Diagnostic only. Requires logical CPUs 0-15 and the Docker volume profile.
+# Keep the same CPU sets for every reverse proxy in the comparison.
+services:
+  bench:
+    cpuset: "7-15"
+  backend:
+    cpuset: "7-15"
+  gatel-proxy:
+    cpuset: "0-6"
+  nginx-proxy:
+    cpuset: "0-6"
+  caddy-proxy:
+    cpuset: "0-6"

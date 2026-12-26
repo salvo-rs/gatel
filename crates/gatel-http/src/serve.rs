@@ -30,9 +30,15 @@ struct AcceptTask {
     handle: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Clone, Default)]
+struct ConnectionWorkers {
+    handles: Vec<tokio::runtime::Handle>,
+    local_reuse: bool,
+}
+
 /// Owns the accept loops and keeps them in step with the current generation.
 pub struct Server {
-    connection_workers: Vec<tokio::runtime::Handle>,
+    connection_workers: ConnectionWorkers,
     blocking: gatel_plugin_runtime::blocking::Executor,
     closed: std::sync::atomic::AtomicBool,
     plugin_retirements: Arc<crate::plugin_retirement::Retirements>,
@@ -62,7 +68,7 @@ impl Server {
         blocking: gatel_plugin_runtime::blocking::Executor,
     ) -> Self {
         Self {
-            connection_workers: Vec::new(),
+            connection_workers: ConnectionWorkers::default(),
             blocking,
             closed: std::sync::atomic::AtomicBool::new(false),
             plugin_retirements: Arc::new(crate::plugin_retirement::Retirements::default()),
@@ -80,7 +86,13 @@ impl Server {
     /// list keeps connections on the listener runtime. The caller owns the
     /// runtimes and must keep them running through server shutdown.
     pub fn set_connection_workers(&mut self, workers: Vec<tokio::runtime::Handle>) {
-        self.connection_workers = workers;
+        self.connection_workers.handles = workers;
+    }
+
+    /// Prefer idle HTTP/1 upstream drivers on the connection worker.
+    /// Off by default, since higher throughput can increase tail latency.
+    pub fn set_worker_local_reuse(&mut self, enabled: bool) {
+        self.connection_workers.local_reuse = enabled;
     }
 
     pub fn plugin_retirements(&self) -> &Arc<crate::plugin_retirement::Retirements> {
@@ -211,9 +223,9 @@ async fn accept_loop(
     admission: Arc<crate::connection_admission::Admission>,
     mut stop: watch::Receiver<bool>,
     retirements: Arc<crate::connection_drain::Retirements>,
-    workers: Vec<tokio::runtime::Handle>,
+    workers: ConnectionWorkers,
 ) {
-    let mut workers = workers.iter().cycle();
+    let mut handles = workers.handles.iter().cycle();
     let mut connections = tokio::task::JoinSet::new();
     loop {
         let accepted = tokio::select! {
@@ -268,7 +280,10 @@ async fn accept_loop(
         let _ = stream.set_nodelay(true);
         let stopped = stop.clone();
         let budgets = admission.budgets.clone();
-        let worker = workers.next();
+        let worker = handles.next();
+        let preferred = worker
+            .filter(|_| workers.local_reuse)
+            .map(tokio::runtime::Handle::id);
         let transfer = worker.is_some();
         let task = async move {
             // A socket keeps its original reactor when a task moves. Register
@@ -293,7 +308,7 @@ async fn accept_loop(
                 runtime,
                 committed,
                 stopped,
-                (&retirement, budgets),
+                (&retirement, budgets, preferred),
             );
             tokio::pin!(serving);
             tokio::select! {
@@ -331,9 +346,10 @@ async fn serve_connection(
     control: (
         &crate::connection_drain::Retirement,
         Arc<crate::request_budget::Budgets>,
+        Option<tokio::runtime::Id>,
     ),
 ) {
-    let (retirement, budgets) = control;
+    let (retirement, budgets, preferred) = control;
     let limits = &generation.runtime.limits;
     let metrics = Arc::clone(&runtime.metrics);
     metrics.connections_total.increment();
@@ -396,6 +412,7 @@ async fn serve_connection(
     let (driver, registration) =
         crate::write_stall::Driver::new(write_stall, generation.runtime.pressure.clone());
     let proxy = Arc::new(crate::request_budget::ProxyContext {
+        preferred,
         work: work.clone(),
         replay: budgets.replay.clone(),
         listener: metrics.clone(),

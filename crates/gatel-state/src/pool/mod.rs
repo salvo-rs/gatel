@@ -94,6 +94,9 @@ impl std::fmt::Display for CheckoutError {
 impl std::error::Error for CheckoutError {}
 
 pub(super) struct Idle {
+    // Hyper's HTTP/1 driver stays on the runtime that opened the socket.
+    // Borrowing a connection from another runtime must preserve this hint.
+    driver: tokio::runtime::Id,
     pub(super) sender: Sender,
     /// Which address this connection actually reached, for a target that has
     /// one. Kept so that when a name stops resolving to an address, the
@@ -326,6 +329,18 @@ impl ConnectionPool {
         timeouts: &Timeouts,
         metrics: Option<&gatel_observe::metrics::Upstream>,
     ) -> Result<Lease, CheckoutError> {
+        self.checkout_preferred(endpoint, timeouts, metrics, None).await
+    }
+
+    /// Prefer a driver on the caller's runtime when supplied. This hint
+    /// never reserves capacity or prevents borrowing from other runtimes.
+    pub async fn checkout_preferred(
+        &self,
+        endpoint: &Arc<Endpoint>,
+        timeouts: &Timeouts,
+        metrics: Option<&gatel_observe::metrics::Upstream>,
+        preferred: Option<tokio::runtime::Id>,
+    ) -> Result<Lease, CheckoutError> {
         if self.draining.load(Ordering::Acquire) {
             return Err(CheckoutError::Draining);
         }
@@ -366,7 +381,18 @@ impl ConnectionPool {
         // socket the backend has already closed.
         let connect_started = tokio::time::Instant::now();
         loop {
-            let candidate = slot.idle.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+            let candidate = {
+                let mut idle = slot.idle.lock().unwrap_or_else(|p| p.into_inner());
+                // Prefer the freshest local driver to avoid cross-runtime wakes.
+                // Bound the work under the lock even for very large pools. A
+                // miss still uses the shared LIFO queue and the same permit.
+                match preferred
+                    .and_then(|runtime| idle.iter().take(64).position(|entry| entry.driver == runtime))
+                {
+                    Some(index) => idle.remove(index),
+                    None => idle.pop_front(),
+                }
+            };
             match candidate {
                 Some(mut entry) => {
                     if !entry.is_usable(&config, Instant::now()) {
@@ -396,6 +422,7 @@ impl ConnectionPool {
                     slot.counters.reused.fetch_add(1, Ordering::Relaxed);
                     return Ok(Lease::new(
                         entry.sender,
+                        entry.driver,
                         entry.address,
                         entry.opened,
                         slot,
@@ -414,7 +441,14 @@ impl ConnectionPool {
         };
         let (sender, address) = self.dial(endpoint, &slot, &dial_timeouts).await?;
         slot.counters.opened.fetch_add(1, Ordering::Relaxed);
-        Ok(Lease::new(sender, address, Instant::now(), slot, permit))
+        Ok(Lease::new(
+            sender,
+            tokio::runtime::Handle::current().id(),
+            address,
+            Instant::now(),
+            slot,
+            permit,
+        ))
     }
 
     pub fn stats(&self) -> Vec<PoolStats> {

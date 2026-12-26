@@ -83,6 +83,7 @@ impl hyper::body::Body for Upload {
 }
 
 struct Exclusive {
+    driver: tokio::runtime::Id,
     sender: Option<Sender>,
     address: Option<SocketAddr>,
     opened: Instant,
@@ -124,6 +125,7 @@ impl Lease {
 
     pub(super) fn new(
         sender: Sender,
+        driver: tokio::runtime::Id,
         address: Option<SocketAddr>,
         opened: Instant,
         slot: Arc<EndpointPool>,
@@ -131,6 +133,7 @@ impl Lease {
     ) -> Self {
         Self {
             exclusive: Some(Exclusive {
+                driver,
                 sender: Some(sender),
                 address,
                 opened,
@@ -255,9 +258,9 @@ impl Drop for Exclusive {
             }
             let evicted = self.slot.prune_idle(&mut idle, &config, now);
             if idle.len() < config.max_idle_per_endpoint as usize {
-                // Push to the front so the next checkout pops the freshest idle
-                // connection (LIFO), while older tail connections expire cleanly.
+                // Keep the freshest connections at the front for checkout.
                 idle.push_front(Idle {
+                    driver: self.driver,
                     sender,
                     address: self.address,
                     opened: self.opened,
