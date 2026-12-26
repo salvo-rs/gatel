@@ -88,6 +88,33 @@ async fn native_patterns_and_legacy_prefixes_coexist_in_specificity_order() {
 }
 
 #[tokio::test]
+async fn mixed_wildcard_handles_literal_percent_in_the_decoded_prefix() {
+    let gateway = Gateway::new("mixed-decoded-tail");
+    start(
+        &gateway,
+        r#"
+        route "/api/first{id}world{**rest}" { respond "hit" }
+        route "/*" { respond "fallback" }
+    "#,
+    )
+    .await;
+    // The first request uses Salvo's wire path. Encoded separators force
+    // canonical lookup, where %20 in the captured id is already literal.
+    verify(
+        &gateway,
+        &[
+            ("/api/first%2520worldx", "hit"),
+            ("/api%2Ffirst%2520worldreport", "hit"),
+            ("/api%2Ffirst%2520worldx", "hit"),
+            ("/api%5Cfirst%2520world%E7%8C%AB", "hit"),
+            ("/api%2Ffirst%2520other", "fallback"),
+        ],
+    )
+    .await;
+    gateway.stop().await;
+}
+
+#[tokio::test]
 async fn real_entries_use_the_public_target_before_index_and_fallback() {
     let gateway = Gateway::new("predicate");
     let root = gateway.directory.join("www");

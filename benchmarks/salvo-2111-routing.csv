@@ -1,0 +1,681 @@
+version,round,scenario,ns_per_request,allocations,reallocations
+before,1,Hyper -> Request,196.8,0.00,0.00
+before,1,Depot install + read,109.5,2.00,0.00
+before,1,Router::detect (public API),353.7,1.00,0.00
+before,1,Handler::handle terminal,435.6,1.00,0.00
+before,1,any,1127.5,11.00,0.00
+before,1,exact,1138.9,11.00,0.00
+before,1,64 sites last,1152.8,11.00,0.00
+before,1,two predicates,1340.2,14.00,0.00
+before,1,condition fallback,1481.4,16.00,0.00
+before,1,four hoops,1395.0,15.00,0.00
+before,1,10k any,1012.5,11.00,0.00
+before,1,10k any last,1014.0,11.00,0.00
+before,1,10k any 90% first,1028.2,11.00,0.00
+before,1,10k exact,1026.0,11.00,0.00
+before,1,10k exact last,1019.0,11.00,0.00
+before,1,10k exact 90% first,1041.8,11.00,0.00
+before,1,10k conditional,1221.8,14.00,0.00
+before,1,10k condition fallback,1363.8,16.00,0.00
+before,1,10k conditional last,1098.8,12.00,0.00
+before,1,10k conditional 90% first,1194.8,13.80,0.00
+before,1,legacy subtree,1318.7,17.00,0.00
+before,1,native subtree,1356.3,17.00,0.00
+before,1,descendants,1331.1,17.00,0.00
+before,1,optional segment,1402.7,17.00,0.00
+before,1,one segment,1293.7,15.00,0.00
+before,1,numeric,1334.8,16.00,0.00
+before,1,mixed,1521.8,18.00,0.00
+before,1,regex,1373.5,17.00,0.00
+before,1,decoded separator,2037.0,29.00,4.00
+before,1,decoded subtree,2467.8,33.00,8.00
+before,1,decoded mixed tail,2828.1,39.02,6.01
+before,1,10k parameters last,1240.4,15.00,0.00
+before,1,probe file,46753.2,29.00,5.00
+before,1,probe directory,54042.2,29.00,4.00
+after,1,Hyper -> Request,263.5,0.00,0.00
+after,1,Depot install + read,110.9,2.00,0.00
+after,1,Router::detect (public API),430.6,1.00,0.00
+after,1,Handler::handle terminal,389.0,1.00,0.00
+after,1,any,1113.1,11.00,0.00
+after,1,exact,1142.7,11.00,0.00
+after,1,64 sites last,1181.2,11.00,0.00
+after,1,two predicates,1282.5,14.00,0.00
+after,1,condition fallback,1489.5,16.00,0.00
+after,1,four hoops,1395.6,15.00,0.00
+after,1,10k any,1007.8,11.00,0.00
+after,1,10k any last,1003.0,11.00,0.00
+after,1,10k any 90% first,956.5,11.00,0.00
+after,1,10k exact,1033.0,11.00,0.00
+after,1,10k exact last,1056.5,11.00,0.00
+after,1,10k exact 90% first,1046.0,11.00,0.00
+after,1,10k conditional,1161.5,14.00,0.00
+after,1,10k condition fallback,1299.8,16.00,0.00
+after,1,10k conditional last,1051.2,12.00,0.00
+after,1,10k conditional 90% first,1232.0,13.80,0.00
+after,1,legacy subtree,1411.0,17.00,0.00
+after,1,native subtree,1365.7,17.00,0.00
+after,1,descendants,1355.2,17.00,0.00
+after,1,optional segment,1331.3,17.00,0.00
+after,1,one segment,1316.1,15.00,0.00
+after,1,numeric,1334.2,16.00,0.00
+after,1,mixed,1532.8,18.00,0.00
+after,1,regex,1343.2,17.00,0.00
+after,1,decoded separator,1990.5,29.00,4.00
+after,1,decoded subtree,2392.4,33.00,9.00
+after,1,decoded mixed tail,2846.2,39.00,6.00
+after,1,10k parameters last,1286.8,15.00,0.00
+after,1,probe file,46972.2,29.00,4.00
+after,1,probe directory,46195.5,29.00,4.00
+before,2,Hyper -> Request,261.0,0.00,0.00
+before,2,Depot install + read,101.6,2.00,0.00
+before,2,Router::detect (public API),462.7,1.00,0.00
+before,2,Handler::handle terminal,518.9,1.00,0.00
+before,2,any,1186.2,11.00,0.00
+before,2,exact,1239.2,11.00,0.00
+before,2,64 sites last,1262.9,11.00,0.00
+before,2,two predicates,1434.6,14.00,0.00
+before,2,condition fallback,1552.4,16.00,0.00
+before,2,four hoops,1398.4,15.00,0.00
+before,2,10k any,952.2,11.00,0.00
+before,2,10k any last,1008.5,11.00,0.00
+before,2,10k any 90% first,1014.0,11.00,0.00
+before,2,10k exact,1122.5,11.00,0.00
+before,2,10k exact last,1026.8,11.00,0.00
+before,2,10k exact 90% first,1036.8,11.00,0.00
+before,2,10k conditional,1242.5,14.00,0.00
+before,2,10k condition fallback,1401.5,16.00,0.00
+before,2,10k conditional last,1109.5,12.00,0.00
+before,2,10k conditional 90% first,1229.0,13.80,0.00
+before,2,legacy subtree,1440.4,17.00,0.00
+before,2,native subtree,1413.0,17.00,0.00
+before,2,descendants,1431.6,17.00,0.00
+before,2,optional segment,1515.2,17.00,0.00
+before,2,one segment,1305.9,15.00,0.00
+before,2,numeric,1360.9,16.00,0.00
+before,2,mixed,1681.9,18.00,0.00
+before,2,regex,1531.8,17.00,0.00
+before,2,decoded separator,2167.4,29.00,4.00
+before,2,decoded subtree,2533.7,33.00,8.00
+before,2,decoded mixed tail,2936.2,39.02,6.01
+before,2,10k parameters last,1233.6,15.00,0.00
+before,2,probe file,46279.2,29.00,5.00
+before,2,probe directory,43515.8,29.00,4.00
+after,2,Hyper -> Request,256.5,0.00,0.00
+after,2,Depot install + read,101.0,2.00,0.00
+after,2,Router::detect (public API),504.4,1.00,0.00
+after,2,Handler::handle terminal,582.6,1.00,0.00
+after,2,any,1210.3,11.00,0.00
+after,2,exact,1240.5,11.00,0.00
+after,2,64 sites last,1230.8,11.00,0.00
+after,2,two predicates,1416.5,14.00,0.00
+after,2,condition fallback,1550.7,16.00,0.00
+after,2,four hoops,1448.9,15.00,0.00
+after,2,10k any,1009.2,11.00,0.00
+after,2,10k any last,1010.0,11.00,0.00
+after,2,10k any 90% first,1015.5,11.00,0.00
+after,2,10k exact,1029.2,11.00,0.00
+after,2,10k exact last,1030.0,11.00,0.00
+after,2,10k exact 90% first,1044.8,11.00,0.00
+after,2,10k conditional,1244.8,14.00,0.00
+after,2,10k condition fallback,1311.8,16.00,0.00
+after,2,10k conditional last,1058.2,12.00,0.00
+after,2,10k conditional 90% first,1227.5,13.80,0.00
+after,2,legacy subtree,1339.0,17.00,0.00
+after,2,native subtree,1378.8,17.00,0.00
+after,2,descendants,1361.3,17.00,0.00
+after,2,optional segment,1332.3,17.00,0.00
+after,2,one segment,1220.2,15.00,0.00
+after,2,numeric,1317.9,16.00,0.00
+after,2,mixed,1527.4,18.00,0.00
+after,2,regex,1425.1,17.00,0.00
+after,2,decoded separator,2048.0,29.00,4.00
+after,2,decoded subtree,2409.7,33.00,9.00
+after,2,decoded mixed tail,2874.3,39.00,6.00
+after,2,10k parameters last,1277.2,15.00,0.00
+after,2,probe file,48076.8,29.00,4.00
+after,2,probe directory,46689.0,29.00,4.00
+before,3,Hyper -> Request,248.8,0.00,0.00
+before,3,Depot install + read,111.2,2.00,0.00
+before,3,Router::detect (public API),472.6,1.00,0.00
+before,3,Handler::handle terminal,525.6,1.00,0.00
+before,3,any,1246.6,11.00,0.00
+before,3,exact,1188.1,11.00,0.00
+before,3,64 sites last,1188.7,11.00,0.00
+before,3,two predicates,1426.3,14.00,0.00
+before,3,condition fallback,1556.2,16.00,0.00
+before,3,four hoops,1394.0,15.00,0.00
+before,3,10k any,1010.8,11.00,0.00
+before,3,10k any last,1003.0,11.00,0.00
+before,3,10k any 90% first,1015.8,11.00,0.00
+before,3,10k exact,1376.5,11.00,0.00
+before,3,10k exact last,1015.8,11.00,0.00
+before,3,10k exact 90% first,972.8,11.00,0.00
+before,3,10k conditional,1162.2,14.00,0.00
+before,3,10k condition fallback,1316.0,16.00,0.00
+before,3,10k conditional last,1039.0,12.00,0.00
+before,3,10k conditional 90% first,1154.5,13.80,0.00
+before,3,legacy subtree,1375.9,17.00,0.00
+before,3,native subtree,1325.6,17.00,0.00
+before,3,descendants,1360.0,17.00,0.00
+before,3,optional segment,1310.8,17.00,0.00
+before,3,one segment,1253.9,15.00,0.00
+before,3,numeric,1347.0,16.00,0.00
+before,3,mixed,1584.5,18.00,0.00
+before,3,regex,1409.2,17.00,0.00
+before,3,decoded separator,1987.0,29.00,4.00
+before,3,decoded subtree,2529.8,33.00,8.00
+before,3,decoded mixed tail,2898.7,39.00,6.00
+before,3,10k parameters last,1257.8,15.00,0.00
+before,3,probe file,48995.0,29.00,5.00
+before,3,probe directory,43275.2,29.00,4.00
+after,3,Hyper -> Request,249.9,0.00,0.00
+after,3,Depot install + read,98.4,2.00,0.00
+after,3,Router::detect (public API),451.4,1.00,0.00
+after,3,Handler::handle terminal,513.5,1.00,0.00
+after,3,any,1204.1,11.00,0.00
+after,3,exact,1223.4,11.00,0.00
+after,3,64 sites last,1195.8,11.00,0.00
+after,3,two predicates,1450.5,14.00,0.00
+after,3,condition fallback,1535.4,16.00,0.00
+after,3,four hoops,1495.2,15.00,0.00
+after,3,10k any,1020.2,11.00,0.00
+after,3,10k any last,1002.0,11.00,0.00
+after,3,10k any 90% first,1027.5,11.00,0.00
+after,3,10k exact,1040.0,11.00,0.00
+after,3,10k exact last,1031.2,11.00,0.00
+after,3,10k exact 90% first,1042.0,11.00,0.00
+after,3,10k conditional,1253.5,14.00,0.00
+after,3,10k condition fallback,1387.0,16.00,0.00
+after,3,10k conditional last,1121.2,12.00,0.00
+after,3,10k conditional 90% first,1226.8,13.80,0.00
+after,3,legacy subtree,1361.8,17.00,0.00
+after,3,native subtree,1433.3,17.00,0.00
+after,3,descendants,1409.7,17.00,0.00
+after,3,optional segment,1330.1,17.00,0.00
+after,3,one segment,1244.3,15.00,0.00
+after,3,numeric,1329.4,16.00,0.00
+after,3,mixed,1588.9,18.00,0.00
+after,3,regex,1434.0,17.00,0.00
+after,3,decoded separator,2090.6,29.00,4.00
+after,3,decoded subtree,2570.5,33.00,9.00
+after,3,decoded mixed tail,3147.6,39.00,6.00
+after,3,10k parameters last,1247.5,15.00,0.00
+after,3,probe file,53982.5,29.00,4.00
+after,3,probe directory,57237.0,29.00,4.00
+before,4,Hyper -> Request,239.7,0.00,0.00
+before,4,Depot install + read,97.0,2.00,0.00
+before,4,Router::detect (public API),509.5,1.00,0.00
+before,4,Handler::handle terminal,559.2,1.00,0.00
+before,4,any,1233.7,11.00,0.00
+before,4,exact,1230.8,11.00,0.00
+before,4,64 sites last,1246.3,11.00,0.00
+before,4,two predicates,1452.1,14.00,0.00
+before,4,condition fallback,1535.9,16.00,0.00
+before,4,four hoops,1439.3,15.00,0.00
+before,4,10k any,1010.8,11.00,0.00
+before,4,10k any last,982.2,11.00,0.00
+before,4,10k any 90% first,985.0,11.00,0.00
+before,4,10k exact,1067.0,11.00,0.00
+before,4,10k exact last,1049.0,11.00,0.00
+before,4,10k exact 90% first,1054.8,11.00,0.00
+before,4,10k conditional,1238.2,14.00,0.00
+before,4,10k condition fallback,1378.8,16.00,0.00
+before,4,10k conditional last,1117.0,12.00,0.00
+before,4,10k conditional 90% first,1233.0,13.80,0.00
+before,4,legacy subtree,1376.7,17.00,0.00
+before,4,native subtree,1485.5,17.00,0.00
+before,4,descendants,1319.8,17.00,0.00
+before,4,optional segment,1371.0,17.00,0.00
+before,4,one segment,1287.3,15.00,0.00
+before,4,numeric,1295.3,16.00,0.00
+before,4,mixed,1555.4,18.00,0.00
+before,4,regex,1405.5,17.00,0.00
+before,4,decoded separator,2097.1,29.00,4.00
+before,4,decoded subtree,2581.7,33.00,8.00
+before,4,decoded mixed tail,2929.6,39.02,6.01
+before,4,10k parameters last,1235.2,15.00,0.00
+before,4,probe file,44409.2,29.00,5.00
+before,4,probe directory,49138.5,29.00,4.00
+after,4,Hyper -> Request,255.4,0.00,0.00
+after,4,Depot install + read,102.6,2.00,0.00
+after,4,Router::detect (public API),456.0,1.00,0.00
+after,4,Handler::handle terminal,601.6,1.00,0.00
+after,4,any,1254.8,11.00,0.00
+after,4,exact,1211.3,11.00,0.00
+after,4,64 sites last,1218.5,11.00,0.00
+after,4,two predicates,1439.6,14.00,0.00
+after,4,condition fallback,1573.5,16.00,0.00
+after,4,four hoops,1454.5,15.00,0.00
+after,4,10k any,1014.8,11.00,0.00
+after,4,10k any last,979.2,11.00,0.00
+after,4,10k any 90% first,968.5,11.00,0.00
+after,4,10k exact,1034.0,11.00,0.00
+after,4,10k exact last,1026.0,11.00,0.00
+after,4,10k exact 90% first,1045.5,11.00,0.00
+after,4,10k conditional,1160.5,14.00,0.00
+after,4,10k condition fallback,1291.8,16.00,0.00
+after,4,10k conditional last,1070.8,12.00,0.00
+after,4,10k conditional 90% first,1184.2,13.80,0.00
+after,4,legacy subtree,1362.7,17.00,0.00
+after,4,native subtree,1374.9,17.00,0.00
+after,4,descendants,1352.0,17.00,0.00
+after,4,optional segment,1348.5,17.00,0.00
+after,4,one segment,1284.5,15.00,0.00
+after,4,numeric,1330.8,16.00,0.00
+after,4,mixed,1622.2,18.00,0.00
+after,4,regex,1384.0,17.00,0.00
+after,4,decoded separator,2050.8,29.00,4.00
+after,4,decoded subtree,2504.0,33.00,9.00
+after,4,decoded mixed tail,2904.9,39.00,6.00
+after,4,10k parameters last,1199.8,15.00,0.00
+after,4,probe file,65260.8,29.01,4.00
+after,4,probe directory,45558.8,29.00,4.00
+before,5,Hyper -> Request,256.1,0.00,0.00
+before,5,Depot install + read,101.7,2.00,0.00
+before,5,Router::detect (public API),453.7,1.00,0.00
+before,5,Handler::handle terminal,495.8,1.00,0.00
+before,5,any,1210.0,11.00,0.00
+before,5,exact,1225.7,11.00,0.00
+before,5,64 sites last,1220.6,11.00,0.00
+before,5,two predicates,1362.6,14.00,0.00
+before,5,condition fallback,1521.6,16.00,0.00
+before,5,four hoops,1398.0,15.00,0.00
+before,5,10k any,1030.2,11.00,0.00
+before,5,10k any last,965.0,11.00,0.00
+before,5,10k any 90% first,970.8,11.00,0.00
+before,5,10k exact,988.0,11.00,0.00
+before,5,10k exact last,989.2,11.00,0.00
+before,5,10k exact 90% first,1007.5,11.00,0.00
+before,5,10k conditional,1228.0,14.00,0.00
+before,5,10k condition fallback,1381.2,16.00,0.00
+before,5,10k conditional last,1108.2,12.00,0.00
+before,5,10k conditional 90% first,1229.2,13.80,0.00
+before,5,legacy subtree,1360.8,17.00,0.00
+before,5,native subtree,1358.3,17.00,0.00
+before,5,descendants,1328.8,17.00,0.00
+before,5,optional segment,1313.8,17.00,0.00
+before,5,one segment,1214.0,15.00,0.00
+before,5,numeric,1309.3,16.00,0.00
+before,5,mixed,1522.0,18.00,0.00
+before,5,regex,1407.6,17.00,0.00
+before,5,decoded separator,2141.9,29.00,4.00
+before,5,decoded subtree,2379.1,33.00,8.00
+before,5,decoded mixed tail,2912.1,39.00,6.00
+before,5,10k parameters last,1251.2,15.00,0.00
+before,5,probe file,47208.2,29.00,5.00
+before,5,probe directory,45249.2,29.00,4.00
+after,5,Hyper -> Request,263.1,0.00,0.00
+after,5,Depot install + read,99.4,2.00,0.00
+after,5,Router::detect (public API),453.2,1.00,0.00
+after,5,Handler::handle terminal,626.1,1.00,0.00
+after,5,any,1295.2,11.00,0.00
+after,5,exact,1189.1,11.00,0.00
+after,5,64 sites last,1208.7,11.00,0.00
+after,5,two predicates,1409.6,14.00,0.00
+after,5,condition fallback,1538.3,16.00,0.00
+after,5,four hoops,1462.9,15.00,0.00
+after,5,10k any,1007.5,11.00,0.00
+after,5,10k any last,1008.0,11.00,0.00
+after,5,10k any 90% first,1013.8,11.00,0.00
+after,5,10k exact,1028.8,11.00,0.00
+after,5,10k exact last,1029.0,11.00,0.00
+after,5,10k exact 90% first,982.5,11.00,0.00
+after,5,10k conditional,1167.8,14.00,0.00
+after,5,10k condition fallback,1384.2,16.00,0.00
+after,5,10k conditional last,1112.5,12.00,0.00
+after,5,10k conditional 90% first,1222.2,13.80,0.00
+after,5,legacy subtree,1389.0,17.00,0.00
+after,5,native subtree,1318.8,17.00,0.00
+after,5,descendants,1344.0,17.00,0.00
+after,5,optional segment,1357.6,17.00,0.00
+after,5,one segment,1285.3,15.00,0.00
+after,5,numeric,1357.2,16.00,0.00
+after,5,mixed,1597.3,18.00,0.00
+after,5,regex,1410.2,17.00,0.00
+after,5,decoded separator,1982.0,29.00,4.00
+after,5,decoded subtree,2477.9,33.00,9.00
+after,5,decoded mixed tail,2844.1,39.00,6.00
+after,5,10k parameters last,1214.3,15.00,0.00
+after,5,probe file,46179.8,29.00,4.00
+after,5,probe directory,43796.5,29.00,4.00
+before,6,Hyper -> Request,259.3,0.00,0.00
+before,6,Depot install + read,101.8,2.00,0.00
+before,6,Router::detect (public API),503.5,1.00,0.00
+before,6,Handler::handle terminal,529.6,1.00,0.00
+before,6,any,1167.2,11.00,0.00
+before,6,exact,1252.5,11.00,0.00
+before,6,64 sites last,1168.3,11.00,0.00
+before,6,two predicates,1395.0,14.00,0.00
+before,6,condition fallback,1480.8,16.00,0.00
+before,6,four hoops,1371.8,15.00,0.00
+before,6,10k any,1038.8,11.00,0.00
+before,6,10k any last,1010.8,11.00,0.00
+before,6,10k any 90% first,979.0,11.00,0.00
+before,6,10k exact,975.2,11.00,0.00
+before,6,10k exact last,956.5,11.00,0.00
+before,6,10k exact 90% first,985.2,11.00,0.00
+before,6,10k conditional,1173.0,14.00,0.00
+before,6,10k condition fallback,1281.2,16.00,0.00
+before,6,10k conditional last,1052.5,12.00,0.00
+before,6,10k conditional 90% first,1218.5,13.80,0.00
+before,6,legacy subtree,1357.0,17.00,0.00
+before,6,native subtree,1393.1,17.00,0.00
+before,6,descendants,1398.0,17.00,0.00
+before,6,optional segment,1327.5,17.00,0.00
+before,6,one segment,1281.0,15.00,0.00
+before,6,numeric,1385.8,16.00,0.00
+before,6,mixed,1550.1,18.00,0.00
+before,6,regex,1407.8,17.00,0.00
+before,6,decoded separator,2015.8,29.00,4.00
+before,6,decoded subtree,2436.0,33.00,8.00
+before,6,decoded mixed tail,2898.8,39.00,6.00
+before,6,10k parameters last,1232.6,15.00,0.00
+before,6,probe file,49791.5,29.01,5.00
+before,6,probe directory,50801.2,29.00,4.00
+after,6,Hyper -> Request,271.2,0.00,0.00
+after,6,Depot install + read,97.6,2.00,0.00
+after,6,Router::detect (public API),440.8,1.00,0.00
+after,6,Handler::handle terminal,562.1,1.00,0.00
+after,6,any,1200.0,11.00,0.00
+after,6,exact,1217.2,11.00,0.00
+after,6,64 sites last,1168.4,11.00,0.00
+after,6,two predicates,1378.8,14.00,0.00
+after,6,condition fallback,1546.1,16.00,0.00
+after,6,four hoops,1491.0,15.00,0.00
+after,6,10k any,959.5,11.00,0.00
+after,6,10k any last,957.5,11.00,0.00
+after,6,10k any 90% first,1017.5,11.00,0.00
+after,6,10k exact,1047.0,11.00,0.00
+after,6,10k exact last,1037.5,11.00,0.00
+after,6,10k exact 90% first,1044.0,11.00,0.00
+after,6,10k conditional,1178.2,14.00,0.00
+after,6,10k condition fallback,1293.0,16.00,0.00
+after,6,10k conditional last,1056.2,12.00,0.00
+after,6,10k conditional 90% first,1232.5,13.80,0.00
+after,6,legacy subtree,1360.2,17.00,0.00
+after,6,native subtree,1330.7,17.00,0.00
+after,6,descendants,1324.5,17.00,0.00
+after,6,optional segment,1365.2,17.00,0.00
+after,6,one segment,1302.6,15.00,0.00
+after,6,numeric,1395.0,16.00,0.00
+after,6,mixed,1568.5,18.00,0.00
+after,6,regex,1365.8,17.00,0.00
+after,6,decoded separator,1961.5,29.00,4.00
+after,6,decoded subtree,2548.5,33.00,9.00
+after,6,decoded mixed tail,2846.5,39.00,6.00
+after,6,10k parameters last,1213.0,15.00,0.00
+after,6,probe file,51225.2,29.00,4.00
+after,6,probe directory,43764.2,29.00,4.00
+before,7,Hyper -> Request,238.8,0.00,0.00
+before,7,Depot install + read,102.0,2.00,0.00
+before,7,Router::detect (public API),472.3,1.00,0.00
+before,7,Handler::handle terminal,546.6,1.00,0.00
+before,7,any,1194.7,11.00,0.00
+before,7,exact,1230.0,11.00,0.00
+before,7,64 sites last,1197.7,11.00,0.00
+before,7,two predicates,1435.7,14.00,0.00
+before,7,condition fallback,2390.1,16.00,0.00
+before,7,four hoops,1452.1,15.00,0.00
+before,7,10k any,1017.2,11.00,0.00
+before,7,10k any last,1015.2,11.00,0.00
+before,7,10k any 90% first,1031.8,11.00,0.00
+before,7,10k exact,1034.8,11.00,0.00
+before,7,10k exact last,977.2,11.00,0.00
+before,7,10k exact 90% first,995.8,11.00,0.00
+before,7,10k conditional,1185.0,14.00,0.00
+before,7,10k condition fallback,1301.8,16.00,0.00
+before,7,10k conditional last,1108.5,12.00,0.00
+before,7,10k conditional 90% first,1226.8,13.80,0.00
+before,7,legacy subtree,1350.2,17.00,0.00
+before,7,native subtree,1366.0,17.00,0.00
+before,7,descendants,1324.2,17.00,0.00
+before,7,optional segment,1344.7,17.00,0.00
+before,7,one segment,1219.3,15.00,0.00
+before,7,numeric,1308.1,16.00,0.00
+before,7,mixed,1544.6,18.00,0.00
+before,7,regex,1407.2,17.00,0.00
+before,7,decoded separator,2006.1,29.00,4.00
+before,7,decoded subtree,2372.3,33.00,8.00
+before,7,decoded mixed tail,2803.4,39.00,6.00
+before,7,10k parameters last,1263.0,15.00,0.00
+before,7,probe file,42356.5,29.00,5.00
+before,7,probe directory,39518.8,29.00,4.00
+after,7,Hyper -> Request,243.4,0.00,0.00
+after,7,Depot install + read,97.3,2.00,0.00
+after,7,Router::detect (public API),494.1,1.00,0.00
+after,7,Handler::handle terminal,533.9,1.00,0.00
+after,7,any,1228.3,11.00,0.00
+after,7,exact,1149.8,11.00,0.00
+after,7,64 sites last,1146.7,11.00,0.00
+after,7,two predicates,1356.9,14.00,0.00
+after,7,condition fallback,1467.9,16.00,0.00
+after,7,four hoops,1449.3,15.00,0.00
+after,7,10k any,1027.2,11.00,0.00
+after,7,10k any last,1015.0,11.00,0.00
+after,7,10k any 90% first,1023.5,11.00,0.00
+after,7,10k exact,1035.0,11.00,0.00
+after,7,10k exact last,1039.8,11.00,0.00
+after,7,10k exact 90% first,997.2,11.00,0.00
+after,7,10k conditional,1180.5,14.00,0.00
+after,7,10k condition fallback,1373.8,16.00,0.00
+after,7,10k conditional last,1115.5,12.00,0.00
+after,7,10k conditional 90% first,1239.5,13.80,0.00
+after,7,legacy subtree,1413.3,17.00,0.00
+after,7,native subtree,1398.0,17.00,0.00
+after,7,descendants,1350.5,17.00,0.00
+after,7,optional segment,1411.0,17.00,0.00
+after,7,one segment,1243.5,15.00,0.00
+after,7,numeric,1375.6,16.00,0.00
+after,7,mixed,1647.0,18.00,0.00
+after,7,regex,1444.3,17.00,0.00
+after,7,decoded separator,2174.7,29.00,4.00
+after,7,decoded subtree,2578.6,33.00,9.00
+after,7,decoded mixed tail,2892.0,39.00,6.00
+after,7,10k parameters last,1205.2,15.00,0.00
+after,7,probe file,50989.5,29.00,4.00
+after,7,probe directory,45481.0,29.00,4.00
+before,8,Hyper -> Request,257.7,0.00,0.00
+before,8,Depot install + read,102.3,2.00,0.00
+before,8,Router::detect (public API),475.5,1.00,0.00
+before,8,Handler::handle terminal,529.8,1.00,0.00
+before,8,any,1188.8,11.00,0.00
+before,8,exact,1200.2,11.00,0.00
+before,8,64 sites last,1206.8,11.00,0.00
+before,8,two predicates,1342.6,14.00,0.00
+before,8,condition fallback,1562.6,16.00,0.00
+before,8,four hoops,1468.0,15.00,0.00
+before,8,10k any,1006.5,11.00,0.00
+before,8,10k any last,1014.2,11.00,0.00
+before,8,10k any 90% first,960.5,11.00,0.00
+before,8,10k exact,1063.2,11.00,0.00
+before,8,10k exact last,1061.8,11.00,0.00
+before,8,10k exact 90% first,1046.5,11.00,0.00
+before,8,10k conditional,1164.0,14.00,0.00
+before,8,10k condition fallback,1331.8,16.00,0.00
+before,8,10k conditional last,1096.5,12.00,0.00
+before,8,10k conditional 90% first,1152.2,13.80,0.00
+before,8,legacy subtree,1365.8,17.00,0.00
+before,8,native subtree,1335.1,17.00,0.00
+before,8,descendants,1288.2,17.00,0.00
+before,8,optional segment,1342.8,17.00,0.00
+before,8,one segment,1239.0,15.00,0.00
+before,8,numeric,1357.5,16.00,0.00
+before,8,mixed,1573.0,18.00,0.00
+before,8,regex,1428.2,17.00,0.00
+before,8,decoded separator,2031.8,29.00,4.00
+before,8,decoded subtree,2432.2,33.00,8.00
+before,8,decoded mixed tail,2916.8,39.00,6.00
+before,8,10k parameters last,1251.9,15.00,0.00
+before,8,probe file,42799.0,29.00,5.00
+before,8,probe directory,41044.5,29.00,4.00
+after,8,Hyper -> Request,259.7,0.00,0.00
+after,8,Depot install + read,97.5,2.00,0.00
+after,8,Router::detect (public API),462.9,1.00,0.00
+after,8,Handler::handle terminal,483.6,1.00,0.00
+after,8,any,1162.3,11.00,0.00
+after,8,exact,1228.5,11.00,0.00
+after,8,64 sites last,1204.8,11.00,0.00
+after,8,two predicates,1433.3,14.00,0.00
+after,8,condition fallback,1544.7,16.00,0.00
+after,8,four hoops,1417.6,15.00,0.00
+after,8,10k any,1038.0,11.00,0.00
+after,8,10k any last,1020.2,11.00,0.00
+after,8,10k any 90% first,1023.5,11.00,0.00
+after,8,10k exact,979.8,11.00,0.00
+after,8,10k exact last,974.5,11.00,0.00
+after,8,10k exact 90% first,991.0,11.00,0.00
+after,8,10k conditional,1168.8,14.00,0.00
+after,8,10k condition fallback,1361.8,16.00,0.00
+after,8,10k conditional last,1086.0,12.00,0.00
+after,8,10k conditional 90% first,1223.2,13.80,0.00
+after,8,legacy subtree,1396.9,17.00,0.00
+after,8,native subtree,1356.3,17.00,0.00
+after,8,descendants,1378.4,17.00,0.00
+after,8,optional segment,1312.2,17.00,0.00
+after,8,one segment,1243.4,15.00,0.00
+after,8,numeric,1343.2,16.00,0.00
+after,8,mixed,1582.8,18.00,0.00
+after,8,regex,1372.1,17.00,0.00
+after,8,decoded separator,2011.2,29.00,4.00
+after,8,decoded subtree,2478.2,33.00,9.00
+after,8,decoded mixed tail,2830.8,39.02,6.01
+after,8,10k parameters last,1237.0,15.00,0.00
+after,8,probe file,46092.2,29.00,4.00
+after,8,probe directory,44826.0,29.00,4.00
+before,9,Hyper -> Request,289.3,0.00,0.00
+before,9,Depot install + read,133.1,2.00,0.00
+before,9,Router::detect (public API),479.0,1.00,0.00
+before,9,Handler::handle terminal,596.5,1.00,0.00
+before,9,any,1293.8,11.00,0.00
+before,9,exact,1356.8,11.00,0.00
+before,9,64 sites last,1349.1,11.00,0.00
+before,9,two predicates,1566.5,14.00,0.00
+before,9,condition fallback,1681.9,16.00,0.00
+before,9,four hoops,1591.9,15.00,0.00
+before,9,10k any,1071.2,11.00,0.00
+before,9,10k any last,1095.5,11.00,0.00
+before,9,10k any 90% first,1037.5,11.00,0.00
+before,9,10k exact,1117.8,11.00,0.00
+before,9,10k exact last,1109.5,11.00,0.00
+before,9,10k exact 90% first,1146.5,11.00,0.00
+before,9,10k conditional,1259.0,14.00,0.00
+before,9,10k condition fallback,1370.0,16.00,0.00
+before,9,10k conditional last,1401.8,12.00,0.00
+before,9,10k conditional 90% first,1298.8,13.80,0.00
+before,9,legacy subtree,1483.0,17.00,0.00
+before,9,native subtree,1387.9,17.00,0.00
+before,9,descendants,1396.4,17.00,0.00
+before,9,optional segment,1403.9,17.00,0.00
+before,9,one segment,1328.5,15.00,0.00
+before,9,numeric,1409.9,16.00,0.00
+before,9,mixed,1667.7,18.00,0.00
+before,9,regex,1469.8,17.00,0.00
+before,9,decoded separator,2098.1,29.00,4.00
+before,9,decoded subtree,2640.0,33.00,8.00
+before,9,decoded mixed tail,2982.9,39.00,6.00
+before,9,10k parameters last,1271.7,15.00,0.00
+before,9,probe file,49467.5,29.00,5.00
+before,9,probe directory,48236.0,29.00,4.00
+after,9,Hyper -> Request,268.9,0.00,0.00
+after,9,Depot install + read,97.3,2.00,0.00
+after,9,Router::detect (public API),442.1,1.00,0.00
+after,9,Handler::handle terminal,515.7,1.00,0.00
+after,9,any,1244.8,11.00,0.00
+after,9,exact,1190.7,11.00,0.00
+after,9,64 sites last,1270.5,11.00,0.00
+after,9,two predicates,1444.3,14.00,0.00
+after,9,condition fallback,1512.2,16.00,0.00
+after,9,four hoops,1391.4,15.00,0.00
+after,9,10k any,963.5,11.00,0.00
+after,9,10k any last,955.5,11.00,0.00
+after,9,10k any 90% first,1053.5,11.00,0.00
+after,9,10k exact,1045.8,11.00,0.00
+after,9,10k exact last,1046.5,11.00,0.00
+after,9,10k exact 90% first,1013.2,11.00,0.00
+after,9,10k conditional,1172.2,14.00,0.00
+after,9,10k condition fallback,1301.0,16.00,0.00
+after,9,10k conditional last,1044.0,12.00,0.00
+after,9,10k conditional 90% first,1207.5,13.80,0.00
+after,9,legacy subtree,1407.9,17.00,0.00
+after,9,native subtree,1372.5,17.00,0.00
+after,9,descendants,1394.5,17.00,0.00
+after,9,optional segment,1411.0,17.00,0.00
+after,9,one segment,1215.1,15.00,0.00
+after,9,numeric,1272.4,16.00,0.00
+after,9,mixed,1569.1,18.00,0.00
+after,9,regex,1426.6,17.00,0.00
+after,9,decoded separator,2019.0,29.00,4.00
+after,9,decoded subtree,2544.9,33.00,9.00
+after,9,decoded mixed tail,2795.7,39.00,6.00
+after,9,10k parameters last,1244.2,15.00,0.00
+after,9,probe file,45734.2,29.00,4.00
+after,9,probe directory,42512.5,29.00,4.00
+before,10,Hyper -> Request,272.3,0.00,0.00
+before,10,Depot install + read,98.1,2.00,0.00
+before,10,Router::detect (public API),458.5,1.00,0.00
+before,10,Handler::handle terminal,499.8,1.00,0.00
+before,10,any,1174.2,11.00,0.00
+before,10,exact,1229.0,11.00,0.00
+before,10,64 sites last,1224.0,11.00,0.00
+before,10,two predicates,1455.3,14.00,0.00
+before,10,condition fallback,1460.5,16.00,0.00
+before,10,four hoops,1369.7,15.00,0.00
+before,10,10k any,997.2,11.00,0.00
+before,10,10k any last,945.8,11.00,0.00
+before,10,10k any 90% first,992.2,11.00,0.00
+before,10,10k exact,1015.5,11.00,0.00
+before,10,10k exact last,1014.0,11.00,0.00
+before,10,10k exact 90% first,1023.8,11.00,0.00
+before,10,10k conditional,1243.8,14.00,0.00
+before,10,10k condition fallback,1357.8,16.00,0.00
+before,10,10k conditional last,1053.2,12.00,0.00
+before,10,10k conditional 90% first,1143.2,13.80,0.00
+before,10,legacy subtree,1362.4,17.00,0.00
+before,10,native subtree,1345.3,17.00,0.00
+before,10,descendants,1307.8,17.00,0.00
+before,10,optional segment,1308.7,17.00,0.00
+before,10,one segment,1217.4,15.00,0.00
+before,10,numeric,1353.1,16.00,0.00
+before,10,mixed,1521.6,18.00,0.00
+before,10,regex,1357.8,17.00,0.00
+before,10,decoded separator,1970.3,29.00,4.00
+before,10,decoded subtree,2459.3,33.00,8.00
+before,10,decoded mixed tail,2940.3,39.00,6.00
+before,10,10k parameters last,1230.8,15.00,0.00
+before,10,probe file,46438.2,29.00,5.00
+before,10,probe directory,57946.2,29.00,4.00
+after,10,Hyper -> Request,264.3,0.00,0.00
+after,10,Depot install + read,103.6,2.00,0.00
+after,10,Router::detect (public API),502.2,1.00,0.00
+after,10,Handler::handle terminal,517.9,1.00,0.00
+after,10,any,1173.3,11.00,0.00
+after,10,exact,1187.4,11.00,0.00
+after,10,64 sites last,1203.7,11.00,0.00
+after,10,two predicates,1389.7,14.00,0.00
+after,10,condition fallback,1544.2,16.00,0.00
+after,10,four hoops,1496.5,15.00,0.00
+after,10,10k any,1034.0,11.00,0.00
+after,10,10k any last,1017.5,11.00,0.00
+after,10,10k any 90% first,1031.8,11.00,0.00
+after,10,10k exact,984.0,11.00,0.00
+after,10,10k exact last,985.8,11.00,0.00
+after,10,10k exact 90% first,1054.5,11.00,0.00
+after,10,10k conditional,1176.8,14.00,0.00
+after,10,10k condition fallback,1311.5,16.00,0.00
+after,10,10k conditional last,1126.5,12.00,0.00
+after,10,10k conditional 90% first,1180.2,13.80,0.00
+after,10,legacy subtree,1356.7,17.00,0.00
+after,10,native subtree,1324.6,17.00,0.00
+after,10,descendants,1412.5,17.00,0.00
+after,10,optional segment,1313.7,17.00,0.00
+after,10,one segment,1272.1,15.00,0.00
+after,10,numeric,1387.8,16.00,0.00
+after,10,mixed,1591.5,18.00,0.00
+after,10,regex,1437.5,17.00,0.00
+after,10,decoded separator,2062.8,29.00,4.00
+after,10,decoded subtree,2532.7,33.00,9.00
+after,10,decoded mixed tail,2878.3,39.02,6.01
+after,10,10k parameters last,1269.8,15.00,0.00
+after,10,probe file,46335.2,29.00,4.00
+after,10,probe directory,46096.2,29.00,4.00

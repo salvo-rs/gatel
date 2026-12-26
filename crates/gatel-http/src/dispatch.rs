@@ -539,6 +539,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn canonical_wildcard_preserves_decoded_segments_and_encodes_each_once() {
+        let dispatcher = dispatcher(vec![site(
+            "*",
+            vec![route("files", "/files/{**rest}", MethodMatch::Any, vec![])],
+        )]);
+        let uri = "/files%2F%252F/a%20b/%E7%8C%AB/";
+        let mut req = request("local", "GET", uri);
+        assert!(dispatcher.canonical_route(&mut req, None, "local").await.is_ok());
+        assert_eq!(req.uri().path(), uri);
+        assert_eq!(
+            req.params().tail_segments().unwrap().collect::<Vec<_>>(),
+            ["%2F", "a b", "猫", ""]
+        );
+        assert_eq!(
+            req.params().tail_raw_segments().unwrap().collect::<Vec<_>>(),
+            ["%252F", "a%20b", "%E7%8C%AB", ""]
+        );
+    }
+
+    #[tokio::test]
     async fn unavailable_probe_never_falls_through_to_an_unconditional_route() {
         let budget = gatel_plugin_runtime::blocking::Budget::new(Default::default()).unwrap();
         let mut guarded = route(

@@ -1150,7 +1150,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 [[package]]
 name = "salvo-serde-util"
 version = "2.0.0-rc.3"
-source = "git+https://github.com/salvo-rs/salvo.git?rev=11d69a115d804bb9299ddc661facaffac133fccc#11d69a115d804bb9299ddc661facaffac133fccc"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=d7420f7e3b52e82ff9da3f73f1edab45aa43ec28#d7420f7e3b52e82ff9da3f73f1edab45aa43ec28"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1161,7 +1161,7 @@ dependencies = [
 [[package]]
 name = "salvo_core"
 version = "2.0.0-rc.3"
-source = "git+https://github.com/salvo-rs/salvo.git?rev=11d69a115d804bb9299ddc661facaffac133fccc#11d69a115d804bb9299ddc661facaffac133fccc"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=d7420f7e3b52e82ff9da3f73f1edab45aa43ec28#d7420f7e3b52e82ff9da3f73f1edab45aa43ec28"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1194,7 +1194,7 @@ dependencies = [
 [[package]]
 name = "salvo_macros"
 version = "2.0.0-rc.3"
-source = "git+https://github.com/salvo-rs/salvo.git?rev=11d69a115d804bb9299ddc661facaffac133fccc#11d69a115d804bb9299ddc661facaffac133fccc"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=d7420f7e3b52e82ff9da3f73f1edab45aa43ec28#d7420f7e3b52e82ff9da3f73f1edab45aa43ec28"
 dependencies = [
  "proc-macro2",
  "quote",

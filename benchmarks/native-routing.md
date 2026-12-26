@@ -1,5 +1,7 @@
 # Salvo 原生路由基准
 
+[Salvo #2111 升级复测](salvo-2111.md) 包含解码通配符、大路由表和反向代理的升级前后对比。
+
 2026-12-26，Windows 11，Intel Core Ultra 9 285H，16 个逻辑处理器，Rust 1.100.0。
 改造前使用 Gatel `4128390` 和 Salvo `7cc0d254`，改造后使用这两个版本加本地修改。
 测量时 Gatel 和 Salvo 源码目录同级。所有进程内测量使用 release 优化配置。

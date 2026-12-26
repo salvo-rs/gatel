@@ -288,6 +288,18 @@ async fn main() {
         ("mixed", "/api/{name}.css", "/api/app.css", "/api/app.js"),
         ("regex", "/api/{slug|[a-z]+}", "/api/abc", "/api/42"),
         ("decoded separator", "/api/{id}", "/api%2F42", "/api%2Fx/y"),
+        (
+            "decoded subtree",
+            "/files/{**rest}",
+            "/files%2F%252F/a%20b/%E7%8C%AB/",
+            "/filesx",
+        ),
+        (
+            "decoded mixed tail",
+            "/api/first{id}world{**rest}",
+            "/api%2Ffirst%2520worldreport",
+            "/api%2Fother",
+        ),
     ] {
         let text = format!(
             r#"global {{ http ":8080" }}
