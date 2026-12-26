@@ -239,7 +239,7 @@ async fn failed_cleanup_only_quarantines_the_unverified_slot() {
     assert!(matches!(request.await, Err(Error::Cleanup)));
     assert!(!pool.is_closed());
     assert_eq!(pool.available_permits(), 1);
-    let mut healthy = Box::pin(next.execute(work(true).0));
+    let mut healthy = std::pin::pin!(next.execute(work(true).0));
     poll_pending(healthy.as_mut());
     assert_eq!(pool.available_permits(), 0);
 }
