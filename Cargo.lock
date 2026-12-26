@@ -754,7 +754,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -893,38 +893,12 @@ version = "0.2.0"
 dependencies = [
  "async-compression",
  "bcrypt",
- "bytes",
- "clap",
- "clap_complete",
- "clap_mangen",
- "gatel-bundle-std",
- "gatel-cgi",
- "gatel-decode",
- "gatel-fastcgi",
- "gatel-http",
- "gatel-kdl",
- "gatel-maintenance",
+ "gatel-cli",
+ "gatel-engine",
  "gatel-model",
- "gatel-observe",
- "gatel-password",
- "gatel-plan",
- "gatel-scgi",
- "gatel-state",
- "gatel-tls",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
  "nix 0.32.0",
- "notify",
- "rcgen",
  "serde_json",
- "subtle",
  "tokio",
- "tracing",
- "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]
@@ -940,11 +914,11 @@ dependencies = [
  "gatel-observe",
  "gatel-password",
  "gatel-plan",
+ "gatel-plugin-runtime",
  "http",
  "http-body",
  "http-body-util",
  "httpdate",
- "hyper",
  "pin-project-lite",
  "salvo_core",
  "tokio",
@@ -993,6 +967,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "gatel-cli"
+version = "0.2.0"
+dependencies = [
+ "async-compression",
+ "bcrypt",
+ "clap",
+ "clap_complete",
+ "clap_mangen",
+ "gatel-control",
+ "gatel-engine",
+ "gatel-kdl",
+ "gatel-model",
+ "gatel-password",
+ "gatel-plan",
+ "gatel-plugin-runtime",
+ "gatel-tls",
+ "gatel-wal",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "gatel-compile"
+version = "0.2.0"
+dependencies = [
+ "gatel-kdl",
+ "gatel-model",
+ "gatel-plugin-api",
+]
+
+[[package]]
+name = "gatel-control"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "gatel-engine",
+ "gatel-kdl",
+ "gatel-model",
+ "gatel-observe",
+ "gatel-plan",
+ "gatel-wal",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "notify",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "gatel-decode"
 version = "0.2.0"
 dependencies = [
@@ -1008,6 +1039,31 @@ dependencies = [
  "salvo_core",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "gatel-engine"
+version = "0.2.0"
+dependencies = [
+ "bcrypt",
+ "gatel-bundle-std",
+ "gatel-cgi",
+ "gatel-decode",
+ "gatel-fastcgi",
+ "gatel-http",
+ "gatel-kdl",
+ "gatel-maintenance",
+ "gatel-model",
+ "gatel-observe",
+ "gatel-plan",
+ "gatel-plugin-runtime",
+ "gatel-scgi",
+ "gatel-state",
+ "gatel-tls",
+ "gatel-wal",
+ "rcgen",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1038,6 +1094,7 @@ dependencies = [
  "gatel-model",
  "gatel-observe",
  "gatel-plan",
+ "gatel-plugin-runtime",
  "gatel-scgi",
  "gatel-state",
  "gatel-tls",
@@ -1052,6 +1109,7 @@ dependencies = [
  "salvo_core",
  "serde_json",
  "socket2",
+ "stats_alloc",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -1092,6 +1150,7 @@ name = "gatel-model"
 version = "0.2.0"
 dependencies = [
  "blake3",
+ "zeroize",
 ]
 
 [[package]]
@@ -1114,13 +1173,11 @@ dependencies = [
 name = "gatel-plan"
 version = "0.2.0"
 dependencies = [
+ "gatel-compile",
  "gatel-kdl",
- "gatel-macros",
  "gatel-model",
  "gatel-observe",
- "gatel-plugin-api",
  "gatel-plugin-runtime",
- "salvo_core",
  "tokio",
 ]
 
@@ -1140,6 +1197,7 @@ dependencies = [
  "gatel-plugin-api",
  "salvo_core",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -1168,6 +1226,7 @@ dependencies = [
  "gatel-model",
  "gatel-observe",
  "gatel-plan",
+ "gatel-plugin-runtime",
  "gatel-tls",
  "http",
  "http-body-util",
@@ -1195,6 +1254,16 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
+name = "gatel-wal"
+version = "0.2.0"
+dependencies = [
+ "gatel-kdl",
+ "gatel-model",
+ "gatel-plan",
 ]
 
 [[package]]
@@ -1319,9 +1388,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -2475,7 +2544,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2509,9 +2578,8 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "salvo-serde-util"
-version = "2.0.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5769304f3792d8a0251514cbe193152b19c0df4df6c159d3dc063551ee033fd"
+version = "2.0.0-rc.3"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=7cc0d2546e18323f4af031d8d592625b7a7542ff#7cc0d2546e18323f4af031d8d592625b7a7542ff"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2521,9 +2589,8 @@ dependencies = [
 
 [[package]]
 name = "salvo_core"
-version = "2.0.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c536745a6ec8a89e4caf3b3bdbb576b6f0b7025afcfc7875ae2f446f5ca982d"
+version = "2.0.0-rc.3"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=7cc0d2546e18323f4af031d8d592625b7a7542ff#7cc0d2546e18323f4af031d8d592625b7a7542ff"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2554,9 +2621,8 @@ dependencies = [
 
 [[package]]
 name = "salvo_macros"
-version = "2.0.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ab0946edadde6d3f085d716a0460b25efb9edbe770a7c061335676f24b59520"
+version = "2.0.0-rc.3"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=7cc0d2546e18323f4af031d8d592625b7a7542ff#7cc0d2546e18323f4af031d8d592625b7a7542ff"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2684,6 +2750,19 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
 ]
 
 [[package]]
@@ -2823,6 +2902,12 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "stats_alloc"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c0e04424e733e69714ca1bbb9204c1a57f09f5493439520f9f68c132ad25eec"
 
 [[package]]
 name = "strsim"
@@ -3173,6 +3258,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
 
 [[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3337,7 +3428,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3596,7 +3687,10 @@ dependencies = [
 name = "xtask"
 version = "0.2.0"
 dependencies = [
+ "proc-macro2",
  "serde_json",
+ "serde_yaml",
+ "syn 3.0.4",
 ]
 
 [[package]]

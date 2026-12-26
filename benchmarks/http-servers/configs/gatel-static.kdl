@@ -5,7 +5,6 @@
 // was asked to do less.
 global {
     http ":8080"
-    log level="error" format="json"
 }
 
 site "*" {

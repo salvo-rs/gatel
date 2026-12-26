@@ -53,7 +53,11 @@ fn grouped_fuzz_targets_cover_each_binary_once() {
 fn incomplete_or_unsupported_inventory_never_succeeds() {
     assert!(inventories(DOC_INVENTORY, WORKFLOW, &json!({})).is_err());
     assert!(ci_targets("jobs:\n  another:\n    target: [a, b]\n").is_err());
-    assert!(ci_targets(&WORKFLOW.replace("[a, b]", "\n          - a\n          - b")).is_err());
+    assert_eq!(
+        ci_targets(&WORKFLOW.replace("[a, b]", "\n          - a\n          - b")).unwrap(),
+        ci_targets(WORKFLOW).unwrap()
+    );
+    assert!(ci_targets(&WORKFLOW.replace("[a, b]", "[a, 7]")).is_err());
     assert!(quoted_inventory("CI fuzz targets: `a`, `a`", "CI fuzz targets:").is_err());
     assert!(quoted_inventory("CI fuzz targets: `a", "CI fuzz targets:").is_err());
     assert!(quoted_inventory("no inventory", "CI fuzz targets:").is_err());

@@ -31,8 +31,8 @@ attempt.
 |---|---|
 | `config_committed` | A generation was published. Carries the generation, `spec_hash` and `plan_hash`. |
 | `checkpoint_bootstrap` | Warns that startup uses a read-only checkpoint; subsequent reloads are not persisted. No configuration body or checkpoint path. |
-| `checkpoint_mode` | Explicit checkpoint-only run mode starts; warns that a crash before save can retain the previous checkpoint and no idempotent receipts are provided. |
-| `checkpoint_reload_failed` | A checkpoint-session watcher stops after a non-CAS submission error; the host must inspect before retrying. Does not imply the configuration was unapplied; no input body or storage path. |
+| `checkpoint_mode` | Explicit checkpoint-only run mode starts; the checkpoint precedes publication and a crash can leave a saved update without a receipt. |
+| `checkpoint_reload_failed` | The watcher retains the live configuration and retries on the next observation after a pre-replacement storage failure. An indeterminate save stops the watcher for reconciliation. |
 | `config_rejected` | The configuration is invalid. The previous generation still serves. |
 | `prepare_failed` | Valid but unbuildable — a port in use, a certificate that will not load. No generation was consumed. |
 | `candidate_stale` | A source moved while this candidate compiled. Something newer will report for itself. |

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use gatel_macros::FromNode;
 use gatel_model::{Code, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use http::header::HeaderValue;
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
@@ -100,7 +100,7 @@ impl Handler for ForceHttpsHandler {
     ) {
         // Whether this connection is secure is decided by the listener, not by
         // a header a client can write.
-        let Some(context) = gatel_plan::RequestContext::get(depot) else {
+        let Some(context) = gatel_plugin_runtime::RequestContext::get(depot) else {
             crate::generated(depot);
             response.status_code(StatusCode::INTERNAL_SERVER_ERROR);
             ctrl.skip_rest();
@@ -168,7 +168,7 @@ mod tests {
             .build(BuildContext {
                 log_sinks: None,
                 secrets: Default::default(),
-                blocking: gatel_plan::blocking::Executor::process_default(),
+                blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
                 root: std::path::Path::new("."),
                 state: None,
                 telemetry: crate::testing::telemetry(),
@@ -190,7 +190,7 @@ mod tests {
 
     async fn answer(handler: &dyn Handler, mut request: Request, tls: bool) -> Response {
         let mut depot = Depot::new();
-        gatel_plan::RequestContext::new(None, tls).install(&mut depot);
+        gatel_plugin_runtime::RequestContext::new(None, tls).install(&mut depot);
         let mut response = Response::new();
         handler
             .handle(
@@ -305,6 +305,9 @@ mod tests {
 
     #[test]
     fn it_is_a_guard_so_it_runs_before_anything_reads_a_body() {
-        assert_eq!(ForceHttps.meta().role, gatel_plan::Role::Middleware(Phase::Guard));
+        assert_eq!(
+            ForceHttps.meta().role,
+            gatel_plugin_runtime::Role::Middleware(Phase::Guard)
+        );
     }
 }

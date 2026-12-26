@@ -6,10 +6,30 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import route_table
 import run as bench
 
 
 class HarnessTests(unittest.TestCase):
+    def test_large_table_falls_through_to_the_same_file(self):
+        for count in [1, 31, 32, 10_000]:
+            with self.subTest(count=count):
+                text = route_table.configuration(count)
+                paths = [line.split('"')[1] for line in text.splitlines() if line.strip().startswith("route ")]
+                self.assertEqual(len(paths), count)
+                self.assertEqual(len(set(paths)), count)
+                self.assertEqual(paths[-1], "/*")
+                self.assertTrue(all(path.startswith("/unused/") for path in paths[:-1]))
+                self.assertEqual(text.count('file-server root="/srv/www"'), 1)
+
+    def test_mixed_table_matches_the_benchmark_host_and_keeps_the_file_fallback(self):
+        text = route_table.configuration(10_000, mixed=True)
+        self.assertIn('site "gatel-static" {', text)
+        self.assertEqual(text.count('route "'), 10_000)
+        self.assertEqual(text.count('match header='), 1)
+        self.assertIn('route "/unused/00002" { match header="x-canary=1";', text)
+        self.assertIn('route "/*" { file-server root="/srv/www"; }', text)
+
     def test_report_without_gatel_does_not_invent_a_baseline_ratio(self):
         args = argparse.Namespace(rounds=1, duration=2, warmup=0, threads=2, connections=8)
         row = SimpleNamespace(scenario="static-64k", target="nginx", requests_per_sec=100,

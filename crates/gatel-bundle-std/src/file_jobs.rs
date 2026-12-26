@@ -1,30 +1,20 @@
-//! Bound direct filesystem submissions independently of the runtime pool.
-//! A cancelled HTTP task cannot release a worker's reservation early.
+//! Use the host's blocking budget across all sites and generations.
 use std::io;
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
+use gatel_plugin_runtime::blocking::{Error, Executor};
 
-static JOBS: Semaphore = Semaphore::const_new(64);
-
-pub(crate) async fn run<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
-    submit(&JOBS, job).await
-}
-
-async fn submit<T: Send + 'static>(
-    jobs: &'static Semaphore,
+pub(crate) async fn run<T: Send + 'static>(
+    executor: &Executor,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
-    let permit = tokio::time::timeout(Duration::from_millis(100), jobs.acquire())
+    executor
+        .run_file(Duration::from_millis(100), job)
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "file worker capacity exhausted"))?
-        .map_err(io::Error::other)?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        job()
-    })
-    .await
-    .map_err(io::Error::other)
+        .map_err(|error| match error {
+            Error::Saturated => io::Error::new(io::ErrorKind::WouldBlock, error),
+            _ => io::Error::other(error),
+        })
 }
 
 #[cfg(test)]
@@ -32,25 +22,45 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn aborted_caller_cannot_reuse_a_running_workers_slot() {
-        static ONE: Semaphore = Semaphore::const_new(1);
+        use gatel_plugin_runtime::blocking::{Budget, Limits};
+        let owner = Budget::with_file_jobs(
+            Limits {
+                jobs: 1,
+                ..Limits::default()
+            },
+            1,
+        )
+        .unwrap();
+        let one = owner.executor();
+        let worker = one.clone();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
-        let task = tokio::spawn(submit(&ONE, move || {
-            started.send(()).unwrap();
-            let _ = wait.recv_timeout(Duration::from_secs(5));
-        }));
+        let task = tokio::spawn(async move {
+            run(&worker, move || {
+                started.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            })
+            .await
+        });
         ready.await.unwrap();
         task.abort();
         let _ = task.await;
         assert_eq!(
-            submit(&ONE, || ()).await.unwrap_err().kind(),
+            run(&one, || ()).await.unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        // Neither a different host nor a CPU-bound job is starved.
+        let other = Budget::with_file_jobs(Limits::default(), 1).unwrap();
+        run(&other.executor(), || ()).await.unwrap();
+        one.run(0, || ()).await.unwrap();
         release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), ONE.acquire())
-            .await
-            .unwrap()
-            .unwrap()
-            .forget();
+        run(&one, || ()).await.unwrap();
+        assert_eq!(one.snapshot().jobs, 0);
+        owner.close();
+        assert!(matches!(
+            one.run_file(Duration::from_secs(1), || ()).await,
+            Err(Error::Closed)
+        ));
+        run(&other.executor(), || ()).await.unwrap();
     }
 }

@@ -45,7 +45,7 @@ impl<R> GenerationStore<R> {
     /// Includes semantically rejected intent and empty-source tombstones, not
     /// just the configuration serving traffic. Configuration may contain secrets;
     /// expose this only to authorized readers, never as a public status payload.
-    /// Trees are copied after releasing the store lock. This is not persistence.
+    /// The snapshot shares immutable source trees with the store.
     pub fn observed_snapshot(&self) -> (Version, Snapshot) {
         let (version, sources) = {
             let state = self.read();
@@ -58,15 +58,15 @@ impl<R> GenerationStore<R> {
         };
         let mut snapshot = Snapshot::new();
         for source in sources {
-            snapshot.insert((*source).clone());
+            snapshot.insert_shared(source);
         }
         (version, snapshot)
     }
 }
 
 impl<R: crate::publication::PublishRuntime> GenerationStore<R> {
-    /// Replace one authorized frontend's complete contribution, preserving all
-    /// other latest intents (including rejected ones). Callers assign its revision
+    /// Replace one authorized frontend's complete contribution, preserving other
+    /// accepted contributions and keeping rejected revisions in the write fence. Callers assign its revision
     /// and complete content fingerprint. Empty nodes remove contributions without
     /// forgetting the source. Authorization and payload bounds belong to the host.
     /// The ordinary transaction rechecks Version after composition; this is not a
@@ -81,12 +81,8 @@ impl<R: crate::publication::PublishRuntime> GenerationStore<R> {
     where
         P: FnOnce(Preparation<'_, R>) -> Result<R, String>,
     {
-        let (actual, mut snapshot) = self.observed_snapshot();
-        if &actual != expected {
-            return Err(Conflict { actual });
-        }
-        snapshot.insert(source);
-        self.attempt_if(expected, &snapshot, registry, prepare)
+        let update = Snapshot::new().with(source);
+        self.attempt_if(expected, super::Submission::Sources(&update), registry, prepare)
     }
 }
 
@@ -144,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn source_updates_preserve_rejected_intent_until_that_source_is_corrected() {
+    fn source_updates_isolate_rejections_without_forgetting_their_revisions() {
         let store = store();
         let registry = registry();
         store.attempt(&snapshot(1, "first", 8080), &registry, prepare_ok);
@@ -165,21 +161,41 @@ mod tests {
         );
         assert!(matches!(
             store.attempt_source_if(&failed, file, &registry, prepare_ok),
-            Ok(Outcome::Rejected(_))
+            Ok(Outcome::Reloaded { .. })
         ));
-        assert!(std::sync::Arc::ptr_eq(&serving, &store.current().unwrap()));
+        let updated = store.current().unwrap();
+        assert_ne!(serving.number, updated.number);
+        assert_eq!(
+            store.source_failure(&SourceId::admin()).unwrap().stage,
+            "normalize"
+        );
+        assert_eq!(store.status().last_failure.unwrap().stage, "normalize");
+        assert_eq!(updated.revs.get(&SourceId::admin()), None);
+        assert_eq!(updated.revs.get(&SourceId::file("main")), Some(SourceRev(2)));
         let (version, intent) = store.observed_snapshot();
         assert_eq!(intent.get(&SourceId::file("main")).unwrap().rev, SourceRev(2));
         assert_eq!(intent.get(&SourceId::admin()).unwrap().rev, SourceRev(1));
         assert!(matches!(
             store.attempt_source_if(&version, admin(2, false), &registry, prepare_ok),
-            Ok(Outcome::Reloaded { .. })
+            Ok(Outcome::NoOp { .. })
         ));
         let (version, intent) = store.observed_snapshot();
         assert_eq!(intent.revs(), version.revs);
         assert_eq!(intent.sources().count(), 2);
         assert!(intent.get(&SourceId::admin()).unwrap().nodes.is_empty());
-        assert_eq!(store.current().unwrap().revs, intent.revs());
+        assert_ne!(store.current().unwrap().revs, intent.revs());
+        assert!(store.source_failure(&SourceId::admin()).is_none());
+        assert!(store.status().last_failure.is_none());
+        let next = snapshot(3, "third", 8080);
+        assert!(matches!(
+            store.attempt_if(&version, crate::Submission::Sources(&next), &registry, prepare_ok),
+            Ok(Outcome::Reloaded { .. })
+        ));
+        assert_eq!(
+            store.current().unwrap().revs.get(&SourceId::admin()),
+            Some(SourceRev(2))
+        );
+        let version = store.status().version();
         // A retained empty source cannot be resurrected by an old observation.
         assert!(matches!(
             store.attempt_source_if(&version, admin(1, true), &registry, |_| panic!("old prepare")),

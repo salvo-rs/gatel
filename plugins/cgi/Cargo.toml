@@ -16,10 +16,10 @@ gatel-cgi-protocol.workspace = true
 gatel-cgi-http.workspace = true
 gatel-plugin-runtime.workspace = true
 futures-util.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["process", "signal"] }

@@ -10,7 +10,6 @@ use gatel_plan::{
     Bundle, Directive, DirectiveConfig, DirectiveMeta, Phase, Registry, Scopes, Spec, Terminal, compile,
     normalize,
 };
-use salvo_core::Handler;
 
 #[path = "support/source_permissions.rs"]
 mod source_permissions;
@@ -35,10 +34,6 @@ struct StubConfig(String);
 impl DirectiveConfig for StubConfig {
     fn hash_into(&self, hasher: &mut Hasher) {
         hasher.update_str(&self.0);
-    }
-
-    fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
-        Err("not built in compiler tests".into())
     }
 
     fn describe(&self) -> String {

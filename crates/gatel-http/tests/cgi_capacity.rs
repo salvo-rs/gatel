@@ -4,7 +4,8 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use gatel_cgi_http::{Backend, BackendConfig, BackendFactory, ExchangeError, Invocation, Running, Sink};
-use gatel_plan::{Bundle, DirectiveMeta, Outcome, Registry};
+use gatel_plan::{DirectiveMeta, Outcome, Registry};
+use gatel_plugin_runtime::Bundle;
 use tokio::sync::Semaphore;
 
 #[derive(Debug)]

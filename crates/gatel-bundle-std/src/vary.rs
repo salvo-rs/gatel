@@ -1,6 +1,8 @@
 //! Shared Vary parsing. Invalid dimensions fail closed as wildcard.
+#[cfg(any(test, feature = "core", feature = "files", feature = "compress"))]
+use http::HeaderValue;
 use http::header::VARY;
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName};
 
 pub(crate) fn names(headers: &HeaderMap) -> Vec<String> {
     let mut names = Vec::new();
@@ -20,6 +22,7 @@ pub(crate) fn names(headers: &HeaderMap) -> Vec<String> {
     names
 }
 
+#[cfg(any(test, feature = "core", feature = "files", feature = "compress"))]
 pub(crate) fn append(headers: &mut HeaderMap, name: &'static str) {
     let mut values = names(headers);
     if !values.iter().any(|v| v == "*" || v.eq_ignore_ascii_case(name)) {

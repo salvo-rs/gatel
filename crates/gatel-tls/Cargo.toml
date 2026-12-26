@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+zeroize.workspace = true
 gatel-model.workspace = true
 gatel-observe.workspace = true
 gatel-plan.workspace = true
@@ -18,7 +19,10 @@ rcgen.workspace = true
 serde_json.workspace = true
 rustls.workspace = true
 time.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time", "net"] }

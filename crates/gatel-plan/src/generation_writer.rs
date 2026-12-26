@@ -27,6 +27,8 @@ impl<R, P> std::fmt::Debug for SourceWriter<R, P> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceWriteError {
     Unavailable,
+    /// Failed before atomic replacement. No published state changed.
+    StorageFailure,
     /// Host persistence failed with an indeterminate result. Memory may already
     /// reflect this request; do not interpret this as a failed precondition or
     /// an unapplied write, and do not blindly retry. The plan-only writer never
@@ -38,6 +40,7 @@ pub enum SourceWriteError {
 impl std::fmt::Display for SourceWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::StorageFailure => f.write_str("checkpoint was not replaced"),
             Self::Unavailable => f.write_str("configuration writer is unavailable"),
             Self::PersistenceUnknown => {
                 f.write_str("configuration persistence outcome is unknown; memory may already be updated")
@@ -101,19 +104,30 @@ where
         content: Fingerprint,
         nodes: Vec<Node>,
     ) -> Result<Outcome, SourceWriteError> {
+        self.attempt_scoped_if(expected, super::WriteScope::Whole, content, nodes)
+    }
+
+    /// Rebase once onto the current version when only unrelated sources moved.
+    /// The transaction still fences all dependencies from admission to commit.
+    pub fn attempt_scoped_if(
+        &self,
+        expected: &Version,
+        scope: super::WriteScope,
+        content: Fingerprint,
+        nodes: Vec<Node>,
+    ) -> Result<Outcome, SourceWriteError> {
         let store = self.store.upgrade().ok_or(SourceWriteError::Unavailable)?;
         if store.is_sealed() {
             return Err(SourceWriteError::Unavailable);
         }
-        let (actual, mut intent) = store.observed_snapshot();
-        if &actual != expected {
+        let (actual, intent) = store.observed_snapshot();
+        if !expected.permits(&actual, &self.source, scope) {
             return Err(SourceWriteError::Conflict(Conflict { actual }));
         }
         let observed = SourceSnapshot::observe(self.source.clone(), content, nodes, intent.get(&self.source))
             .map_err(SourceWriteError::Observation)?;
-        intent.insert(observed);
         store
-            .attempt_if(expected, &intent, &self.registry, |preparation| {
+            .attempt_source_if(&actual, observed, &self.registry, |preparation| {
                 (self.prepare)(preparation)
             })
             .map_err(SourceWriteError::Conflict)
@@ -131,6 +145,46 @@ mod tests {
         let mut hash = Hasher::new();
         hash.update_str(text);
         (hash.finish(), gatel_kdl::lower(text, "writer-fixture").unwrap())
+    }
+
+    #[test]
+    fn narrower_preconditions_detect_sibling_files_and_never_cross_a_boot() {
+        use crate::WriteScope::*;
+        let file = SourceId::file("main");
+        let sibling = SourceId::file("extra");
+        let store = Arc::new(GenerationStore::with_allowed_sources([
+            file.clone(),
+            sibling.clone(),
+            SourceId::admin(),
+        ]));
+        let registry = Arc::new(registry());
+        store.attempt(&snapshot(1, "file", 8080), &registry, prepare_ok);
+        let writer = store
+            .source_writer(file.clone(), registry.clone(), prepare_ok)
+            .unwrap();
+        let admin = store
+            .source_writer(SourceId::admin(), registry.clone(), prepare_ok)
+            .unwrap();
+        let base = store.status().version();
+        let (hash, nodes) = input("");
+        let write = |w: &SourceWriter<_, _>, scope| w.attempt_scoped_if(&base, scope, hash, nodes.clone());
+        let other = store.source_writer(sibling, registry, prepare_ok).unwrap();
+        assert!(matches!(write(&other, Whole), Ok(Outcome::NoOp { .. })));
+        assert!(matches!(
+            write(&writer, Namespace),
+            Err(SourceWriteError::Conflict(_))
+        ));
+        let current = store.status().version();
+        assert!(base.permits(&current, &file, Source));
+        assert!(matches!(write(&admin, Namespace), Ok(Outcome::NoOp { .. })));
+        assert!(matches!(
+            write(&admin, Source),
+            Err(SourceWriteError::Conflict(_))
+        ));
+        let mut stale = current;
+        stale.boot_id = gatel_model::BootId::generate();
+        assert!(!stale.permits(&store.status().version(), &file, Source));
+        assert!(!stale.permits(&store.status().version(), &file, Namespace));
     }
 
     #[test]

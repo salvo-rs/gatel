@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use gatel_macros::FromNode;
 use gatel_model::{ByteSize, Code, Diagnostic, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use http::header::HeaderValue;
 use salvo_core::http::{Request, ResBody, Response};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
@@ -319,7 +319,12 @@ impl Handler for ErrorPagesHandler {
         }
         // The marker the gateway sets on its own refusals. Without it, this is
         // a backend's answer and not ours to rewrite.
-        if !self.all && !depot.get::<bool>("gatel.generated").copied().unwrap_or(false) {
+        if !self.all
+            && !matches!(
+                depot.get_typed::<gatel_plugin_runtime::ResponseOrigin>(),
+                Ok(gatel_plugin_runtime::ResponseOrigin::Gateway)
+            )
+        {
             return;
         }
         let Some(page) = self.pages.iter().find(|page| page.matcher.covers(status)) else {
@@ -402,7 +407,7 @@ mod tests {
             .build(BuildContext {
                 log_sinks: None,
                 secrets: Default::default(),
-                blocking: gatel_plan::blocking::Executor::process_default(),
+                blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
                 root: std::path::Path::new("."),
                 state: None,
                 telemetry: crate::testing::telemetry(),
@@ -431,7 +436,7 @@ mod tests {
     async fn answer(pages: Arc<dyn Handler>, status: u16, generated: bool) -> (Response, String) {
         let mut depot = Depot::new();
         if generated {
-            depot.insert("gatel.generated", true);
+            depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
         }
         let mut response = Response::new();
         let mut ctrl = FlowCtrl::new(vec![pages, Arc::new(Failing(status))]);
@@ -641,7 +646,7 @@ mod tests {
             .build(BuildContext {
                 log_sinks: None,
                 secrets: Default::default(),
-                blocking: gatel_plan::blocking::Executor::process_default(),
+                blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
                 root: std::path::Path::new("."),
                 state: None,
                 telemetry: crate::testing::telemetry(),
@@ -663,7 +668,7 @@ mod tests {
     fn it_runs_in_the_response_phase() {
         assert_eq!(
             ErrorPages.meta().role,
-            gatel_plan::Role::Middleware(Phase::Response)
+            gatel_plugin_runtime::Role::Middleware(Phase::Response)
         );
     }
 }

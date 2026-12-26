@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gatel_model::{Fingerprint, Hasher, ResourceId};
-use gatel_plan::{BackgroundTask, DirectiveInstance, Plan, SharedUpstreams, Terminal};
+use gatel_plan::{DirectiveInstance, Plan, Terminal};
+use gatel_plugin_runtime::{BackgroundTask, SharedUpstreams};
 use salvo_core::Handler;
 
 use crate::Resources;
 use crate::plugin_tasks::PluginTasks;
 
 pub(crate) struct PreparedPlugins {
-    pub secrets: Arc<gatel_plan::SecretDependencies>,
+    pub secrets: Arc<gatel_plugin_runtime::SecretDependencies>,
     handlers: BTreeMap<ResourceId, (Fingerprint, Arc<dyn Handler>)>,
     tasks: Vec<BackgroundTask>,
 }
@@ -49,20 +50,22 @@ impl PreparedPlugins {
                         }
                         continue;
                     }
-                    let scoped = gatel_plan::ScopedUpstreams::restrict(
+                    let scoped = gatel_plugin_runtime::ScopedUpstreams::restrict(
                         reachable.clone(),
                         directive.config.upstreams(),
                     );
-                    let cx = gatel_plan::BuildContext {
+                    let executor = gatel_plugin_runtime::executor(directive.config.as_ref())
+                        .ok_or_else(|| format!("missing executor for {}", directive.meta.name))?;
+                    let cx = gatel_plugin_runtime::BuildContext {
                         secrets: Arc::clone(&prepared.secrets),
                         blocking: resources.blocking.clone(),
                         root: resources.root,
-                        state: crate::prepare::resolve_state(directive, resources.state),
+                        state: crate::prepare::resolve_state(directive, resources.state, executor)?,
                         telemetry: resources.telemetry,
                         log_sinks: Some(sinks),
                         upstreams: &scoped,
                     };
-                    let bundle = directive.config.prepare(cx).map_err(|error| {
+                    let bundle = executor.prepare(cx).map_err(|error| {
                         format!(
                             "`{}` for `{}`: {error}",
                             directive.meta.name,

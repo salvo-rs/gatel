@@ -1,7 +1,6 @@
 // Reverse proxying to the shared origin.
 global {
     http ":8080"
-    log level="error" format="json"
 }
 
 site "*" {

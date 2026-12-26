@@ -8,42 +8,77 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "core")]
 pub mod access_log;
+#[cfg(feature = "auth")]
 pub mod basic_auth;
+#[cfg(feature = "core")]
 pub mod body_limit;
+#[cfg(feature = "cache")]
 pub mod cache;
+#[cfg(feature = "core")]
 pub mod cors;
+#[cfg(feature = "compress")]
 pub mod encode;
+#[cfg(feature = "compress")]
 mod encode_metadata;
+#[cfg(any(feature = "files", feature = "compress"))]
 mod encoding_accept;
+#[cfg(feature = "core")]
 pub mod error_pages;
+#[cfg(feature = "files")]
 mod file_body;
+#[cfg(feature = "files")]
 mod file_encoding;
+#[cfg(feature = "files")]
 mod file_jobs;
+#[cfg(feature = "files")]
 mod file_listing;
+#[cfg(feature = "files")]
 mod file_metadata;
+#[cfg(feature = "files")]
 mod file_path;
+#[cfg(feature = "files")]
 pub mod file_server;
+#[cfg(feature = "core")]
 pub mod force_https;
+#[cfg(feature = "auth")]
 pub mod forward_auth;
+#[cfg(feature = "core")]
 pub mod headers;
+#[cfg(feature = "core")]
 pub mod ip_filter;
+#[cfg(any(feature = "core", feature = "files"))]
 mod local_redirect;
+#[cfg(feature = "core")]
 pub mod observe;
+#[cfg(any(feature = "files", feature = "cache"))]
 mod preconditions;
+#[cfg(feature = "files")]
 pub mod ranges;
+#[cfg(feature = "ratelimit")]
 pub mod rate_limit;
+#[cfg(feature = "core")]
 pub mod redirect;
+#[cfg(feature = "core")]
 pub mod request_id;
+#[cfg(feature = "core")]
 pub mod respond;
+#[cfg(feature = "core")]
 pub mod rewrite;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "core", feature = "files", feature = "auth", feature = "ratelimit")
+))]
 pub(crate) mod testing;
+#[cfg(feature = "core")]
 pub mod timeout;
+#[cfg(feature = "core")]
 pub mod trailing_slash;
+#[cfg(any(feature = "core", feature = "files", feature = "compress", feature = "cache"))]
 mod vary;
 
-use gatel_plan::Bundle;
+use gatel_plugin_runtime::Bundle;
 
 /// Mark this response as one the gateway produced rather than one a backend
 /// answered with.
@@ -52,7 +87,7 @@ use gatel_plan::Bundle;
 /// refused this" from "the thing behind us said no". Every refusal in this
 /// crate sets it; forgetting to costs a custom error page, not correctness.
 pub fn generated(depot: &mut salvo_core::Depot) {
-    depot.insert("gatel.generated", true);
+    depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
 }
 
 /// The host the client asked for, port and all, or `None` if it did not say.
@@ -78,28 +113,35 @@ pub fn authority(request: &salvo_core::http::Request) -> Option<&str> {
 
 /// Every directive this crate provides.
 pub fn bundle() -> Bundle {
-    Bundle::new("std", "1")
+    let bundle = Bundle::new("std", "1");
+    #[cfg(feature = "core")]
+    let bundle = bundle
         .with(respond::Respond)
         .with(redirect::Redirect)
         .with(headers::Headers)
         .with(access_log::AccessLog)
         .with(request_id::RequestId)
         .with(ip_filter::IpFilter)
-        .with(rate_limit::RateLimit)
-        .with(cache::Cache)
-        .with(file_server::FileServerDirective)
-        .with(encode::Encode)
         .with(rewrite::Rewrite)
-        .with(basic_auth::BasicAuth)
         .with(cors::Cors)
         .with(error_pages::ErrorPages)
         .with(force_https::ForceHttps)
-        .with(forward_auth::ForwardAuth)
         .with(trailing_slash::TrailingSlash)
         .with(timeout::Timeout)
         .with(body_limit::BodyLimit)
         .with(observe::Metrics)
-        .with(observe::Health)
+        .with(observe::Health);
+    #[cfg(feature = "auth")]
+    let bundle = bundle.with(basic_auth::BasicAuth).with(forward_auth::ForwardAuth);
+    #[cfg(feature = "files")]
+    let bundle = bundle.with(file_server::FileServerDirective);
+    #[cfg(feature = "cache")]
+    let bundle = bundle.with(cache::Cache);
+    #[cfg(feature = "compress")]
+    let bundle = bundle.with(encode::Encode);
+    #[cfg(feature = "ratelimit")]
+    let bundle = bundle.with(rate_limit::RateLimit);
+    bundle
 }
 
 #[cfg(test)]
@@ -113,30 +155,51 @@ mod tests {
         let registry = Registry::builder().bundle(bundle()).build().unwrap();
         let names: Vec<&str> = registry.names().collect();
         assert_eq!(
-            names,
-            [
+            names.as_slice(),
+            &[
+                #[cfg(feature = "core")]
                 "access-log",
+                #[cfg(feature = "auth")]
                 "basic-auth",
+                #[cfg(feature = "core")]
                 "body-limit",
+                #[cfg(feature = "cache")]
                 "cache",
+                #[cfg(feature = "core")]
                 "cors",
+                #[cfg(feature = "compress")]
                 "encode",
+                #[cfg(feature = "core")]
                 "error-pages",
+                #[cfg(feature = "files")]
                 "file-server",
+                #[cfg(feature = "core")]
                 "force-https",
+                #[cfg(feature = "auth")]
                 "forward-auth",
+                #[cfg(feature = "core")]
                 "headers",
+                #[cfg(feature = "core")]
                 "health",
+                #[cfg(feature = "core")]
                 "ip-filter",
+                #[cfg(feature = "core")]
                 "metrics",
+                #[cfg(feature = "ratelimit")]
                 "rate-limit",
+                #[cfg(feature = "core")]
                 "redirect",
+                #[cfg(feature = "core")]
                 "request-id",
+                #[cfg(feature = "core")]
                 "respond",
+                #[cfg(feature = "core")]
                 "rewrite",
+                #[cfg(feature = "core")]
                 "timeout",
+                #[cfg(feature = "core")]
                 "trailing-slash"
-            ]
+            ] as &[&str]
         );
     }
 
@@ -148,8 +211,19 @@ mod tests {
             .filter(|name| registry.get(name).unwrap().meta().role == Role::Terminal)
             .collect();
         assert_eq!(
-            terminals,
-            ["file-server", "health", "metrics", "redirect", "respond"]
+            terminals.as_slice(),
+            &[
+                #[cfg(feature = "files")]
+                "file-server",
+                #[cfg(feature = "core")]
+                "health",
+                #[cfg(feature = "core")]
+                "metrics",
+                #[cfg(feature = "core")]
+                "redirect",
+                #[cfg(feature = "core")]
+                "respond"
+            ] as &[&str]
         );
     }
 
@@ -159,10 +233,17 @@ mod tests {
         let open: Vec<&str> = registry
             .names()
             .filter(|name| {
-                registry.get(name).unwrap().meta().failure_policy == gatel_plan::FailurePolicy::Open
+                registry.get(name).unwrap().meta().failure_policy == gatel_plugin_runtime::FailurePolicy::Open
             })
             .collect();
-        assert_eq!(open, ["access-log"]);
+        assert_eq!(
+            open.as_slice(),
+            if cfg!(feature = "core") {
+                &["access-log"][..]
+            } else {
+                &[]
+            }
+        );
     }
 
     #[test]

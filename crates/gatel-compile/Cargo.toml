@@ -1,0 +1,15 @@
+[package]
+name = "gatel-compile"
+description = "Gatel configuration compiler from snapshots to immutable plans"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gatel-plugin-api.workspace = true
+gatel-model.workspace = true
+
+[dev-dependencies]
+gatel-kdl.workspace = true

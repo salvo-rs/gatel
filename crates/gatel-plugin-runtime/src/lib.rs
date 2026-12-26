@@ -8,11 +8,15 @@ pub use gatel_plugin_api::{DirectiveMeta, Effect, FailurePolicy, Phase, Role, Sc
 use salvo_core::Handler;
 pub mod blocking;
 mod body_error;
+mod secret_provider;
 pub mod secrets;
+pub use secrets::SecretDependencies;
 pub mod subrequest;
 pub mod task;
 pub use body_error::{BodyTooLarge, RequestBodyLimit};
-pub use subrequest::{Answer, Ask, SharedUpstreams, UpstreamHandle};
+mod schema;
+pub use schema::executor;
+pub use subrequest::*;
 pub use task::{BackgroundTask, Shutdown, ShutdownSignal};
 
 /// A bulk-file response requests an optional host output-queue bound.
@@ -42,8 +46,19 @@ pub struct RequestMatch {
 pub struct RequestContext {
     pub client_ip: Option<std::net::IpAddr>,
     pub tls: bool,
-    pub matched: Option<RequestMatch>,
+    /// Prepared once for the Salvo route and shared by requests.
+    pub matched: Option<Arc<RequestMatch>>,
 }
+
+/// Source of the final response, used by error pages and request logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseOrigin {
+    Gateway,
+    Upstream { attempts: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
 
 // The public SDK exposes only shared references to an installed context.
 struct InstalledRequest(RequestContext);
@@ -84,7 +99,26 @@ pub struct DirectiveState {
     /// they meant. Raising a window does; renaming an unrelated route does not.
     pub compatibility: Fingerprint,
     /// Builds a fresh instance when the existing one cannot be reused.
-    pub create: Box<dyn Fn() -> Arc<dyn Any + Send + Sync> + Send + Sync>,
+    create: Box<dyn Fn() -> Arc<dyn Any + Send + Sync> + Send + Sync>,
+    value_type: std::any::TypeId,
+}
+impl DirectiveState {
+    pub fn new<T: Any + Send + Sync>(
+        compatibility: Fingerprint,
+        create: impl Fn() -> Arc<T> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            compatibility,
+            create: Box::new(move || create()),
+            value_type: std::any::TypeId::of::<T>(),
+        }
+    }
+    pub fn value_type(&self) -> std::any::TypeId {
+        self.value_type
+    }
+    pub fn create(&self) -> Arc<dyn Any + Send + Sync> {
+        (self.create)()
+    }
 }
 
 impl std::fmt::Debug for DirectiveState {
@@ -203,7 +237,13 @@ pub trait DirectiveConfig: Any + Send + Sync + 'static {
         Ok(Vec::new())
     }
 
-    /// What this directive needs to keep between requests, if anything.
+    /// Pure compatibility identity for plan construction. Stateful plugins
+    /// must return the same fingerprint as their runtime state factory.
+    fn state_compatibility(&self) -> Option<Fingerprint> {
+        None
+    }
+
+    /// Runtime-only factory. Called during prepare, never by schema decoding.
     fn state(&self) -> Option<DirectiveState> {
         None
     }

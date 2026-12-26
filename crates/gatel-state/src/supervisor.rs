@@ -412,7 +412,8 @@ mod tests {
     use std::time::Duration;
 
     use gatel_model::{Hasher as ModelHasher, Snapshot, SourceId, SourceRev, SourceSnapshot};
-    use gatel_plan::{Bundle, Directive, DirectiveConfig, DirectiveMeta, Plan, Registry, compile, normalize};
+    use gatel_plan::{DirectiveMeta, Plan, Registry, compile, normalize};
+    use gatel_plugin_runtime::{Bundle, Directive, DirectiveConfig};
     use salvo_core::Handler;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -429,7 +430,7 @@ mod tests {
             hasher.update_str("respond");
         }
 
-        fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+        fn build(&self, _cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
             Err("not built in tests".into())
         }
 

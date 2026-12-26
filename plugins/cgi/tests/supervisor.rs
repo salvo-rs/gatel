@@ -223,8 +223,8 @@ async fn compatible_generations_share_cleaning_permits_but_not_retirement() {
 }
 
 #[tokio::test]
-async fn failed_cleanup_poisoning_is_shared_but_unactivated_drop_is_not() {
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+async fn failed_cleanup_only_quarantines_the_unverified_slot() {
+    let pool = Arc::new(tokio::sync::Semaphore::new(2));
     let (_, discarded) = supervisor::channel_with_capacity::<Work>(1, pool.clone()).unwrap();
     drop(discarded);
     assert!(!pool.is_closed());
@@ -237,12 +237,15 @@ async fn failed_cleanup_poisoning_is_shared_but_unactivated_drop_is_not() {
     poll_pending(request.as_mut());
     assert!(owner.run(shutdown).await.is_err());
     assert!(matches!(request.await, Err(Error::Cleanup)));
-    assert!(pool.is_closed());
-    assert!(matches!(next.execute(work(true).0).await, Err(Error::Closed)));
+    assert!(!pool.is_closed());
+    assert_eq!(pool.available_permits(), 1);
+    let mut healthy = Box::pin(next.execute(work(true).0));
+    poll_pending(healthy.as_mut());
+    assert_eq!(pool.available_permits(), 0);
 }
 
 #[tokio::test]
-async fn forced_owner_abort_poisoning_precedes_shared_permit_release() {
+async fn forced_owner_abort_keeps_the_unverified_slot_charged() {
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let (old, owner) = supervisor::channel_with_capacity::<Work>(1, pool.clone()).unwrap();
     let (next, _next_owner) = supervisor::channel_with_capacity::<Work>(1, pool.clone()).unwrap();
@@ -255,7 +258,7 @@ async fn forced_owner_abort_poisoning_precedes_shared_permit_release() {
     poll_pending(owner.as_mut());
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     drop(owner);
-    assert!(pool.is_closed());
+    assert!(!pool.is_closed());
     assert!(matches!(request.await, Err(Error::Closed)));
-    assert!(matches!(next.execute(work(true).0).await, Err(Error::Closed)));
+    assert!(matches!(next.execute(work(true).0).await, Err(Error::Busy)));
 }

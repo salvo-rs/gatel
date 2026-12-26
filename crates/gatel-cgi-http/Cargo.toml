@@ -18,7 +18,7 @@ http-body-util.workspace = true
 futures-util.workspace = true
 bytes.workspace = true
 tokio-util.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

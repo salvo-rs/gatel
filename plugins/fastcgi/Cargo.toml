@@ -10,7 +10,7 @@ license.workspace = true
 gatel-cgi-http.workspace = true
 gatel-plugin-runtime.workspace = true
 gatel-cgi-protocol.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

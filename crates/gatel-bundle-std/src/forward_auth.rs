@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use gatel_macros::FromNode;
 use gatel_model::{Code, Diagnostics, FromNode as _, Hasher, Node, ResourceId, ResourceKind};
-use gatel_plan::{
+use gatel_plugin_runtime::{
     Answer, Ask, BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes, UpstreamHandle,
 };
 use salvo_core::http::{HeaderMap, Request, Response, StatusCode};
@@ -129,7 +129,7 @@ impl Directive for ForwardAuth {
         // than a round trip to another service, so they get to refuse first.
         static META: DirectiveMeta = DirectiveMeta::middleware("forward-auth", Phase::Guard, Scopes::BOTH)
             .with_order(50)
-            .with_effects(&[gatel_plan::Effect::CallUpstream]);
+            .with_effects(&[gatel_plugin_runtime::Effect::CallUpstream]);
         &META
     }
 
@@ -168,7 +168,7 @@ struct ForwardAuthHandler {
 
 impl ForwardAuthHandler {
     /// What the authoriser is told about the request it is deciding.
-    fn question(&self, request: &Request, context: &gatel_plan::RequestContext) -> Ask {
+    fn question(&self, request: &Request, context: &gatel_plugin_runtime::RequestContext) -> Ask {
         let mut headers = HeaderMap::new();
         for name in &self.forward {
             for value in request.headers().get_all(name.as_str()) {
@@ -211,6 +211,8 @@ impl ForwardAuthHandler {
         }
 
         Ask {
+            body: Vec::new(),
+            timeout: None,
             method: salvo_core::http::Method::GET,
             path: self.path.clone(),
             headers,
@@ -248,7 +250,7 @@ impl Handler for ForwardAuthHandler {
         response: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let Some(context) = gatel_plan::RequestContext::get(depot) else {
+        let Some(context) = gatel_plugin_runtime::RequestContext::get(depot) else {
             crate::generated(depot);
             response.status_code(StatusCode::INTERNAL_SERVER_ERROR);
             ctrl.skip_rest();
@@ -301,7 +303,7 @@ impl Handler for ForwardAuthHandler {
 #[cfg(test)]
 mod tests {
     use gatel_model::{Origin, Value};
-    use gatel_plan::{HeaderMap, NoUpstreams, StatusCode as PlanStatus};
+    use gatel_plugin_runtime::{HeaderMap, NoUpstreams, StatusCode as PlanStatus};
 
     use super::*;
 
@@ -398,7 +400,7 @@ mod tests {
             "x-secret",
             salvo_core::http::HeaderValue::from_static("not yours"),
         );
-        let context = gatel_plan::RequestContext::new(None, true);
+        let context = gatel_plugin_runtime::RequestContext::new(None, true);
 
         let ask = handler.question(&request, &context);
         assert_eq!(ask.path, "/verify");
@@ -421,14 +423,15 @@ mod tests {
             "x-forwarded-for",
             salvo_core::http::HeaderValue::from_static("10.0.0.9"),
         );
-        let context = gatel_plan::RequestContext::new(Some(std::net::IpAddr::from([203, 0, 113, 7])), false);
+        let context =
+            gatel_plugin_runtime::RequestContext::new(Some(std::net::IpAddr::from([203, 0, 113, 7])), false);
 
         let ask = handler.question(&request, &context);
         assert_eq!(ask.headers["x-forwarded-for"], "203.0.113.7");
         assert_eq!(ask.headers["x-forwarded-proto"], "http");
         let mut handler = handler;
         handler.forward.push("x-forwarded-for".to_owned());
-        let unknown = gatel_plan::RequestContext::new(None, false);
+        let unknown = gatel_plugin_runtime::RequestContext::new(None, false);
         assert!(
             !handler
                 .question(&request, &unknown)

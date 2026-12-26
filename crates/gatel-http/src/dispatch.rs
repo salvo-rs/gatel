@@ -1,10 +1,12 @@
 //! Routing and the middleware chain.
 //!
-//! Routing decisions belong to Gatel, not to Salvo's router: the ordering rules
-//! are part of the configuration contract, they are decided once at compile
-//! time, and `gatel explain` must be able to print the same table the request
-//! path walks. Salvo supplies `Request`, `Response`, `Handler` and `FlowCtrl`;
-//! this module supplies the route table.
+//! Gatel defines priority at compile time. Salvo runs the corresponding
+//! Router tree, including middleware and terminals. The linear resolver is
+//! also the reference for spellings whose segment boundaries differ.
+
+mod router;
+use gatel_plugin_runtime::RequestMatch;
+use router::Target;
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -18,7 +20,7 @@ use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 /// One route, with its chain already built into handlers.
 pub struct PreparedRoute {
     pub id: ResourceId,
-    pub execution: gatel_plan::ExecutionIdentity,
+    pub execution: gatel_plugin_runtime::ExecutionIdentity,
     pub path: PathMatch,
     pub methods: MethodMatch,
     pub matchers: Vec<Matcher>,
@@ -51,7 +53,7 @@ impl PreparedRoute {
 }
 
 pub struct PreparedSite {
-    pub fallback_execution: gatel_plan::ExecutionIdentity,
+    pub fallback_execution: gatel_plugin_runtime::ExecutionIdentity,
     pub id: ResourceId,
     pub host: HostMatch,
     pub routes: Vec<PreparedRoute>,
@@ -62,6 +64,16 @@ pub struct PreparedSite {
     /// are the ones worth seeing — and a site-wide `error-pages` should be able
     /// to cover its own not-found.
     pub fallback: Vec<Arc<dyn Handler>>,
+}
+
+impl PreparedSite {
+    fn identity(&self, route: Option<&PreparedRoute>) -> Arc<RequestMatch> {
+        Arc::new(RequestMatch {
+            site: self.id.name().to_owned(),
+            route: route.map(|route| route.id.name().to_owned()),
+            execution: route.map_or(self.fallback_execution, |route| route.execution),
+        })
+    }
 }
 
 impl std::fmt::Debug for PreparedSite {
@@ -108,6 +120,7 @@ pub enum NoRoute {
 /// it.
 #[derive(Debug)]
 pub enum NoMatch<'a> {
+    Misdirected,
     /// The URI cannot have an unambiguous decoded routing identity.
     InvalidPath,
     /// No site claims this host, so no site's directives apply.
@@ -115,6 +128,9 @@ pub enum NoMatch<'a> {
     /// This site claims the host, but none of its routes matched.
     Site(&'a PreparedSite),
 }
+
+#[derive(Clone)]
+pub(crate) struct TlsSite(pub Arc<gatel_model::ResourceId>);
 
 struct SalvoHeaders<'a>(&'a Request);
 
@@ -145,7 +161,7 @@ impl Dispatcher {
         &'a self,
         request: &Request,
     ) -> Result<(&'a PreparedSite, &'a PreparedRoute), NoMatch<'a>> {
-        self.resolve_with_client_ip(request, self.client_ip(request), &request_host(request), &[])
+        self.resolve_with_client_ip(request, self.client_ip(request), &request_host(request), None)
     }
 
     fn resolve_with_client_ip<'a>(
@@ -153,7 +169,7 @@ impl Dispatcher {
         request: &Request,
         client_ip: Option<IpAddr>,
         host: &str,
-        indexes: &[Option<RouteIndex>],
+        target: Option<Target>,
     ) -> Result<(&'a PreparedSite, &'a PreparedRoute), NoMatch<'a>> {
         let method = request.method().as_str();
         let uri = request.uri();
@@ -171,14 +187,25 @@ impl Dispatcher {
             tls: self.tls,
         };
 
-        let (position, site) = self
-            .sites
-            .iter()
-            .enumerate()
-            .find(|(_, site)| site.host.matches(host))
-            .ok_or(NoMatch::Host)?;
-        let route = match indexes.get(position).and_then(Option::as_ref) {
-            Some(index) => index.find(&site.routes, &context),
+        let site = match target {
+            Some(Target::Site(index, _)) => &self.sites[index],
+            Some(Target::Unknown) => return Err(NoMatch::Host),
+            None => self
+                .sites
+                .iter()
+                .find(|site| site.host.matches(host))
+                .ok_or(NoMatch::Host)?,
+        };
+        // A client cannot handshake with a public SNI and request a site
+        // requiring a client certificate via Host or :authority.
+        if let Some(selected) = request.extensions().get::<TlsSite>()
+            && selected.0.as_ref() != &site.id
+        {
+            return Err(NoMatch::Misdirected);
+        }
+        let route = match target {
+            Some(Target::Site(_, index)) => index.map(|i| &site.routes[i]),
+            Some(Target::Unknown) => None,
             None => site.routes.iter().find(|route| route.accepts(&context)),
         }
         .ok_or(NoMatch::Site(site))?;
@@ -259,73 +286,6 @@ fn validated_host(request: &Request) -> Result<String, &'static str> {
         .unwrap_or_default())
 }
 
-#[derive(Default)]
-struct RouteIndex {
-    exact: std::collections::HashMap<String, Vec<usize>>,
-    prefixes: Vec<usize>,
-}
-
-impl RouteIndex {
-    fn build(site: &PreparedSite) -> Option<Self> {
-        if site.routes.len() < 32 || !site.routes.iter().any(|r| matches!(r.path, PathMatch::Exact(_))) {
-            return None;
-        }
-        let mut index = Self::default();
-        for (i, route) in site.routes.iter().enumerate() {
-            match &route.path {
-                PathMatch::Exact(path) => index.exact.entry(path.clone()).or_default().push(i),
-                PathMatch::Prefix(_) => index.prefixes.push(i),
-            }
-        }
-        Some(index)
-    }
-
-    fn find<'a>(&self, routes: &'a [PreparedRoute], context: &MatchContext<'_>) -> Option<&'a PreparedRoute> {
-        let mut exact = self
-            .exact
-            .get(context.path)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let mut prefixes = self.prefixes.as_slice();
-        // Merge sorted positions so method and matcher failures still fall through.
-        while !exact.is_empty() || !prefixes.is_empty() {
-            let next = if prefixes.is_empty() || (!exact.is_empty() && exact[0] < prefixes[0]) {
-                &mut exact
-            } else {
-                &mut prefixes
-            };
-            let route = &routes[next[0]];
-            *next = &next[1..];
-            if route.accepts(context) {
-                return Some(route);
-            }
-        }
-        None
-    }
-}
-
-// Keep public Dispatcher construction unchanged. The prepared service owns
-// both the immutable route tables and the matching generation's indexes.
-struct Indexed {
-    dispatcher: Dispatcher,
-    indexes: Vec<Option<RouteIndex>>,
-}
-
-#[async_trait]
-impl Handler for Indexed {
-    async fn handle(
-        &self,
-        request: &mut Request,
-        depot: &mut Depot,
-        response: &mut Response,
-        _ctrl: &mut FlowCtrl,
-    ) {
-        self.dispatcher
-            .dispatch(request, depot, response, &self.indexes)
-            .await;
-    }
-}
-
 /// What Gatel answers when no route claimed the request.
 ///
 /// Deliberately not Salvo's default catcher page: the body of a 404 is part of
@@ -349,8 +309,8 @@ impl Dispatcher {
         request: &mut Request,
         depot: &mut Depot,
         response: &mut Response,
-        context: &mut gatel_plan::RequestContext,
-        indexes: &[Option<RouteIndex>],
+        context: &mut gatel_plugin_runtime::RequestContext,
+        entry: Option<&router::Enter>,
     ) -> Option<Selected<'a>> {
         // Before routing, and before every guard. A certificate authority
         // asking for a challenge is not a visitor: `force-https` must not
@@ -367,7 +327,7 @@ impl Dispatcher {
 
         let Ok(host) = validated_host(request) else {
             self.metrics.unmatched_requests.increment();
-            depot.insert("gatel.generated", true);
+            depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
             response.status_code(StatusCode::BAD_REQUEST);
             let _ = response.write_body("400 invalid or conflicting host authority\n");
             return None;
@@ -376,11 +336,11 @@ impl Dispatcher {
         // Before routing, because the limit belongs to the listener rather than
         // to whichever route happens to claim the request, and because a client
         // that declared too much should be told so without reading a byte.
-        gatel_plan::RequestBodyLimit::install(depot, self.max_body);
+        gatel_plugin_runtime::RequestBodyLimit::install(depot, self.max_body);
         if let crate::body::Declared::TooLarge(declared) = crate::body::limit(request, self.max_body) {
             self.metrics.unmatched_requests.increment();
             response.status_code(StatusCode::PAYLOAD_TOO_LARGE);
-            depot.insert("gatel.generated", true);
+            depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
             let _ = response.write_body(format!(
                 "413 request body of {declared} bytes is larger than the {} byte limit
 ",
@@ -391,20 +351,24 @@ impl Dispatcher {
 
         // No route means no series to attribute a request to, and a path is
         // not a label, so an unmatched request is counted on the listener.
-        let (chain, measure) = match self.resolve_with_client_ip(request, context.client_ip, &host, indexes) {
+        let target = entry.map(|e| e.target);
+        let identity = entry.and_then(|e| e.identity.clone());
+        let (chain, measure) = match self.resolve_with_client_ip(request, context.client_ip, &host, target) {
+            Err(NoMatch::Misdirected) => {
+                self.metrics.unmatched_requests.increment();
+                depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
+                response.status_code(StatusCode::MISDIRECTED_REQUEST);
+                return None;
+            }
             Err(NoMatch::InvalidPath) => {
                 self.metrics.unmatched_requests.increment();
-                depot.insert("gatel.generated", true);
+                depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
                 response.status_code(StatusCode::BAD_REQUEST);
                 let _ = response.write_body("400 invalid request path\n");
                 return None;
             }
             Ok((site, route)) => {
-                context.matched = Some(gatel_plan::RequestMatch {
-                    site: site.id.name().to_owned(),
-                    route: Some(route.id.name().to_owned()),
-                    execution: route.execution,
-                });
+                context.matched = Some(identity.unwrap_or_else(|| site.identity(Some(route))));
                 (
                     route.chain.as_slice(),
                     Some(crate::measure::Measure::start(Arc::clone(&route.metrics))),
@@ -412,18 +376,14 @@ impl Dispatcher {
             }
             Err(NoMatch::Site(site)) => {
                 self.metrics.unmatched_requests.increment();
-                context.matched = Some(gatel_plan::RequestMatch {
-                    site: site.id.name().to_owned(),
-                    route: None,
-                    execution: site.fallback_execution,
-                });
+                context.matched = Some(identity.unwrap_or_else(|| site.identity(None)));
                 (site.fallback.as_slice(), None)
             }
             Err(NoMatch::Host) => {
                 // No site claimed the host, so no site's directives apply and
                 // there is nothing to run.
                 self.metrics.unmatched_requests.increment();
-                depot.insert("gatel.generated", true);
+                depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
                 write_not_found(response, NoRoute::UnknownHost);
                 return None;
             }
@@ -441,36 +401,33 @@ impl Handler for Dispatcher {
         response: &mut Response,
         _ctrl: &mut FlowCtrl,
     ) {
-        self.dispatch(request, depot, response, &[]).await;
+        self.dispatch(request, depot, response, None).await;
     }
 }
 
 impl Dispatcher {
-    pub(crate) fn indexed(self) -> impl Handler {
-        let indexes = self.sites.iter().map(RouteIndex::build).collect();
-        Indexed {
-            dispatcher: self,
-            indexes,
-        }
-    }
-
     async fn dispatch(
         &self,
         request: &mut Request,
         depot: &mut Depot,
         response: &mut Response,
-        indexes: &[Option<RouteIndex>],
+        matched: Option<(&router::Enter, &mut FlowCtrl)>,
     ) {
-        let mut context = gatel_plan::RequestContext::new(self.client_ip(request), self.tls);
-        let selected = self.select_chain(request, depot, response, &mut context, indexes);
+        let entry = matched.as_ref().map(|(which, _)| *which);
+        let mut context = gatel_plugin_runtime::RequestContext::new(self.client_ip(request), self.tls);
+        let selected = self.select_chain(request, depot, response, &mut context, entry);
         // Even host misses and early responses carry the same listener facts.
         context.install(depot);
         let Some(Selected { chain, measure }) = selected else {
+            if let Some((_, ctrl)) = matched {
+                ctrl.skip_rest();
+            }
             return;
         };
-        // A fresh flow for the route's own chain: middleware sees exactly the
-        // handlers this route declared, in the order the compiler fixed.
-        if let [terminal] = chain {
+        if let Some((_, ctrl)) = matched {
+            // The middleware and goal already belong to this Salvo flow.
+            ctrl.call_next(request, depot, response).await;
+        } else if let [terminal] = chain {
             // With no middleware the terminal has no successors. Initialize
             // the same per-request catcher state without allocating a Vec or
             // incrementing the terminal's shared reference count.
@@ -504,7 +461,7 @@ impl Handler for NotFound {
         response: &mut Response,
         _ctrl: &mut FlowCtrl,
     ) {
-        depot.insert("gatel.generated", true);
+        depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
         write_not_found(response, NoRoute::NoMatch);
     }
 }
@@ -528,7 +485,7 @@ mod tests {
 
     fn route(id: &str, path: &str, methods: MethodMatch, matchers: Vec<Matcher>) -> PreparedRoute {
         PreparedRoute {
-            execution: gatel_plan::ExecutionIdentity(gatel_model::Hasher::new().finish()),
+            execution: gatel_plugin_runtime::ExecutionIdentity(gatel_model::Hasher::new().finish()),
             id: ResourceId::new(ResourceKind::Route, id),
             path: PathMatch::parse(path).unwrap(),
             methods,
@@ -541,7 +498,7 @@ mod tests {
 
     fn site(host: &str, routes: Vec<PreparedRoute>) -> PreparedSite {
         PreparedSite {
-            fallback_execution: gatel_plan::ExecutionIdentity(gatel_model::Hasher::new().finish()),
+            fallback_execution: gatel_plugin_runtime::ExecutionIdentity(gatel_model::Hasher::new().finish()),
             id: ResourceId::new(ResourceKind::Site, host),
             host: HostMatch::parse(host).unwrap(),
             routes,
@@ -549,33 +506,252 @@ mod tests {
         }
     }
 
-    #[test]
-    fn index_agrees_with_linear_lookup_on_fallbacks_and_encoded_paths() {
-        let mut routes = (0..40)
-            .map(|n| route(&format!("id{n}"), &format!("/r{n}"), MethodMatch::Any, vec![]))
-            .collect::<Vec<_>>();
-        routes.push(route(
-            "post",
-            "/api/x",
-            MethodMatch::parse(&["POST".into()]).unwrap(),
-            vec![],
-        ));
-        routes.push(route("prefix", "/api/*", MethodMatch::Any, vec![]));
-        routes.push(route("later", "/api/x", MethodMatch::Any, vec![]));
-        let d = dispatcher(vec![site("example.com", routes)]);
-        let indexes = [RouteIndex::build(&d.sites[0])];
-        assert!(indexes[0].is_some());
-        for path in ["/r0", "/r39", "/api/x", "/api/%78", "/api", "/miss"] {
-            for method in ["POST", "GET"] {
-                let req = request("example.com", method, path);
-                let lookup = |idx: &[Option<RouteIndex>]| {
-                    d.resolve_with_client_ip(&req, None, "example.com", idx)
-                        .ok()
-                        .map(|(_, r)| r.id.name().to_owned())
-                };
-                assert_eq!(lookup(&indexes), lookup(&[]));
+    type Capture = Arc<std::sync::OnceLock<Arc<RequestMatch>>>;
+    struct Mark;
+    #[async_trait]
+    impl Handler for Mark {
+        async fn handle(
+            &self,
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            assert!(!ctrl.has_next());
+            let ctx = gatel_plugin_runtime::RequestContext::get(depot).unwrap();
+            let matched = ctx.matched.as_ref().unwrap();
+            if let Some(capture) = req.extensions().get::<Capture>() {
+                capture.set(Arc::clone(matched)).unwrap();
+            }
+            let mark = format!("{}:{}", matched.site, matched.route.as_deref().unwrap_or("miss"));
+            res.headers_mut().insert("x-gatel-test", mark.parse().unwrap());
+            res.headers_mut()
+                .insert("x-test-uri", req.uri().to_string().parse().unwrap());
+        }
+    }
+
+    fn service(mut sites: Vec<PreparedSite>) -> salvo_core::Service {
+        for site in &mut sites {
+            site.fallback.push(Arc::new(Mark));
+            for route in &mut site.routes {
+                route.chain.push(Arc::new(Mark));
             }
         }
+        salvo_core::Service::new(dispatcher(sites).into_router().unwrap())
+    }
+
+    #[tokio::test]
+    async fn salvo_reuses_the_route_identity_across_methods_and_requests() {
+        let service = service(vec![site(
+            "*",
+            vec![route(
+                "read",
+                "/read",
+                MethodMatch::parse(&["GET".into()]).unwrap(),
+                vec![],
+            )],
+        )]);
+        let identity = async |method, path| {
+            let capture = Capture::default();
+            let mut req = request("local", method, path);
+            req.extensions_mut().insert(Arc::clone(&capture));
+            service.handle(req).await;
+            capture.get().unwrap().clone()
+        };
+        let read = identity("GET", "/read").await;
+        assert!(Arc::ptr_eq(&read, &identity("HEAD", "/read").await));
+        let miss = identity("GET", "/other").await;
+        assert!(!Arc::ptr_eq(&read, &miss));
+        assert!(Arc::ptr_eq(&miss, &identity("POST", "/read").await));
+    }
+
+    #[tokio::test]
+    async fn conditional_exact_paths_preserve_method_and_prefix_fallbacks() {
+        let predicate = Matcher::Header {
+            name: "x-flag".into(),
+            value: None,
+        };
+        struct Around;
+        #[async_trait]
+        impl Handler for Around {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                depot: &mut Depot,
+                res: &mut Response,
+                ctrl: &mut FlowCtrl,
+            ) {
+                assert!(ctrl.has_next());
+                assert!(gatel_plugin_runtime::RequestContext::get(depot).is_some());
+                ctrl.call_next(req, depot, res).await;
+                assert_eq!(res.status_code, Some(StatusCode::OK));
+                res.headers_mut()
+                    .insert("x-around", HeaderValue::from_static("ran"));
+            }
+        }
+        let mut configured = site(
+            "a.test",
+            vec![
+                route(
+                    "first",
+                    "/one",
+                    MethodMatch::parse(&["GET".into()]).unwrap(),
+                    vec![predicate.clone()],
+                ),
+                route("second", "/one", MethodMatch::Any, vec![]),
+                route("sibling", "/two", MethodMatch::Any, vec![]),
+                route("prefix", "/*", MethodMatch::Any, vec![]),
+            ],
+        );
+        configured.routes[0].chain.push(Arc::new(Around));
+        let service = service(vec![configured]);
+        assert!(matches!(
+            service.router_compilation(),
+            salvo_core::routing::RouterCompilation::Partial {
+                indexed_hosts: 1,
+                indexed_paths: 3,
+                ..
+            }
+        ));
+        for (method, path, flag, expected) in [
+            ("GET", "/one", true, "first"),
+            ("HEAD", "/one", true, "first"),
+            ("GET", "/one", false, "second"),
+            ("POST", "/one", true, "second"),
+            ("GET", "/one/", true, "prefix"),
+            ("GET", "/two", true, "sibling"),
+        ] {
+            let mut req = request("a.test", method, path);
+            if flag {
+                req.headers_mut().insert("x-flag", HeaderValue::from_static("1"));
+            }
+            let res = service.handle(req).await;
+            assert_eq!(res.headers()["x-gatel-test"], format!("a.test:{expected}"));
+            assert_eq!(res.headers().contains_key("x-around"), expected == "first");
+        }
+    }
+
+    #[tokio::test]
+    async fn single_exact_site_checks_the_authority_before_the_entire_chain() {
+        let service = service(vec![site(
+            "a.test",
+            vec![route("one", "/one", MethodMatch::Any, vec![])],
+        )]);
+        assert!(matches!(
+            service.router_compilation(),
+            salvo_core::routing::RouterCompilation::Full { hosts: 1, .. }
+        ));
+        for path in ["/one", "/else", "/%6fne", "/one%2fextra"] {
+            let response = service.handle(request("foreign.test", "GET", path)).await;
+            assert_eq!(response.status_code, Some(StatusCode::NOT_FOUND));
+            assert!(!response.headers().contains_key("x-gatel-test"));
+        }
+        let valid = service.handle(request("A.TEST:80", "GET", "/one")).await;
+        assert_eq!(valid.headers()["x-gatel-test"], "a.test:one");
+        let mut conflicting = request("a.test", "GET", "/one");
+        *conflicting.uri_mut() = "http://foreign.test/one".parse().unwrap();
+        let invalid = service.handle(conflicting).await;
+        assert_eq!(invalid.status_code, Some(StatusCode::BAD_REQUEST));
+        assert!(!invalid.headers().contains_key("x-gatel-test"));
+    }
+
+    #[tokio::test]
+    async fn salvo_service_keeps_site_ownership_and_plan_order() {
+        let canary = Matcher::Header {
+            name: "x-canary".into(),
+            value: None,
+        };
+        let service = service(vec![
+            site(
+                "a.b.test",
+                vec![
+                    route("canary", "/api/x", MethodMatch::Any, vec![canary]),
+                    route(
+                        "read",
+                        "/api/x",
+                        MethodMatch::parse(&["GET".into()]).unwrap(),
+                        vec![],
+                    ),
+                    route(
+                        "write",
+                        "/api/x",
+                        MethodMatch::parse(&["POST".into(), "PUT".into()]).unwrap(),
+                        vec![],
+                    ),
+                    route("api", "/api/*", MethodMatch::Any, vec![]),
+                    route("literal", "/%7Bid%7D", MethodMatch::Any, vec![]),
+                    route("partial", "/assets*", MethodMatch::Any, vec![]),
+                ],
+            ),
+            site("*.b.test", vec![]),
+            site("*.test", vec![]),
+            site("*", vec![route("public", "/*", MethodMatch::Any, vec![])]),
+        ]);
+        for (host, method, path, expected) in [
+            ("A.b.test:8080", "GET", "/api/x", "a.b.test:read"),
+            ("a.b.test", "HEAD", "/api/x", "a.b.test:read"),
+            ("a.b.test", "POST", "/api/x", "a.b.test:write"),
+            ("a.b.test", "PUT", "/api/x", "a.b.test:write"),
+            ("a.b.test", "DELETE", "/api/x", "a.b.test:api"),
+            ("a.b.test", "GET", "/api", "a.b.test:api"),
+            ("a.b.test", "GET", "/assets.js", "a.b.test:partial"),
+            ("a.b.test", "GET", "/%7Bid%7D", "a.b.test:literal"),
+            ("a.b.test", "GET", "/other", "a.b.test:miss"),
+            ("x.y.b.test", "GET", "/api/x", "*.b.test:miss"),
+            ("b.test", "GET", "/api/x", "*.test:miss"),
+            ("test", "GET", "/api/x", "*:public"),
+        ] {
+            let res = service.handle(request(host, method, path)).await;
+            assert_eq!(res.headers()["x-gatel-test"], expected, "{host} {method} {path}");
+        }
+        let mut req = request("a.b.test", "GET", "/api/x");
+        req.headers_mut()
+            .insert("x-canary", HeaderValue::from_static("1"));
+        assert_eq!(
+            service.handle(req).await.headers()["x-gatel-test"],
+            "a.b.test:canary"
+        );
+    }
+
+    #[tokio::test]
+    async fn salvo_path_tree_preserves_wire_uri_and_gateway_boundaries() {
+        let service = service(vec![site(
+            "*",
+            vec![
+                route("root", "/", MethodMatch::Any, vec![]),
+                route("slash", "/private/", MethodMatch::Any, vec![]),
+                route("bare", "/private", MethodMatch::Any, vec![]),
+                route(
+                    "read",
+                    "/private/file",
+                    MethodMatch::parse(&["GET".into()]).unwrap(),
+                    vec![],
+                ),
+                route("guard", "/private/*", MethodMatch::Any, vec![]),
+                route("public", "/*", MethodMatch::Any, vec![]),
+            ],
+        )]);
+        for (method, path, expected) in [
+            ("GET", "/", "*:root"),
+            ("GET", "/private", "*:bare"),
+            ("GET", "/private/", "*:slash"),
+            ("GET", "/private/.", "*:slash"),
+            ("GET", "/private/file/", "*:guard"),
+            ("GET", "/private%2ffile?x=y", "*:read"),
+            ("GET", "/private%5Cfile", "*:read"),
+            ("GET", "/private%252Ffile", "*:public"),
+            ("GET", "/other/%2e%2e/private/file", "*:read"),
+            ("HEAD", "/private/file", "*:read"),
+            ("POST", "/private/file", "*:guard"),
+            ("OPTIONS", "*", "*:miss"),
+        ] {
+            let res = service.handle(request("local", method, path)).await;
+            assert_eq!(res.headers()["x-gatel-test"], expected, "{method} {path}");
+            assert_eq!(res.headers()["x-test-uri"], path);
+        }
+        let bad = service.handle(request("local", "GET", "/private%ZZ")).await;
+        assert_eq!(bad.status_code, Some(StatusCode::BAD_REQUEST));
+        assert!(!bad.headers().contains_key("x-gatel-test"));
     }
 
     fn dispatcher(sites: Vec<PreparedSite>) -> Dispatcher {
@@ -615,7 +791,7 @@ mod tests {
             let mut depot = Depot::new();
             let mut res = Response::new();
             res.status_code(status);
-            d.dispatch(&mut req, &mut depot, &mut res, &[]).await;
+            d.dispatch(&mut req, &mut depot, &mut res, None).await;
             assert!(depot.get::<bool>("terminal-ran").copied().unwrap());
         }
     }
@@ -627,7 +803,7 @@ mod tests {
             vec![route("hit", "/hit", MethodMatch::Any, vec![])],
         )]);
         let mut depot = Depot::new();
-        assert!(gatel_plan::RequestContext::get(&depot).is_none());
+        assert!(gatel_plugin_runtime::RequestContext::get(&depot).is_none());
         for (host, path, expected) in [
             ("example.com", "/hit", Some(("example.com", Some("hit")))),
             ("example.com", "/missing", Some(("example.com", None))),
@@ -645,7 +821,7 @@ mod tests {
                     &mut FlowCtrl::new(Vec::new()),
                 )
                 .await;
-            let context = gatel_plan::RequestContext::get(&depot).unwrap();
+            let context = gatel_plugin_runtime::RequestContext::get(&depot).unwrap();
             assert_eq!(context.client_ip, client_ip);
             assert_eq!(context.scheme(), "http");
             assert_eq!(

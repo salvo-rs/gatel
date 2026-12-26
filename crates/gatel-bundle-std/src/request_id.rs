@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gatel_macros::FromNode;
 use gatel_model::{Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use salvo_core::http::{Request, Response};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -33,7 +33,7 @@ impl DirectiveConfig for Config {
         hasher.update_bool(self.trust_client);
     }
 
-    fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+    fn build(&self, _cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
         let name = http::HeaderName::try_from(self.header.as_str())
             .map_err(|_| format!("`{}` is not a valid header name", self.header))?;
         Ok(Arc::new(RequestIdHandler {
@@ -130,7 +130,7 @@ impl Handler for RequestIdHandler {
             request.headers_mut().insert(self.header.clone(), value.clone());
             response.headers_mut().insert(self.header.clone(), value);
         }
-        depot.insert("gatel.request_id", id);
+        depot.insert_typed(gatel_plugin_runtime::RequestId(id));
 
         ctrl.call_next(request, depot, response).await;
     }
@@ -153,11 +153,11 @@ mod tests {
     use super::*;
 
     /// A context with nothing in it, for a directive that needs nothing.
-    fn empty_context() -> gatel_plan::BuildContext<'static> {
-        gatel_plan::BuildContext {
+    fn empty_context() -> gatel_plugin_runtime::BuildContext<'static> {
+        gatel_plugin_runtime::BuildContext {
             log_sinks: None,
             secrets: Default::default(),
-            blocking: gatel_plan::blocking::Executor::process_default(),
+            blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
             telemetry: crate::testing::telemetry(),
             upstreams: crate::testing::no_upstreams(),
             root: std::path::Path::new("."),

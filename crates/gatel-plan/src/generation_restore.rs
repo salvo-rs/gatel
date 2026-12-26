@@ -1,5 +1,4 @@
 //! Trusted recovery admission without compiling or publishing recovered intent.
-use std::sync::Arc;
 
 use super::{Conflict, GenerationStore, Snapshot, Version};
 
@@ -53,6 +52,7 @@ impl<R> GenerationStore<R> {
             registry,
             prepare,
             super::CandidateBase {
+                scope: None,
                 expected_head: version.revs,
                 base_generation: version.generation,
                 previous: None,
@@ -118,8 +118,8 @@ impl<R> GenerationStore<R> {
         before_commit: impl FnOnce(),
     ) -> Result<Version, RestoreIntentError> {
         let intent = snapshot
-            .sources()
-            .map(|source| (source.source.clone(), Arc::new(source.clone())))
+            .shared_sources()
+            .map(|source| (source.source.clone(), source.clone()))
             .collect();
         let head = snapshot.revs();
         // Deterministic race seam; no callback runs with the state lock held.

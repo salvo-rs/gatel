@@ -110,6 +110,34 @@ where
     }
 }
 
+// No detached dial tasks. Returning drops any unfinished transport.
+async fn race_families<T, E>(
+    preferred: impl Future<Output = Result<T, E>>,
+    alternate: impl Future<Output = Result<T, E>>,
+    remaining: Duration,
+) -> Result<T, E> {
+    tokio::pin!(preferred);
+    tokio::select! {
+        biased;
+        result = &mut preferred => return match result {
+            Ok(value) => Ok(value),
+            Err(_) => alternate.await,
+        },
+        _ = tokio::time::sleep((remaining / 2).min(Duration::from_millis(250))) => {}
+    }
+    tokio::pin!(alternate);
+    tokio::select! {
+        result = &mut preferred => match result {
+            Ok(value) => Ok(value),
+            Err(_) => alternate.await,
+        },
+        result = &mut alternate => match result {
+            Ok(value) => Ok(value),
+            Err(_) => preferred.await,
+        },
+    }
+}
+
 impl ConnectionPool {
     /// Reach the backend, and say which of its addresses answered.
     ///
@@ -144,17 +172,39 @@ impl ConnectionPool {
         let started = Instant::now();
         let addresses = self.addresses_for(endpoint, started, timeouts.connect).await?;
 
-        let mut last: Option<CheckoutError> = None;
-        for address in addresses {
-            let Some(budget) = timeouts.connect.checked_sub(started.elapsed()) else {
-                break;
-            };
-            match self.dial_one(address, budget, &slot.signals).await {
-                Ok(sender) => return Ok((sender, Some(address))),
-                Err(error) => last = Some(error),
+        let first = addresses
+            .first()
+            .ok_or(CheckoutError::ConnectTimeout(timeouts.connect))?;
+        let prefer_v6 = first.is_ipv6();
+        let addresses = addresses.as_slice();
+        let family = |v6| async move {
+            let mut last = CheckoutError::ConnectTimeout(timeouts.connect);
+            for &address in addresses.iter().filter(|a| a.is_ipv6() == v6) {
+                let Some(budget) = timeouts.connect.checked_sub(started.elapsed()) else {
+                    break;
+                };
+                match self.dial_one(address, budget, &slot.signals).await {
+                    Ok(sender) => return Ok((sender, Some(address))),
+                    Err(error) => last = error,
+                }
             }
+            Err(last)
+        };
+        if addresses.iter().all(|a| a.is_ipv6() == prefer_v6) {
+            return family(prefer_v6).await;
         }
-        Err(last.unwrap_or(CheckoutError::ConnectTimeout(timeouts.connect)))
+        // Preserve the resolver's preferred family and order within each
+        // family. A stalled first address cannot consume the other family's
+        // entire budget. Both attempts share the outer deadline.
+        let remaining = timeouts.connect.saturating_sub(started.elapsed());
+        // A TLS handshake has a large future. Keep both competing states
+        // off every checkout stack, including single-family pool hits.
+        race_families(
+            Box::pin(family(prefer_v6)),
+            Box::pin(family(!prefer_v6)),
+            remaining,
+        )
+        .await
     }
 
     /// The addresses to try, resolving on demand when a name has none yet.
@@ -383,6 +433,28 @@ async fn connect_with_budget<T>(
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn address_family_fallback_shares_budget_and_skips_delay_on_failure() {
+        let started = tokio::time::Instant::now();
+        let budget = Duration::from_millis(100);
+        let ready = || async { Ok::<_, ()>(4) };
+        assert_eq!(
+            super::race_families(async { Err(()) }, ready(), budget).await,
+            Ok(4)
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(
+            super::race_families(std::future::pending(), ready(), budget).await,
+            Ok(4)
+        );
+        assert_eq!(started.elapsed(), budget / 2);
+        let slow = async {
+            tokio::time::sleep(budget).await;
+            Ok::<_, ()>(6)
+        };
+        assert_eq!(super::race_families(slow, async { Err(()) }, budget).await, Ok(6));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn idle_h2_connection_has_no_timer_or_executor_notification_feedback() {

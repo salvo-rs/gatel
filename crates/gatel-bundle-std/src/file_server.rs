@@ -12,7 +12,7 @@ use std::time::SystemTime;
 
 use gatel_macros::FromNode;
 use gatel_model::{Code, Diagnostic, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{Directive, DirectiveConfig, DirectiveMeta};
+use gatel_plugin_runtime::{Directive, DirectiveConfig, DirectiveMeta};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -59,7 +59,7 @@ impl DirectiveConfig for Config {
         hasher.update_opt_str(self.fallback.as_deref());
     }
 
-    fn build(&self, cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+    fn build(&self, cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
         // Resolve the root once, here, so every request compares against a
         // path that is already canonical. A relative path is relative to the
         // configuration, like every other path in it — otherwise the same file
@@ -71,6 +71,7 @@ impl DirectiveConfig for Config {
             return Err(format!("`{}` is not a directory", self.root.display()));
         }
         Ok(Arc::new(FileServer {
+            blocking: cx.blocking,
             root,
             index: self.index.clone(),
             browse: self.browse,
@@ -138,6 +139,7 @@ impl Directive for FileServerDirective {
 
 #[derive(Clone)]
 struct FileServer {
+    blocking: gatel_plugin_runtime::blocking::Executor,
     root: PathBuf,
     index: Option<String>,
     browse: bool,
@@ -301,15 +303,19 @@ impl Handler for FileServer {
         let path = request.uri().path().to_string();
         let server = self.clone();
         let request_path = path.clone();
-        let resolved = crate::file_jobs::run(move || {
+        let prefetch = crate::ranges::unconditional_identity(request);
+        let resolved = crate::file_jobs::run(&self.blocking, move || {
             let target = server.serve(&request_path);
             let Target::File { path } = target else {
                 return Err(target);
             };
-            let opened = crate::ranges::OpenedFile::open_sync(&path).map(|file| {
-                // Compare siblings with the handle that will actually be served.
+            let opened = crate::ranges::OpenedFile::open_sync(&path, server.blocking.clone());
+            let opened = opened.and_then(|mut file| {
                 let variants = server.precompressed_variants(&path, file.metadata());
-                (file, variants)
+                if prefetch {
+                    file.prefetch()?;
+                }
+                Ok((file, variants))
             });
             Ok((path, opened))
         })
@@ -343,15 +349,14 @@ impl Handler for FileServer {
                 return file_error(&error, depot, response);
             }
         };
+        let offered = variants.iter().map(|(_, coding)| *coding);
+        #[cfg(feature = "compress")]
         let dynamic =
             crate::file_encoding::available(depot, request, opened.metadata().len(), content_type(&file));
-        let selection = crate::encoding_accept::select(
-            request.headers(),
-            variants
-                .iter()
-                .map(|(_, coding)| *coding)
-                .chain(dynamic.iter().map(|coding| coding.token())),
-        );
+        #[cfg(feature = "compress")]
+        let offered = offered.chain(dynamic.iter().map(|coding| coding.token()));
+        let selection = crate::encoding_accept::select(request.headers(), offered);
+        #[cfg(feature = "compress")]
         crate::file_encoding::selected(depot);
         // Even an identity-only file can now reject an Accept-Encoding value.
         crate::vary::append(response.headers_mut(), "accept-encoding");
@@ -360,16 +365,22 @@ impl Handler for FileServer {
         }
         let encoding = selection.coding();
         let mut source = file.clone();
+        #[cfg(feature = "compress")]
         let mut transform = None;
+        #[cfg(not(feature = "compress"))]
+        let transform = None::<()>;
         if let Some(coding) = encoding {
             if let Some((variant, _)) = variants.into_iter().find(|(_, token)| *token == coding) {
                 source = variant;
-                opened = match crate::ranges::OpenedFile::open(&source).await {
+                opened = match crate::ranges::OpenedFile::open_with(&source, &self.blocking).await {
                     Ok(opened) => opened,
                     Err(error) => return unreadable(&source, &error, depot, response),
                 };
             } else {
-                transform = dynamic.into_iter().find(|offer| offer.token() == coding);
+                #[cfg(feature = "compress")]
+                {
+                    transform = dynamic.into_iter().find(|offer| offer.token() == coding);
+                }
             }
         }
         let metadata = opened.metadata();
@@ -453,7 +464,10 @@ impl Handler for FileServer {
         let bounded_output = request.version() == http::Version::HTTP_11;
         if let Err(error) = crate::ranges::deliver_with_bulk(response, opened, wanted, bounded_output).await {
             unreadable(&source, &error, depot, response);
-        } else if let Some(encoding) = transform {
+            return;
+        }
+        #[cfg(feature = "compress")]
+        if let Some(encoding) = transform {
             crate::encode_metadata::transformed(response.headers_mut());
             let body = std::mem::take(response.body_mut());
             *response.body_mut() = crate::encode::compress(body, encoding);
@@ -602,11 +616,11 @@ mod tests {
     use super::*;
 
     /// A context with nothing in it, for a directive that needs nothing.
-    fn empty_context() -> gatel_plan::BuildContext<'static> {
-        gatel_plan::BuildContext {
+    fn empty_context() -> gatel_plugin_runtime::BuildContext<'static> {
+        gatel_plugin_runtime::BuildContext {
             log_sinks: None,
             secrets: Default::default(),
-            blocking: gatel_plan::blocking::Executor::process_default(),
+            blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
             telemetry: crate::testing::telemetry(),
             upstreams: crate::testing::no_upstreams(),
             root: std::path::Path::new("."),
@@ -650,6 +664,7 @@ mod tests {
 
         fn server(&self, browse: bool) -> FileServer {
             FileServer {
+                blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
                 root: std::fs::canonicalize(&self.0).unwrap(),
                 index: Some("index.html".to_string()),
                 browse,
@@ -914,7 +929,10 @@ mod tests {
 
     #[test]
     fn it_is_a_terminal() {
-        assert_eq!(FileServerDirective.meta().role, gatel_plan::Role::Terminal);
+        assert_eq!(
+            FileServerDirective.meta().role,
+            gatel_plugin_runtime::Role::Terminal
+        );
     }
     #[test]
     fn a_relative_root_is_relative_to_the_configuration() {
@@ -932,10 +950,10 @@ mod tests {
             .expect("the configuration is valid");
         assert!(
             config
-                .build(gatel_plan::BuildContext {
+                .build(gatel_plugin_runtime::BuildContext {
                     log_sinks: None,
                     secrets: Default::default(),
-                    blocking: gatel_plan::blocking::Executor::process_default(),
+                    blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
                     root: &directory,
                     state: None,
                     telemetry: crate::testing::telemetry(),

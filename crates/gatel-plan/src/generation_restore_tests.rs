@@ -1,4 +1,5 @@
 use gatel_model::{Hasher, SourceId, SourceRev, SourceSnapshot, snapshot_codec};
+use std::sync::Arc;
 
 use super::*;
 use crate::generation::Outcome;
@@ -102,9 +103,40 @@ fn restoring_rejected_intent_keeps_published_runtime_and_new_boot() {
     let admin = SourceSnapshot::new(SourceId::admin(), SourceRev(1), Hasher::new().finish(), vec![]);
     assert!(matches!(
         restored.attempt_source_if(&version, admin, &registry, prepare_ok),
-        Ok(Outcome::Rejected(_))
+        Ok(Outcome::NoOp { .. })
     ));
     assert!(Arc::ptr_eq(&serving, &restored.current().unwrap()));
+    let (version, intent) = restored.observed_snapshot();
+    assert!(crate::normalize(&intent, &registry).is_err());
+    let extra = SourceSnapshot::new(
+        SourceId::admin(),
+        SourceRev(2),
+        {
+            let mut h = Hasher::new();
+            h.update_str("extra");
+            h.finish()
+        },
+        gatel_kdl::lower(
+            "upstream \"runtime/extra\" { endpoint \"127.0.0.1:80\" }",
+            "admin",
+        )
+        .unwrap(),
+    );
+    let update = Snapshot::new().with(extra);
+    let result = restored.attempt_durable_if(
+        &version,
+        crate::Submission::Sources(&update),
+        &registry,
+        false,
+        prepare_ok,
+        |capture| {
+            let file = SourceId::file("main");
+            assert_eq!(capture.committed().unwrap().revs.get(&file), Some(SourceRev(1)));
+            assert_eq!(capture.version().revs.get(&file), Some(SourceRev(2)));
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Ok(Outcome::Reloaded { .. })));
 }
 
 #[test]

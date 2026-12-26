@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gatel_model::{Code, Diagnostic, Diagnostics, Hasher, Node, SecretRef};
 use gatel_password::Credential;
-use gatel_plan::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -211,11 +211,11 @@ fn looks_like_bcrypt(value: &str) -> bool {
 struct BasicAuthHandler {
     users: Arc<[(String, Credential)]>,
     challenge: http::HeaderValue,
-    capacity: gatel_plan::blocking::Executor,
+    capacity: gatel_plugin_runtime::blocking::Executor,
 }
 
 impl BasicAuthHandler {
-    async fn authenticate(&self, request: &Request) -> Result<bool, gatel_plan::blocking::Error> {
+    async fn authenticate(&self, request: &Request) -> Result<bool, gatel_plugin_runtime::blocking::Error> {
         let Some((name, password)) = credentials(request) else {
             return Ok(false);
         };
@@ -383,7 +383,7 @@ mod tests {
         BasicAuthHandler {
             users: vec![(name.to_string(), Credential::parse(&hash).unwrap())].into(),
             challenge: http::HeaderValue::from_static("Basic realm=\"test\""),
-            capacity: gatel_plan::blocking::Budget::new(gatel_plan::blocking::Limits {
+            capacity: gatel_plugin_runtime::blocking::Budget::new(gatel_plugin_runtime::blocking::Limits {
                 jobs: 1,
                 memory_bytes: 32768,
             })
@@ -534,7 +534,7 @@ mod tests {
         let error = match config.unwrap().build(BuildContext {
             log_sinks: None,
             secrets: Default::default(),
-            blocking: gatel_plan::blocking::Executor::process_default(),
+            blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
             telemetry: crate::testing::telemetry(),
             upstreams: crate::testing::no_upstreams(),
             root: std::path::Path::new("."),

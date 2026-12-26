@@ -40,17 +40,30 @@ const CHUNK: usize = INLINE_LIMIT as usize;
 /// One opened representation owns both the metadata and the eventual reader.
 /// A path replacement after opening cannot select another file for its body.
 pub struct OpenedFile {
-    file: tokio::fs::File,
+    blocking: gatel_plugin_runtime::blocking::Executor,
+    file: std::fs::File,
+    inline: Option<bytes::Bytes>,
     metadata: std::fs::Metadata,
 }
 
 impl OpenedFile {
     pub async fn open(path: &Path) -> Result<Self, std::io::Error> {
-        let path = path.to_owned();
-        crate::file_jobs::run(move || Self::open_sync(&path)).await?
+        Self::open_with(path, &gatel_plugin_runtime::blocking::Executor::process_default()).await
     }
 
-    pub(crate) fn open_sync(path: &Path) -> std::io::Result<Self> {
+    pub(crate) async fn open_with(
+        path: &Path,
+        executor: &gatel_plugin_runtime::blocking::Executor,
+    ) -> std::io::Result<Self> {
+        let path = path.to_owned();
+        let owner = executor.clone();
+        crate::file_jobs::run(executor, move || Self::open_sync(&path, owner)).await?
+    }
+
+    pub(crate) fn open_sync(
+        path: &Path,
+        blocking: gatel_plugin_runtime::blocking::Executor,
+    ) -> std::io::Result<Self> {
         let file = std::fs::File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
@@ -60,9 +73,21 @@ impl OpenedFile {
             ));
         }
         Ok(Self {
-            file: tokio::fs::File::from_std(file),
+            blocking,
+            file,
+            inline: None,
             metadata,
         })
+    }
+
+    // Run in the worker that opened the file, only for unconditional
+    // identity GETs. A different selection must never consume these bytes.
+    pub(crate) fn prefetch(&mut self) -> std::io::Result<()> {
+        let size = self.metadata.len();
+        if size <= INLINE_LIMIT {
+            self.inline = Some(read_inline(&mut self.file, 0, size)?);
+        }
+        Ok(())
     }
 
     pub fn metadata(&self) -> &std::fs::Metadata {
@@ -152,6 +177,34 @@ pub fn wanted(request: &Request, size: u64, etag: &str) -> Wanted {
     }
 }
 
+fn read_inline(file: &mut std::fs::File, start: u64, length: u64) -> std::io::Result<bytes::Bytes> {
+    if start != 0 {
+        std::io::Seek::seek(file, std::io::SeekFrom::Start(start))?;
+    }
+    if length < crate::file_body::POOLED_MIN as u64 {
+        crate::file_body::read_exact_prefix(file, length as usize).map(Into::into)
+    } else {
+        crate::file_body::read_bytes(file, length as usize)
+    }
+}
+
+pub(crate) fn unconditional_identity(request: &Request) -> bool {
+    use http::header::*;
+    request.method() == http::Method::GET
+        && ![
+            RANGE,
+            IF_RANGE,
+            IF_MATCH,
+            IF_NONE_MATCH,
+            IF_MODIFIED_SINCE,
+            IF_UNMODIFIED_SINCE,
+        ]
+        .iter()
+        .any(|name| request.headers().contains_key(name))
+        && (!request.headers().contains_key(ACCEPT_ENCODING)
+            || header_of(request, ACCEPT_ENCODING).is_some_and(|v| v.eq_ignore_ascii_case("identity")))
+}
+
 fn header_of(request: &Request, name: http::header::HeaderName) -> Option<&str> {
     let mut values = request.headers().get_all(name).iter();
     let value = values.next()?.to_str().ok()?;
@@ -194,7 +247,9 @@ pub(crate) async fn deliver_with_bulk(
     wanted: Wanted,
     bounded_output: bool,
 ) -> Result<(), std::io::Error> {
-    response.extensions.remove::<gatel_plan::BoundedFileOutput>();
+    response
+        .extensions
+        .remove::<gatel_plugin_runtime::BoundedFileOutput>();
     let size = opened.metadata.len();
     if let Wanted::Part { start, end } = wanted
         && (start > end || end >= size)
@@ -237,33 +292,28 @@ pub(crate) async fn deliver_with_bulk(
     }
 
     let mut file = opened.file;
-    if length <= INLINE_LIMIT {
-        // The idle Tokio file transfers its original handle without reopening
-        // the path. Read directly into the outgoing buffer in one worker.
-        let mut file = file.into_std().await;
-        if length < crate::file_body::POOLED_MIN as u64 {
-            let buffer = crate::file_jobs::run(move || {
-                if start != 0 {
-                    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start))?;
-                }
-                crate::file_body::read_exact_prefix(file, length as usize)
-            })
-            .await??;
-            response.body(ResBody::Once(buffer.into()));
-        } else {
-            let buffer = crate::file_jobs::run(move || {
-                if start != 0 {
-                    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start))?;
-                }
-                crate::file_body::read_bytes(file, length as usize)
-            })
-            .await??;
-            response.body(ResBody::Once(buffer));
+    if let Some(data) = opened.inline {
+        if wanted == Wanted::Whole {
+            response.body(ResBody::Once(data));
+            return Ok(());
         }
+        file = crate::file_jobs::run(&opened.blocking, move || {
+            std::io::Seek::rewind(&mut file)?;
+            Ok::<_, std::io::Error>(file)
+        })
+        .await??;
+    }
+    if length <= INLINE_LIMIT {
+        let buffer =
+            crate::file_jobs::run(&opened.blocking, move || read_inline(&mut file, start, length)).await??;
+        response.body(ResBody::Once(buffer));
         return Ok(());
     }
+    let mut file = tokio::fs::File::from_std(file);
     if length >= BULK_MIN && bounded_output {
-        response.extensions.insert(gatel_plan::BoundedFileOutput);
+        response
+            .extensions
+            .insert(gatel_plugin_runtime::BoundedFileOutput);
     }
     if start != 0 {
         file.seek(std::io::SeekFrom::Start(start)).await?;
@@ -559,7 +609,7 @@ mod tests {
                     assert_eq!(
                         response
                             .extensions
-                            .get::<gatel_plan::BoundedFileOutput>()
+                            .get::<gatel_plugin_runtime::BoundedFileOutput>()
                             .is_some(),
                         enabled && length >= BULK_MIN
                     );

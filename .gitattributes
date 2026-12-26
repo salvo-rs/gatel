@@ -1,0 +1,2 @@
+# Match rustfmt.toml even on Windows with core.autocrlf enabled.
+*.rs text eol=lf

@@ -23,7 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 // ---------------------------------------------------------------------------
 
 pub struct Gateway {
-    pub blocking_budget: Option<Arc<gatel_plan::blocking::Budget>>,
+    pub blocking_budget: Option<Arc<gatel_plugin_runtime::blocking::Budget>>,
     pub store: Arc<GenerationStore<Arc<Runtime>>>,
     pub binds: Arc<BindTable>,
     pub state: Arc<StateRegistry>,

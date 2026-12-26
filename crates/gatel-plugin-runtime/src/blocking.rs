@@ -2,27 +2,8 @@
 //! Reservations cover queued and running closures, including cancelled waiters.
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
-    pub jobs: usize,
-    pub memory_bytes: u64,
-}
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            jobs: 16,
-            memory_bytes: 256 * 1024 * 1024,
-        }
-    }
-}
-impl Limits {
-    fn validate(self) -> Result<Self, &'static str> {
-        if !(1..=1024).contains(&self.jobs) || self.memory_bytes == 0 {
-            return Err("blocking limits require 1..1024 jobs and nonzero memory bytes");
-        }
-        Ok(self)
-    }
-}
+pub use gatel_plugin_api::blocking::Limits;
+use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
@@ -65,21 +46,33 @@ impl std::error::Error for Error {}
 
 /// Host-only ownership: do not hand this controller to a directive. Dropping
 /// the controller does not close live executors; use `close` explicitly.
-pub struct Budget(Arc<Mutex<Snapshot>>);
+pub struct Budget(Arc<Mutex<Snapshot>>, Arc<Semaphore>);
 impl Budget {
     pub fn new(limits: Limits) -> Result<Self, &'static str> {
-        Ok(Self(Arc::new(Mutex::new(Snapshot {
-            limits: limits.validate()?,
-            jobs: 0,
-            memory_bytes: 0,
-            closed: false,
-            running: 0,
-            counters: Counters::default(),
-        }))))
+        Self::with_file_jobs(limits, 64)
+    }
+
+    /// Isolate short file reads from CPU and memory intensive plugin jobs.
+    /// Each host owns one FIFO shared across its sites and generations.
+    pub fn with_file_jobs(limits: Limits, file_jobs: usize) -> Result<Self, &'static str> {
+        if !(1..=1024).contains(&file_jobs) {
+            return Err("file concurrency must be between 1 and 1024");
+        }
+        Ok(Self(
+            Arc::new(Mutex::new(Snapshot {
+                limits: limits.validate()?,
+                jobs: 0,
+                memory_bytes: 0,
+                closed: false,
+                running: 0,
+                counters: Counters::default(),
+            })),
+            Arc::new(Semaphore::new(file_jobs)),
+        ))
     }
 
     pub fn executor(&self) -> Executor {
-        Executor(self.0.clone())
+        Executor(self.0.clone(), self.1.clone())
     }
 
     /// Atomic replacement retains actual usage. Invalid limits change nothing.
@@ -93,6 +86,7 @@ impl Budget {
 
     pub fn close(&self) {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).closed = true;
+        self.1.close();
     }
 
     /// Pure preparation: verify ownership/limits without changing live usage.
@@ -145,7 +139,7 @@ impl Drop for Publication<'_> {
 
 /// Cloneable execution capability without permission to change limits.
 #[derive(Clone)]
-pub struct Executor(Arc<Mutex<Snapshot>>);
+pub struct Executor(Arc<Mutex<Snapshot>>, Arc<Semaphore>);
 impl Executor {
     /// Default host-wide budget, shared across all server instances/generations.
     /// Embedded hosts may instead inject a separately owned Budget's executor.
@@ -204,6 +198,26 @@ impl Executor {
             memory_bytes,
             phase: Phase::Queued,
         })
+    }
+
+    /// Bound queued and active short filesystem operations independently of
+    /// the CPU job budget. The timeout covers waiting for a slot only.
+    /// The worker keeps the slot if its caller disconnects.
+    pub async fn run_file<T: Send + 'static>(
+        &self,
+        wait: std::time::Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Error> {
+        let permit = tokio::time::timeout(wait, self.1.clone().acquire_owned())
+            .await
+            .map_err(|_| Error::Saturated)?
+            .map_err(|_| Error::Closed)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|_| Error::ExecutionFailed)
     }
 
     /// No admission queue. `memory_bytes` is a trusted algorithm's declared

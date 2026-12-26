@@ -78,23 +78,14 @@ fn quoted_inventory(doc: &str, prefix: &str) -> Result<BTreeSet<String>, String>
 }
 
 fn ci_targets(workflow: &str) -> Result<BTreeSet<String>, String> {
-    let mut lines = workflow.lines().skip_while(|line| *line != "  fuzz:");
-    lines.next().ok_or("missing CI fuzz job")?;
-    // The repository keeps this inventory as one inline YAML sequence. Fail
-    // closed if its shape changes rather than silently checking a subset.
-    let list = lines
-        .take_while(|line| !line.starts_with("  ") || line.starts_with("   "))
-        .find_map(|line| line.trim().strip_prefix("target:"))
-        .ok_or("missing CI fuzz target matrix")?
-        .trim();
-    let list = list
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-        .ok_or("CI fuzz target matrix must be an inline sequence")?;
+    let workflow: Value = serde_yaml::from_str(workflow).map_err(|error| error.to_string())?;
+    let list = workflow
+        .pointer("/jobs/fuzz/strategy/matrix/target")
+        .and_then(Value::as_array)
+        .ok_or("missing CI fuzz target matrix")?;
     let mut names = BTreeSet::new();
-    for group in list.split(',') {
-        // Each runner receives a space-separated list of independent targets.
-        let group = group.trim().trim_matches(['\'', '"']);
+    for group in list {
+        let group = group.as_str().ok_or("expected CI fuzz target string")?;
         for name in group.split(' ') {
             if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return Err(format!("invalid CI fuzz target {name:?}"));

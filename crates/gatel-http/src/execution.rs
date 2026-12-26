@@ -1,6 +1,7 @@
 //! Stable per-route behavior namespace, excluding unrelated route edits.
 use gatel_model::Hasher;
-use gatel_plan::{ExecutionIdentity, Plan, RoutePlan, Terminal};
+use gatel_plan::{Plan, RoutePlan, Terminal};
+use gatel_plugin_runtime::ExecutionIdentity;
 
 pub(crate) fn identity(route: &RoutePlan, plan: &Plan) -> ExecutionIdentity {
     let mut hash = Hasher::new();
@@ -12,7 +13,7 @@ pub(crate) fn identity(route: &RoutePlan, plan: &Plan) -> ExecutionIdentity {
     for matcher in &route.matchers {
         matcher.hash_into(&mut hash);
     }
-    plan.spec.global.hash_into(&mut hash);
+    plan.spec.global.hash_request_policy(&mut hash);
     let mut dependencies = std::collections::BTreeSet::new();
     hash.update_u64(route.chain.len() as u64);
     for directive in &route.chain {

@@ -131,14 +131,16 @@ mod tests {
 
     #[test]
     fn a_file_output_hint_is_zero_sized_and_survives_response_conversion() {
-        assert_eq!(std::mem::size_of::<gatel_plan::BoundedFileOutput>(), 0);
+        assert_eq!(std::mem::size_of::<gatel_plugin_runtime::BoundedFileOutput>(), 0);
         let mut response = salvo_core::http::Response::new();
-        response.extensions.insert(gatel_plan::BoundedFileOutput);
+        response
+            .extensions
+            .insert(gatel_plugin_runtime::BoundedFileOutput);
         assert!(
             response
                 .into_hyper()
                 .extensions()
-                .get::<gatel_plan::BoundedFileOutput>()
+                .get::<gatel_plugin_runtime::BoundedFileOutput>()
                 .is_some()
         );
     }

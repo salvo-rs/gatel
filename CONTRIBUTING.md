@@ -59,7 +59,7 @@ and `admin-api`, selected through Cargo features. Check
 
 - `gatel-model`, `gatel-kdl`, `gatel-macros`: format-neutral input, KDL frontend
   and strict derived decoders.
-- `gatel-plan`: normalization, route compilation and configuration transactions.
+- `gatel-compile` normalizes and compiles configurations. `gatel-plan` owns transactions and publication.
 - `gatel-state`, `gatel-http`, `gatel-tls`: persistent runtime state, listeners
   and proxying, and TLS/certificate ownership.
 - `gatel-observe`, `gatel-bundle-std`: metrics/logging/health and standard
@@ -69,7 +69,7 @@ and `admin-api`, selected through Cargo features. Check
 - `gatel-password`, `gatel-cgi-http`, `gatel-cgi-protocol`,
   `gatel-process-windows`: bounded credential handling and shared CGI/platform
   boundaries.
-- `crates/gatel`: executable, watcher and optional management/checkpoint host.
+- `gatel-engine` hosts the runtime and `gatel-wal` owns persistence. `gatel-control` owns the watcher and management API. The `gatel` binary invokes `gatel-cli`.
 - `xtask/`, `fuzz/`, `benchmarks/`: repository gates, separate fuzz workspace and
   reproducible local performance workloads.
 
@@ -87,7 +87,7 @@ of protocol, security or resource invariants.
 
 For a new directive:
 
-1. Choose its phase, role, scopes and effects using `gatel-plan` contracts.
+1. Choose its phase, role, scopes and effects using `gatel-plugin-api` contracts.
 2. Implement strict decoding and `DirectiveConfig`; reject unsupported input
    rather than silently accepting an inert knob.
 3. Register it through the appropriate standard or optional bundle. Follow

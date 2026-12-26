@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gatel_macros::FromNode;
 use gatel_model::{Code, Diagnostic, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use salvo_core::http::{Request, Response};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -330,7 +330,10 @@ mod tests {
     fn it_runs_after_guards_and_before_the_terminal() {
         // Rewriting before a guard would let a rewritten path slip past a
         // filter written against the original one.
-        assert_eq!(Rewrite.meta().role, gatel_plan::Role::Middleware(Phase::Request));
+        assert_eq!(
+            Rewrite.meta().role,
+            gatel_plugin_runtime::Role::Middleware(Phase::Request)
+        );
         assert!(Phase::Guard < Phase::Request);
         assert!(Phase::Request < Phase::Response);
     }

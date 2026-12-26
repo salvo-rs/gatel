@@ -11,6 +11,10 @@ license = "Apache-2.0"
 # to build something that needs nightly.
 [workspace]
 
+# Host and mixed-route compilation, pending the next Salvo release.
+[patch.crates-io]
+salvo_core = { git = "https://github.com/salvo-rs/salvo.git", rev = "7cc0d2546e18323f4af031d8d592625b7a7542ff" }
+
 [package.metadata]
 cargo-fuzz = true
 
@@ -30,7 +34,7 @@ gatel-kdl = { version = "0.2.0", path = "../crates/gatel-kdl" }
 gatel-model = { version = "0.2.0", path = "../crates/gatel-model" }
 gatel-plan = { version = "0.2.0", path = "../crates/gatel-plan" }
 gatel-bundle-std = { version = "0.2.0", path = "../crates/gatel-bundle-std" }
-salvo_core = { version = "2.0.0-rc.2", default-features = false }
+salvo_core = { version = "2.0.0-rc.3", default-features = false }
 http = "1"
 
 [[bin]]

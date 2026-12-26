@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use gatel_macros::FromNode;
 use gatel_model::{Code, Diagnostic, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -222,7 +222,7 @@ mod tests {
             .build(BuildContext {
                 log_sinks: None,
                 secrets: Default::default(),
-                blocking: gatel_plan::blocking::Executor::process_default(),
+                blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
                 root: std::path::Path::new("."),
                 state: None,
                 telemetry: crate::testing::telemetry(),

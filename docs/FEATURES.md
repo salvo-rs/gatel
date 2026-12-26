@@ -23,7 +23,7 @@ carries; it is the same list, generated rather than written down.
 | A plan carries the reference, never the material; an error never quotes it | yes | done | `gatel-http/tests/secrets.rs`, verified to fail when a leak is introduced |
 | Provenance and clean-room rules written down | yes | done | `docs/design/provenance.md` |
 | Threat model, with which defences are tested and which are not | yes | done | `docs/design/threat-model.md` |
-| `validate`, `explain`, `diff`, `capabilities`, `trust` | yes | done | exit codes covered by `crates/gatel/src/main.rs`; every example compiles in `gatel-http/tests/examples.rs` |
+| `validate`, `explain`, `diff`, `capabilities`, `trust` | yes | done | exit codes covered by `crates/gatel-cli/src/lib.rs`; every example compiles in `gatel-http/tests/examples.rs` |
 | Admin API as a second source under `runtime/` | no (2.1) | partial | Optional `admin-api`: source-bound KDL PUT, full-version CAS, authenticated version/status queries, loopback listener and diagnostic read reserve. `admin_tests.rs`, `admin_server_tests.rs`, `app_source_union_tests.rs` and CLI tests cover the implemented boundary. Legacy resource endpoints, scoped token permissions and full audit remain open; an `admin` KDL block is still not a supported activation mechanism. See [ADMIN.md](ADMIN.md). |
 | Runtime checkpoint persistence, recovery and offline compaction | no (2.1) | partial | `checkpoint_run` CLI tests, `app_checkpoint_*` tests and journal checkpoint/compaction crash tests cover dual snapshots, save-failure latching, restart and source-preserving export. Production mode is checkpoint-only, not WAL; idempotent receipts, online rotation and power-loss validation remain open. See [CLI.md](CLI.md). |
 | Kubernetes source | no | not started | — |
@@ -36,7 +36,7 @@ See [DECODE.md](DECODE.md) for limits, buffering, metadata changes and reload sc
 | Capability | Required for 2.0 | Status | Proof |
 |---|---|---|---|
 | Plugin SDK independent of compiler | yes | partial | `gatel-plugin-api` and `gatel-plugin-runtime`; maintenance package has no plan dependency; stable API and external fixture remain open |
-| Middleware before/conflict constraints | yes | done | `gatel-plan/src/directive.rs` composition tests; normalize validates merged chains before prepare |
+| Middleware before/conflict constraints | yes | done | `gatel-compile/src/directive.rs` composition tests; normalize validates merged chains before prepare |
 | Maintenance mode as a removable package | no | done | `gatel/tests/plugins.rs`: feature on/off capabilities and validation; real HTTP GET/HEAD and live reload |
 | Declared upstream grants and single-backend handles | yes | done | SDK dispatch allowlist test and `plugin_lifecycle.rs` host-grant checks |
 | Managed plugin tasks and typed resource services | yes | partial | `plugin_lifecycle.rs`, `plugin_tasks.rs`: commit-only, dedup, cancellation, LKG, NoOp, pinning; Secret/DNS/dial services and worker supervision remain open |
@@ -57,7 +57,7 @@ The metrics terminal exposes a coherent budget sample and fixed-cardinality admi
 
 | Capability | Required for 2.0 | Status | Proof |
 |---|---|---|---|
-| Shell completions and roff manuals generated from the actual command tree | yes | done | `gatel/tests/cli_artifacts.rs`: five shell generators, root/subcommand manuals, current options, deterministic output and usage errors; `src/cli_output.rs`: write/flush error policy. Interactive shell installation and man rendering are not fully verified. See [CLI.md](CLI.md). |
+| Shell completions and roff manuals generated from the actual command tree | yes | done | `gatel/tests/cli_artifacts.rs`: five shell generators, root/subcommand manuals, current options, deterministic output and usage errors; `crates/gatel-cli/src/cli_output.rs`: write/flush error policy. Interactive shell installation and man rendering are not fully verified. See [CLI.md](CLI.md). |
 | Static-directory `serve` CLI through the normal transaction and HTTP runtime | yes | done | `gatel/tests/serve.rs`: files, HEAD, Range, browse, hidden files, updates, invalid local KDL ignored, dry-run and errors. `src/serve.rs`: typed immutable Snapshot and NoOp. Defaults to loopback; Unix-only signal/path cases, Windows console Ctrl+C not yet verified. |
 | Bounded stdin password hash generation (`passwd --stdin`) | yes | partial | `gatel/tests/passwd.rs`: bcrypt and optional Argon2id capability/CLI/actual HTTP agreement. `gatel-password`: shared validation/generation policy. Hidden interactive input, standalone legacy executable and further algorithms remain open. |
 | Complete v1 parameter/default/CLI migration inventory | yes | partial | [compat-v1.md](compat-v1.md) inventories old CLI and utility entry points against local main eaf9bde; configuration/parser/examples and binary differential validation remain open. |
@@ -72,7 +72,7 @@ The metrics terminal exposes a coherent budget sample and fixed-cardinality admi
 | Sockets outlive generations; adding addresses is all-or-nothing | yes | done | `gatel-http/src/bind.rs`, `tests/reload.rs` |
 | Connections pin their accepted generation, with opt-in bounded retirement | yes | done | Default pinning; global reload-drain gracefully closes old H1/H2 connections and bounds unfinished bodies/handshakes/tunnels. tests/reload_drain.rs covers default/opt-in, NoOp/rejection, in-flight completion and tunnel deadline/permit release. |
 | State survives a compatible reload (endpoints, pools, selectors, rate limits, certificates, metrics) | yes | done | `gatel-state/src/registry.rs`, `tests/observe.rs`, `tests/directives.rs` |
-| File watching with a polling fallback, and signals | yes | done | `crates/gatel/src/watch.rs` |
+| File watching with a polling fallback, and signals | yes | done | `crates/gatel-control/src/watch.rs` |
 | Reload stability matrix across every state kind | yes | done | `gatel-http/tests/stability.rs`, one row per cell of the table in `ARCHITECTURE.md` |
 
 ## Serving
@@ -82,8 +82,8 @@ The metrics terminal exposes a coherent budget sample and fixed-cardinality admi
 | HTTP/1.1 and HTTP/2, keep-alive, graceful drain | yes | done | `gatel-http/tests/serving.rs` |
 | WebSocket and other upgrades, with idle and lifetime bounds | yes | done | `gatel-http/tests/upgrade.rs` |
 | Upgrades retain generation/connection capacity and obey shutdown grace | yes | done | `upgrade.rs`: real echo tunnel across reload, capacity admission, deadline closes socket; `connection_work.rs` one-shot handoff |
-| Host, path, method, header, query, cookie and client-IP matching | yes | done | `gatel-http/src/dispatch.rs`, `gatel-plan/src/matcher.rs` |
-| Routes ordered by specificity; an ambiguous pair is a compile error | yes | done | `gatel-plan/tests/normalize.rs` |
+| Host, path, method, header, query, cookie and client-IP matching | yes | done | `gatel-http/src/dispatch.rs`, `gatel-compile/src/matcher.rs` |
+| Routes ordered by specificity and priority, with unresolved ties rejected | yes | done | `gatel-plan/tests/normalize.rs` |
 | A site's own directives cover requests that matched no route | yes | done | `gatel-http/tests/observe.rs` |
 | Request head, body, handshake, idle and connection limits, all applied | yes | done | `gatel-http/tests/limits.rs` |
 | PROXY protocol v1 and v2, so a layer-4 balancer can say who the client is | yes | done | `gatel-http/src/proxy_protocol.rs`, `tests/proxy_protocol.rs`; read only from a `trusted-proxy`, and refused at compile time without one |
@@ -106,7 +106,7 @@ The metrics terminal exposes a coherent budget sample and fixed-cardinality admi
 | TLS to a backend: SNI, a private authority, a client identity | yes | done | `gatel-tls/src/client.rs`, `gatel-http/tests/proxy.rs` |
 | No way to skip verifying a backend's certificate | yes | done | the option does not exist; `tests/proxy.rs` proves an untrusted backend is refused |
 | Backends over a Unix domain socket | yes | done | `unix:/run/app.sock`; dialled, pooled and health-checked like any other, and refused at compile time where the platform has none. `gatel-http/tests/unix_socket.rs`, `gatel-state/src/probe.rs` |
-| Backends named by host rather than address | yes | done | `gatel-plan/src/upstream/target.rs`, `gatel-state/src/resolve.rs`, `gatel-http/tests/resolve.rs` |
+| Backends named by host rather than address | yes | done | `gatel-compile/src/upstream/target.rs`, `gatel-state/src/resolve.rs`, `gatel-http/tests/resolve.rs` |
 | A name's addresses refreshed without a reload, and without resetting health or pools | yes | done | the name is the endpoint's identity; `gatel-state/src/resolve.rs`, `tests/stability.rs` |
 | Retry with a replayed body | yes | done | `retry mode="replay"` buffers a body up to the size the operator named and sends it again after a post-send failure; a body larger than that, or one with no declared length, is streamed and not replayed. `gatel-http/tests/retry.rs` |
 | A per-attempt deadline, so one slow endpoint cannot spend the whole budget | yes | done | `per-try`; `gatel-http/tests/retry.rs` |
@@ -254,7 +254,7 @@ pool, and giving it a private HTTP client would have meant a second dialling
 path with its own timeouts, no pooling and no health — the thing the proxy
 exists to avoid.
 
-It was closed by adding the seam rather than the shortcut. `gatel-plan` now
+The `gatel-plugin-runtime` package
 declares what it means to ask an upstream a question about a request
 (`Ask`/`Answer`/`Upstreams` in `subrequest.rs`), `gatel-state` implements it on
 the runtimes that already own the pools, and `BuildContext` hands a directive
@@ -292,7 +292,26 @@ See [CERTON.md](CERTON.md) for the exact policy, persistence and publication spl
 ### File worker capacity
 
 File resolution, opening and metadata checks, precompressed sibling checks and
-inline reads share a process limit of 64 queued or running blocking jobs.
+inline reads share 64 slots per host by default across configuration generations.
+Each embedded host has its own file queue and a separate budget for plugin jobs.
 A caller waiting longer than 100 ms for a slot gets a non-cacheable 503.
 The blocking closure owns its slot even if the HTTP request is cancelled.
 Directory enumeration and streaming reads still use Tokio filesystem I/O.
+
+## Route predicates and TLS sites
+
+A match condition can be negated with not-header, not-query, not-cookie,
+not-client-ip or not-tls. Each property negates only its own predicate.
+GET also matches HEAD. If path, method and predicate count tie, higher
+`priority` wins (signed 32-bit integer, default 0). For example,
+`route "/api" priority=10 { match header="x-canary=1"; respond "canary" }`
+wins over a default-priority route for the same path with a different header
+when both headers are present. Identical conditions remain an error.
+Tied rules require a proof of exclusion, such as a specific header value
+against absence of that header, or a subnet against a negated enclosing CIDR.
+
+HTTPS selects the site's client certificate verifier from SNI. An HTTP
+authority resolving to a different site receives 421. An internal leaf
+certificate enters its renewal window after two thirds of its lifetime.
+The next resource refresh prepares a new certificate. Embedded hosts without a watcher
+need to schedule reloads for this refresh to run.

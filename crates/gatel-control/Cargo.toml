@@ -1,0 +1,36 @@
+[package]
+name = "gatel-control"
+description = "Gatel file watcher and authenticated control-plane HTTP adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gatel-engine.workspace = true
+gatel-model.workspace = true
+gatel-plan.workspace = true
+gatel-observe.workspace = true
+notify.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+subtle = { version = "2.6.1", optional = true }
+serde_json = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+gatel-wal = { workspace = true, optional = true }
+
+[features]
+default = []
+admin-api = ["gatel-engine/admin-api", "dep:gatel-wal", "dep:zeroize", "dep:bytes", "dep:http", "dep:http-body", "dep:http-body-util", "dep:subtle", "dep:hyper", "dep:hyper-util", "dep:serde_json"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+gatel-engine = { workspace = true, features = ["test-util"] }
+gatel-kdl.workspace = true

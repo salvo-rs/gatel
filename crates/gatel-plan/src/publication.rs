@@ -48,6 +48,7 @@ impl<T: PublishGuard> PublishGuard for Option<T> {
         }
     }
 }
+#[cfg(test)]
 impl PublishGuard for gatel_plugin_runtime::blocking::Publication<'_> {
     fn published(self) {
         self.publish();

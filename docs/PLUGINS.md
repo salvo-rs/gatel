@@ -52,9 +52,10 @@ CGI 插件另有专用 `gatel-cgi-http` 适配层：共享固定脚本环境映�
 | `gatel-plugin-api` | 纯元数据、作用域、阶段、失败策略、组合约束和指纹 | 网络、任务、Salvo Handler、编译器、共享状态 |
 | `gatel-model` / `gatel-macros` | 配置节点、来源诊断、类型化解码 | 运行期副作用 |
 | `gatel-plugin-runtime` | 当前版本运行时 SDK：Directive、DirectiveConfig、BuildContext、Bundle、单后端句柄、后台任务工厂 | 编译器、监听器、网络传输实现 |
-| `gatel-plan` | Registry、规范化与编译；重导出 SDK 便于核心调用 | 插件业务实现 |
+| `gatel-compile` | Registry、规范化与编译，消费纯编译契约 | 插件业务实现 |
+| `gatel-plan` | 来源事务、发布与编译接口再导出 | HTTP 请求处理 |
 | `plugins/<name>` | 独立实现、测试、配置样例；按需声明运行时依赖 | 宿主 CLI、其他插件的内部实现 |
-| `gatel/src/plugins.rs` | 唯一宿主装配入口 | 按 validate/run/capabilities 分叉的注册逻辑 |
+| `gatel-engine/src/plugins.rs` | 唯一宿主装配入口 | 按 validate/run/capabilities 分叉的注册逻辑 |
 
 元数据与运行时 trait 已从 plan 抽离，独立维护模式包仅依赖 SDK，不依赖编译器。SDK 仍按宿主版本链接，不承诺稳定 ABI；`BuildContext.state: Any`、Secret/文件访问和进程级 telemetry 尚未完成能力收紧，不能称为完整隔离接口。
 
@@ -188,3 +189,39 @@ Server shutdown 在连接 drain 后封闭新的插件作用域注册，并并发
 5. **SDK 验收**：runtime bridge 已移出 plan；继续由至少一个有状态协议插件验证接口，并补第三方插件在仓库外独立构建的夹具。
 
 上述剩余项不是已实现能力。CGI 的进程树回收、协议流控和资源隔离仍需单独完成。
+
+
+## 编译契约与请求元数据
+
+gatel-plugin-api 中的 DirectiveSchema 解码生成 CompiledConfig。编译器只依赖这套契约。
+现有运行时插件由 gatel-plugin-runtime 在注册时适配。有状态插件通过 `state_compatibility()` 返回纯指纹，
+准备阶段才调用 `state()` 构造 DirectiveState。声明缺失或指纹不一致时，准备失败。
+只有类型和兼容性指纹都匹配时才可跨代复用。
+
+通过 `RequestContext::get(depot)` 读取路由身份。常规路由的站点、路由和执行标识由同一代请求共享。
+手动构造上下文时，`matched` 字段现在使用 `Option<Arc<RequestMatch>>`。
+
+HTTP 插件继续实现 Salvo Handler。宿主将中间件按编译顺序注册为 Salvo Router 的 hoop，
+将终端注册为 goal。插件使用 FlowCtrl 控制后续执行，通过 Depot 的类型化接口读写 RequestId 和 ResponseOrigin。网关自行生成的错误
+使用 ResponseOrigin::Gateway，代理返回的响应携带上游尝试次数。错误页按响应来源选择。
+
+Ask 的 body 是有界字节数组，timeout 只能缩短上游总时限。请求体与响应体各自最多
+64 KiB，超限会返回错误。发送后只允许重试没有正文的安全方法。内置 forward-auth
+继续使用空正文 GET。短文件读取使用宿主阻塞执行器的独立队列，默认每宿主 64 个名额，
+跨站点和配置代共享。通用插件任务的 jobs 与内存预算单独计算。取消调用不会提前释放已经开始的任务。
+
+## 裁剪标准指令
+
+`gatel-bundle-std` 默认启用全部六组指令。设置 `default-features = false` 后按需选择。
+所有组都通过相同的 Bundle 注册，注册项会参与构建指纹计算。
+
+| Cargo feature | 注册内容 |
+| --- | --- |
+| core | respond、redirect、headers、日志、指标、健康检查和常用请求控制 |
+| files | file-server、目录、Range 和预压缩文件选择 |
+| cache | cache 及条件请求处理 |
+| compress | encode 动态压缩 |
+| auth | basic-auth 和 forward-auth |
+| ratelimit | rate-limit |
+
+`gatel-engine` 保留 core，其余五项可以分别启用。CLI 默认保留完整标准包。

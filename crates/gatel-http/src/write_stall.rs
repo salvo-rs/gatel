@@ -11,7 +11,7 @@ use gatel_observe::metrics::Pressure;
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Either};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Sleep;
 
 use crate::connection_activity::{Body as Active, Request};
@@ -92,19 +92,51 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Transport<T> {
 
 type Item = Option<Result<Frame<Bytes>, salvo_core::BoxedError>>;
 
-// H2 flow control can stop polling a single response entirely. Its producer
-// owns the request guard and at most one frame, and waits for consumer demand
-// independently of the connection driver.
-pub(crate) struct Delivery {
-    demand: mpsc::Sender<oneshot::Sender<Item>>,
-    pending: Option<oneshot::Receiver<Item>>,
-    task: tokio::task::JoinHandle<()>,
-    done: bool,
-}
-impl Drop for Delivery {
-    fn drop(&mut self) {
-        self.task.abort();
+type StreamWork = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Hyper may stop polling a flow-controlled stream entirely. Drive a bounded
+/// number of registered stream futures with the connection, including during
+/// graceful drain. Dropping the connection cancels even pending upstream I/O.
+#[derive(Clone)]
+pub(crate) struct Registrar(mpsc::Sender<StreamWork>);
+
+pub(crate) type Registration = (Duration, Arc<Pressure>, Registrar);
+
+pub(crate) struct Driver(Option<mpsc::Receiver<StreamWork>>);
+
+impl Driver {
+    pub fn new(limit: Option<Duration>, pressure: Arc<Pressure>) -> (Self, Option<Registration>) {
+        let Some(limit) = limit else {
+            return (Self(None), None);
+        };
+        let (tx, rx) = mpsc::channel(16);
+        (Self(Some(rx)), Some((limit, pressure, Registrar(tx))))
     }
+
+    pub async fn run<F: Future>(self, connection: F) -> F::Output {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        let Some(mut registrations) = self.0 else {
+            return connection.await;
+        };
+        let mut streams = FuturesUnordered::new();
+        tokio::pin!(connection);
+        loop {
+            tokio::select! {
+                result = &mut connection => return result,
+                Some(stream) = registrations.recv() => streams.push(stream),
+                Some(()) = streams.next(), if !streams.is_empty() => {}
+            }
+        }
+    }
+}
+
+// A permit from poll_frame is Hyper's demand signal. Never poll another body
+// on a stalled stream once one frame is waiting for that permit.
+pub(crate) struct Delivery {
+    demand: Arc<Notify>,
+    frames: mpsc::Receiver<Item>,
+    pending: bool,
+    done: bool,
 }
 impl Body for Delivery {
     type Data = Bytes;
@@ -116,38 +148,42 @@ impl Body for Delivery {
         if self.done {
             return Poll::Ready(None);
         }
-        if self.pending.is_none() {
-            let (tx, rx) = oneshot::channel();
-            let _ = self.demand.try_send(tx);
-            self.pending = Some(rx);
+        if !self.pending {
+            self.demand.notify_one();
+            self.pending = true;
         }
-        let result = std::task::ready!(Pin::new(self.pending.as_mut().unwrap()).poll(cx));
-        self.pending = None;
-        let item = result.unwrap_or_else(|_| Some(Err(io::Error::from(io::ErrorKind::TimedOut).into())));
+        let item = std::task::ready!(self.frames.poll_recv(cx))
+            .unwrap_or_else(|| Some(Err(io::Error::from(io::ErrorKind::TimedOut).into())));
+        self.pending = false;
         self.done = !matches!(item, Some(Ok(_)));
         Poll::Ready(item)
     }
 }
 
-pub(crate) fn response<B>(
+pub(crate) async fn response<B>(
     inner: B,
     mut request: Request,
     h2: bool,
-    timeout: Option<(Duration, Arc<Pressure>)>,
+    timeout: Option<Registration>,
 ) -> Either<Active<B>, Delivery>
 where
     B: Body<Data = Bytes> + Send + Unpin + 'static,
     B::Error: Into<salvo_core::BoxedError> + Send,
 {
-    let Some((limit, pressure)) = timeout.filter(|_| !inner.is_end_stream()) else {
+    let Some((limit, pressure, registrar)) = timeout.filter(|_| !inner.is_end_stream()) else {
         return Either::Left(Active::new(inner, request));
     };
     request.age = Some(pressure.ages.begin());
     if !h2 {
         return Either::Left(Active::new(inner, request));
     };
-    let (demand, mut requests) = mpsc::channel::<oneshot::Sender<Item>>(1);
-    let task = tokio::spawn(async move {
+    // Reuse one demand permit and one response queue for the stream. The
+    // independent deadline must still fire if Hyper never polls us again.
+    let demand = Arc::new(Notify::new());
+    let requests = demand.clone();
+    let (tx, frames) = mpsc::channel(1);
+    let cancel = tx.clone();
+    let produce = async move {
         let _request = request;
         let mut inner = inner;
         loop {
@@ -157,15 +193,12 @@ where
             if item.is_none() {
                 drop(inner);
                 drop(_request);
-                if let Some(tx) = requests.recv().await {
-                    let _ = tx.send(None);
-                }
+                let _ = tx.send(None).await;
                 return;
             }
             let done = !matches!(item, Some(Ok(_)));
-            let tx = match tokio::time::timeout(limit, requests.recv()).await {
-                Ok(Some(tx)) => tx,
-                Ok(None) => return,
+            match tokio::time::timeout(limit, requests.notified()).await {
+                Ok(()) => (),
                 Err(_) => {
                     if matches!(item, Some(Ok(_))) {
                         pressure.stream_timeouts.increment();
@@ -173,15 +206,27 @@ where
                     return;
                 }
             };
-            if tx.send(item).is_err() || done {
+            if tx.send(item).await.is_err() || done {
                 return;
             }
         }
-    });
+    };
+    // An idle upstream has no write deadline. A reset still has to drop its
+    // pending read, even if the upstream never wakes its reader.
+    let stream = async move {
+        tokio::select! {
+            biased;
+            _ = cancel.closed() => {},
+            _ = produce => {},
+        }
+    };
+    // Registration waits only for the owning driver to accept the stream.
+    // A closed receiver means that connection teardown has already started.
+    let _ = registrar.0.send(Box::pin(stream)).await;
     Either::Right(Delivery {
         demand,
-        pending: None,
-        task,
+        frames,
+        pending: false,
         done: false,
     })
 }
@@ -208,16 +253,81 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stalled_h2_drops_request_without_another_poll() {
         let activity = Activity::new();
-        let mut body = response(
-            http_body_util::Full::new(Bytes::from_static(b"data")),
-            activity.request(),
-            true,
-            Some((Duration::from_secs(1), Arc::default())),
-        );
-        tokio::task::yield_now().await;
-        tokio::time::timeout(Duration::from_secs(3), activity.expired(Duration::from_secs(1)))
+        let (driver, registrar) = Driver::new(Some(Duration::from_secs(1)), Arc::default());
+        driver
+            .run(async {
+                let mut body = response(
+                    http_body_util::Full::new(Bytes::from_static(b"data")),
+                    activity.request(),
+                    true,
+                    registrar,
+                )
+                .await;
+                tokio::time::timeout(Duration::from_secs(3), activity.expired(Duration::from_secs(1)))
+                    .await
+                    .unwrap();
+                assert!(body.frame().await.unwrap().is_err());
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_idle_stream_does_not_await_an_upstream_frame() {
+        let activity = Activity::new();
+        let pressure = Arc::<Pressure>::default();
+        let (driver, registrar) = Driver::new(Some(Duration::from_secs(1)), pressure.clone());
+        driver
+            .run(async {
+                let upstream = http_body_util::StreamBody::new(futures_util::stream::pending::<
+                    Result<Frame<Bytes>, std::io::Error>,
+                >());
+                let body = response(upstream, activity.request(), true, registrar).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        activity.expired(Duration::from_millis(10))
+                    )
+                    .await
+                    .is_err()
+                );
+                drop(body);
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    activity.expired(Duration::from_millis(10)),
+                )
+                .await
+                .unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn connection_teardown_releases_all_pending_frames() {
+        let activity = Activity::new();
+        let (driver, registrar) = Driver::new(Some(Duration::from_secs(60)), Arc::default());
+        let mut bodies = driver
+            .run(async {
+                let mut responses = Vec::new();
+                for _ in 0..64 {
+                    responses.push(
+                        response(
+                            http_body_util::Full::new(Bytes::from_static(b"held")),
+                            activity.request(),
+                            true,
+                            registrar.clone(),
+                        )
+                        .await,
+                    );
+                }
+                responses
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(1), activity.expired(Duration::ZERO))
             .await
             .unwrap();
-        assert!(body.frame().await.unwrap().is_err());
+        for body in &mut bodies {
+            assert!(body.frame().await.unwrap().is_err());
+        }
     }
 }

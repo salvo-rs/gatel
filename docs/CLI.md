@@ -1,6 +1,13 @@
 # CLI 与生成的使用文档
 
-命令结构以 `crates/gatel/src/main.rs` 的 Clap 定义为唯一来源。`--help`、Shell 补全和 roff 手册使用同一命令树；它们描述当前 v2，不包含尚未恢复的旧命令。帮助/补全/手册生成不读取配置、不绑定端口、不修改信任库，也不自动安装生成物。`serve` 则会实际启动 HTTP 监听，见下文。
+命令结构以 `crates/gatel-cli/src/lib.rs` 的 Clap 定义为唯一来源。`--help`、Shell 补全和 roff 手册使用同一命令树；它们描述当前 v2，不包含尚未恢复的旧命令。帮助/补全/手册生成不读取配置、不绑定端口、不修改信任库，也不自动安装生成物。`serve` 则会实际启动 HTTP 监听，见下文。
+
+## 升级前检查
+
+- 从 `global` 块移除旧的 `log` 节点。此前该节点没有控制进程日志。使用环境变量 `GATEL_LOG=error` 和 `GATEL_LOG_FORMAT=json` 设置错误级别和 JSON 格式。站点的访问日志配置独立生效。
+- 运行 `gatel validate gatel.kdl`。同一路径上优先级相同、方法重叠的规则需要能证明互斥。检查 GET 与 HEAD 的交集，以及可以同时成立的不同请求头条件。
+- 使用多个 HTTPS 站点时，让客户端的 SNI 和 HTTP 主机名指向同一站点。跨站点的请求会收到 421。嵌入式宿主使用内部证书时需定期刷新，以便在到期前续签。
+- 使用管理 API 的客户端应区分检查点替换前失败和替换结果不明两种情况。重试条件见 [管理 API](ADMIN.md)。
 
 ## 运行时健康探测
 
@@ -75,9 +82,11 @@ gatel run gatel.kdl --checkpoint-journal /private/gatel-journal --checkpoint-ins
 双快照，随后文件 watcher 与可选 Admin 更新共用同一检查点会话。默认不开放 Admin 端口；
 如需管理接口，仍须另外提供监听和 token 文件参数。
 
-这是 **checkpoint-only 模式，不是 WAL 或幂等回执协议**：更新经激活并保存后才返回成功；
-崩溃若发生在保存前，重启可能回到旧检查点。HTTP 503 可能表示已生效但保存结果不明，
-不能盲重试。watcher 遇到非 CAS 提交错误会触发宿主排空并以 3 退出，不自动退回内存模式。
+该模式会先准备新配置，原子替换检查点并确认持久化，然后发布并激活新版本。
+进程可能在替换后、应答前退出，重启后会读取已保存的版本。此模式尚无 WAL 和幂等回执。
+HTTP 503 带有 x-gatel-durability 为 not-applied 时表示替换前失败，旧配置继续服务，修复存储后可以重试。
+持久化结果不明时应先核查磁盘状态。watcher 对替换前的存储失败保留旧版本并在下一轮重新尝试，
+遇到不确定结果会触发宿主排空并以 3 退出。
 实例不匹配、损坏、未覆盖日志或锁冲突均拒绝启动，不自动修复。
 
 **该模式的 `--dry-run` 会初始化/保存检查点并实际绑定资源，再关闭退出**，不是只读检查；
@@ -378,6 +387,6 @@ gatel man-page completions > gatel-completions.1
 
 正常的补全/手册内容只写 stdout，错误写 stderr。生成器先写内存，再统一处理实际输出及 flush 错误。该行为不改变 run/validate/explain 等现有命令的输出约定。
 
-验证见 `crates/gatel/tests/cli_artifacts.rs` 和 `src/cli_output.rs`：五种 Shell、所有当前业务子命令、当前选项/默认配置路径、确定性、无多余日志、非法调用、write/flush 失败。生成测试不等同于每种 Shell 的交互安装验收，也不等同于所有平台的 man 渲染验收。
+验证见 `crates/gatel/tests/cli_artifacts.rs` 和 `crates/gatel-cli/src/cli_output.rs`：五种 Shell、所有当前业务子命令、当前选项/默认配置路径、确定性、无多余日志、非法调用、write/flush 失败。生成测试不等同于每种 Shell 的交互安装验收，也不等同于所有平台的 man 渲染验收。
 
 2026-09-07：Windows 默认/全 feature 宿主测试和 Linux 全工作区测试通过；生成的 PowerShell 补全通过宿主 AST parser，Bash 补全通过 Linux `bash -n`，尚未逐项验收交互候选行为。

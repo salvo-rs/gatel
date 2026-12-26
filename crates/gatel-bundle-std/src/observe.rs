@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use gatel_model::{Code, Diagnostics, FromNode as _, Hasher, Node};
 use gatel_observe::Telemetry;
-use gatel_plan::{BuildContext, Directive, DirectiveConfig, DirectiveMeta};
+use gatel_plugin_runtime::{BuildContext, Directive, DirectiveConfig, DirectiveMeta};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -52,7 +52,7 @@ impl Directive for Metrics {
 
 struct MetricsHandler {
     telemetry: Arc<Telemetry>,
-    blocking: gatel_plan::blocking::Executor,
+    blocking: gatel_plugin_runtime::blocking::Executor,
 }
 
 #[async_trait]
@@ -248,7 +248,7 @@ mod tests {
             .build(BuildContext {
                 log_sinks: None,
                 secrets: Default::default(),
-                blocking: gatel_plan::blocking::Executor::process_default(),
+                blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
                 root: std::path::Path::new("."),
                 state: None,
                 telemetry,
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn both_are_terminals_so_nothing_runs_after_them() {
-        assert_eq!(Metrics.meta().role, gatel_plan::Role::Terminal);
-        assert_eq!(Health.meta().role, gatel_plan::Role::Terminal);
+        assert_eq!(Metrics.meta().role, gatel_plugin_runtime::Role::Terminal);
+        assert_eq!(Health.meta().role, gatel_plugin_runtime::Role::Terminal);
     }
 }

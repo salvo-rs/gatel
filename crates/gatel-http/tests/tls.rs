@@ -34,7 +34,12 @@ site "secure.example.com" {{
     let listener = committed.runtime.listeners.values().next().unwrap();
     assert!(listener.is_tls(), "an https listener must terminate TLS");
     // Offering h2 first is what lets a modern client skip a round trip.
-    let config = listener.tls.as_ref().unwrap();
+    let (_, config) = listener
+        .tls
+        .as_ref()
+        .unwrap()
+        .select(Some("secure.example.com"))
+        .unwrap();
     assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
 }
 
@@ -267,4 +272,79 @@ site "example.com" id="public" {{
             .any(|d| d.message.contains("has no certificate")),
         "{diagnostics}"
     );
+}
+
+#[tokio::test]
+async fn public_sni_does_not_inherit_or_bypass_private_client_auth() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let gateway = Gateway::new("tls-isolated");
+    let port = free_port();
+    let generated =
+        rcgen::generate_simple_self_signed(vec!["public.example.com".into(), "private.example.com".into()])
+            .unwrap();
+    std::fs::write(gateway.directory.join("cert.pem"), generated.cert.pem()).unwrap();
+    write_key(
+        &gateway.directory.join("key.pem"),
+        &generated.signing_key.serialize_pem(),
+    );
+    let tls = r#"tls cert="cert.pem" key="key.pem""#;
+    let outcome = gateway
+        .apply(&format!(
+            r#"
+global {{ https "127.0.0.1:{port}" }}
+site "public.example.com" {{
+    {tls}
+    route "/" {{ respond "public" }}
+}}
+site "private.example.com" {{
+    {tls} {{ client-auth "required" ca="cert.pem"; }}
+    route "/" {{ respond "private" }}
+}}
+"#
+        ))
+        .await;
+    assert!(matches!(outcome, Outcome::Started { .. }), "{outcome:?}");
+    let cert = gatel_tls::Certificate::from_pem_files(
+        &gateway.directory.join("cert.pem"),
+        &gateway.directory.join("key.pem"),
+    )
+    .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.certified.cert[0].clone()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(gatel_tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    for (host, status) in [("public.example.com", 200), ("private.example.com", 421)] {
+        let tcp = tokio::net::TcpStream::connect(gateway.address()).await.unwrap();
+        let mut stream = connector
+            .connect("public.example.com".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        stream
+            .write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status}")), "{answer}");
+        assert!(!answer.ends_with("private"));
+    }
+    // Both names match the server certificate. Only the private SNI must
+    // fail without a client identity. In TLS 1.3 the alert may arrive on read.
+    let tcp = tokio::net::TcpStream::connect(gateway.address()).await.unwrap();
+    if let Ok(mut stream) = connector
+        .connect("private.example.com".try_into().unwrap(), tcp)
+        .await
+    {
+        let _ = stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: private.example.com\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await;
+        assert!(answer.is_empty(), "private site accepted anonymous request");
+    }
+    gateway.stop().await;
 }

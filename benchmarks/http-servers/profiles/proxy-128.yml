@@ -1,0 +1,4 @@
+services:
+  gatel-proxy:
+    volumes:
+      - ./configs/gatel-proxy-128.kdl:/etc/gatel/gatel.kdl:ro

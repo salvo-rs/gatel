@@ -72,7 +72,7 @@ impl<R> GenerationStore<R> {
         };
         let mut observed = Snapshot::new();
         for source in sources {
-            observed.insert((*source).clone());
+            observed.insert_shared(source);
         }
         ConfigurationCapture {
             version,

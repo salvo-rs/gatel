@@ -167,6 +167,7 @@ fn identity(
         crate::certificate::read_bounded(&key.resolve_path(root)?, crate::certificate::Secrecy::Private)
             .map_err(|error| format!("cannot read the client key: {error}"))?;
 
+    let key_bytes = zeroize::Zeroizing::new(key_bytes);
     let chain = crate::certificate::read_chain(&cert_bytes, "client certificate")?;
     let key = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|error| match error {
         pem::Error::NoItemsFound => "the client key file contains no private key".to_string(),

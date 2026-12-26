@@ -72,12 +72,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atomic-waker"
-version = "1.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
-
-[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -360,16 +354,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
-name = "errno"
-version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
-dependencies = [
- "libc",
- "windows-sys",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -385,12 +369,6 @@ dependencies = [
  "miniz_oxide",
  "zlib-rs",
 ]
-
-[[package]]
-name = "fnv"
-version = "1.0.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "form_urlencoded"
@@ -471,12 +449,11 @@ dependencies = [
  "gatel-model",
  "gatel-observe",
  "gatel-password",
- "gatel-plan",
+ "gatel-plugin-runtime",
  "http",
  "http-body",
  "http-body-util",
  "httpdate",
- "hyper",
  "pin-project-lite",
  "salvo_core",
  "tokio",
@@ -490,6 +467,14 @@ name = "gatel-cgi-protocol"
 version = "0.2.0"
 dependencies = [
  "http",
+]
+
+[[package]]
+name = "gatel-compile"
+version = "0.2.0"
+dependencies = [
+ "gatel-model",
+ "gatel-plugin-api",
 ]
 
 [[package]]
@@ -537,6 +522,7 @@ name = "gatel-model"
 version = "0.2.0"
 dependencies = [
  "blake3",
+ "zeroize",
 ]
 
 [[package]]
@@ -559,12 +545,9 @@ dependencies = [
 name = "gatel-plan"
 version = "0.2.0"
 dependencies = [
- "gatel-macros",
+ "gatel-compile",
  "gatel-model",
  "gatel-observe",
- "gatel-plugin-api",
- "gatel-plugin-runtime",
- "salvo_core",
 ]
 
 [[package]]
@@ -583,6 +566,7 @@ dependencies = [
  "gatel-plugin-api",
  "salvo_core",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -616,25 +600,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 7.2.0",
-]
-
-[[package]]
-name = "h2"
-version = "0.4.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
-dependencies = [
- "atomic-waker",
- "bytes",
- "fnv",
- "futures-core",
- "futures-sink",
- "http",
- "indexmap",
- "slab",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -701,12 +666,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "httparse"
-version = "1.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
-
-[[package]]
 name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -727,16 +686,10 @@ version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
- "atomic-waker",
  "bytes",
- "futures-channel",
- "futures-core",
- "h2",
  "http",
  "http-body",
- "httparse",
  "httpdate",
- "itoa",
  "pin-project-lite",
  "smallvec",
  "tokio",
@@ -1158,9 +1111,8 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "salvo-serde-util"
-version = "2.0.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5769304f3792d8a0251514cbe193152b19c0df4df6c159d3dc063551ee033fd"
+version = "2.0.0-rc.3"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=7cc0d2546e18323f4af031d8d592625b7a7542ff#7cc0d2546e18323f4af031d8d592625b7a7542ff"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1170,9 +1122,8 @@ dependencies = [
 
 [[package]]
 name = "salvo_core"
-version = "2.0.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c536745a6ec8a89e4caf3b3bdbb576b6f0b7025afcfc7875ae2f446f5ca982d"
+version = "2.0.0-rc.3"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=7cc0d2546e18323f4af031d8d592625b7a7542ff#7cc0d2546e18323f4af031d8d592625b7a7542ff"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1203,9 +1154,8 @@ dependencies = [
 
 [[package]]
 name = "salvo_macros"
-version = "2.0.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ab0946edadde6d3f085d716a0460b25efb9edbe770a7c061335676f24b59520"
+version = "2.0.0-rc.3"
+source = "git+https://github.com/salvo-rs/salvo.git?rev=7cc0d2546e18323f4af031d8d592625b7a7542ff#7cc0d2546e18323f4af031d8d592625b7a7542ff"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1278,16 +1228,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "signal-hook-registry"
-version = "1.4.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
-dependencies = [
- "errno",
- "libc",
-]
 
 [[package]]
 name = "simd-adler32"
@@ -1416,7 +1356,6 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys",
@@ -1442,7 +1381,6 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
- "libc",
  "pin-project-lite",
  "tokio",
 ]

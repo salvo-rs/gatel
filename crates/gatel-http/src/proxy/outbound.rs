@@ -79,12 +79,8 @@ pub(crate) fn validate_request_authority(
 }
 
 /// Extract the validated authority (`host[:port]` or `[ipv6][:port]`) the client asked for.
-pub(super) fn client_authority(request: &Request) -> String {
-    validate_request_authority(request)
-        .ok()
-        .flatten()
-        .map(|a| a.as_str().to_owned())
-        .unwrap_or_default()
+pub(super) fn client_authority(request: &Request) -> Option<http::uri::Authority> {
+    validate_request_authority(request).ok().flatten()
 }
 
 fn fallback_authority(spec: &gatel_plan::Upstream, endpoint: &Endpoint) -> String {
@@ -95,6 +91,37 @@ fn fallback_authority(spec: &gatel_plan::Upstream, endpoint: &Endpoint) -> Strin
         return "localhost".to_string();
     }
     endpoint.target.describe()
+}
+
+fn replay_with_trailers(bytes: Bytes, fields: &http::HeaderMap) -> Body {
+    let mut trailers = fields.clone();
+    for name in HOP_BY_HOP
+        .into_iter()
+        .chain(CLIENT_FORWARDING)
+        .chain(["host", "content-length"])
+    {
+        trailers.remove(name);
+    }
+    Full::new(bytes)
+        .map_err(|never| -> BoxError { match never {} })
+        .with_trailers(std::future::ready(Some(Ok(trailers))))
+        .boxed()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn replay_keeps_request_trailers_on_every_attempt() {
+    let mut fields = http::HeaderMap::new();
+    fields.insert("x-checksum", http::HeaderValue::from_static("ok"));
+    fields.insert("connection", http::HeaderValue::from_static("close"));
+    for _ in 0..2 {
+        let mut body = replay_with_trailers(Bytes::from_static(b"test"), &fields);
+        assert_eq!(body.frame().await.unwrap().unwrap().data_ref().unwrap(), "test");
+        let end = body.frame().await.unwrap().unwrap().into_trailers().unwrap();
+        assert_eq!(end["x-checksum"], "ok");
+        assert_eq!(end.len(), 1);
+        assert!(body.frame().await.is_none());
+    }
 }
 
 impl ProxyTerminal {
@@ -111,10 +138,12 @@ impl ProxyTerminal {
         payload: &Payload,
     ) -> Result<http::Request<Body>, ProxyError> {
         let protocol = self.upstream.spec.protocol;
+        let fallback;
         let effective_authority = if authority.is_empty() {
-            fallback_authority(&self.upstream.spec, endpoint)
+            fallback = fallback_authority(&self.upstream.spec, endpoint);
+            &fallback
         } else {
-            authority.to_string()
+            authority
         };
 
         let mut builder = match protocol {
@@ -172,7 +201,7 @@ impl ProxyTerminal {
         if protocol == UpstreamProtocol::Http1 {
             headers.insert(
                 http::header::HOST,
-                http::HeaderValue::from_str(&effective_authority).map_err(|_| {
+                http::HeaderValue::from_str(effective_authority).map_err(|_| {
                     ProxyError::Upstream("the request host is not a valid header value".into())
                 })?,
             );
@@ -182,7 +211,7 @@ impl ProxyTerminal {
         // an untrusted chain along would let a client choose its own identity
         // at the next hop.
         if let Some(ip) = client_ip
-            && let Ok(value) = http::HeaderValue::from_str(&ip.to_string())
+            && let Ok(value) = http::HeaderValue::from_maybe_shared(Bytes::from(ip.to_string()))
         {
             headers.insert("x-forwarded-for", value);
         }
@@ -212,7 +241,15 @@ impl ProxyTerminal {
         // rather than moved, because the next attempt may need it too.
         let body = match payload {
             Payload::Empty => Full::new(Bytes::new()).map_err(|never| match never {}).boxed(),
-            Payload::Buffered(bytes) => Full::new(bytes.clone()).map_err(|never| match never {}).boxed(),
+            Payload::Buffered(bytes, trailers) => {
+                if protocol == UpstreamProtocol::Http2
+                    && let Some(trailers) = trailers
+                {
+                    replay_with_trailers(bytes.clone(), trailers)
+                } else {
+                    Full::new(bytes.clone()).map_err(|never| match never {}).boxed()
+                }
+            }
             Payload::Streaming => request
                 .take_body()
                 .map_err(|error| Box::new(error) as BoxError)
@@ -247,7 +284,11 @@ impl ProxyTerminal {
             .get_all(http::header::CONNECTION)
             .iter()
             .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(',').map(|token| token.trim().to_ascii_lowercase()))
+            .flat_map(|value| value.split(',').map(str::trim))
+        // Already stripped unconditionally. The usual keep-alive header
+        // requires no allocation.
+        .filter(|token| !token.eq_ignore_ascii_case("keep-alive"))
+        .map(str::to_ascii_lowercase)
             .collect();
         for (name, value) in &parts.headers {
             let lower = name.as_str();
@@ -294,7 +335,11 @@ pub(super) fn connection_tokens(request: &Request) -> Vec<String> {
         .get_all(http::header::CONNECTION)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(',').map(|token| token.trim().to_ascii_lowercase()))
+        .flat_map(|value| value.split(',').map(str::trim))
+        // Already stripped unconditionally. The usual keep-alive header
+        // requires no allocation.
+        .filter(|token| !token.eq_ignore_ascii_case("keep-alive"))
+        .map(str::to_ascii_lowercase)
         .collect()
 }
 

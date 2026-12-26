@@ -16,8 +16,9 @@ async-compression.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
 tokio-util.workspace = true
 
 [dev-dependencies]
 http-body.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time", "net"] }

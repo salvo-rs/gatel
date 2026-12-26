@@ -7,8 +7,8 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use gatel_model::{Code, Diagnostic, Diagnostics, Hasher, Node};
-use gatel_plan::{Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes, parse_cidr};
+use gatel_model::{Code, Diagnostic, Diagnostics, Hasher, Node, parse_cidr};
+use gatel_plugin_runtime::{Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -20,7 +20,7 @@ struct Network {
 
 impl Network {
     fn contains(&self, ip: IpAddr) -> bool {
-        gatel_plan::ip_in_network(ip, self.address, self.prefix)
+        gatel_model::ip_in_network(ip, self.address, self.prefix)
     }
 
     fn describe(&self) -> String {
@@ -44,7 +44,7 @@ impl DirectiveConfig for Config {
         });
     }
 
-    fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+    fn build(&self, _cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
         Ok(Arc::new(IpFilterHandler {
             allow: self.allow.clone(),
             deny: self.deny.clone(),
@@ -154,7 +154,7 @@ impl Handler for IpFilterHandler {
     ) {
         // The dispatcher decided which address to believe. A request with no
         // address at all cannot be checked, so it is refused.
-        let permitted = gatel_plan::RequestContext::get(depot)
+        let permitted = gatel_plugin_runtime::RequestContext::get(depot)
             .and_then(|context| context.client_ip)
             .is_some_and(|ip| self.permits(ip));
         if permitted {
@@ -177,11 +177,11 @@ mod tests {
     use super::*;
 
     /// A context with nothing in it, for a directive that needs nothing.
-    fn empty_context() -> gatel_plan::BuildContext<'static> {
-        gatel_plan::BuildContext {
+    fn empty_context() -> gatel_plugin_runtime::BuildContext<'static> {
+        gatel_plugin_runtime::BuildContext {
             log_sinks: None,
             secrets: Default::default(),
-            blocking: gatel_plan::blocking::Executor::process_default(),
+            blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
             telemetry: crate::testing::telemetry(),
             upstreams: crate::testing::no_upstreams(),
             root: std::path::Path::new("."),

@@ -11,29 +11,36 @@ repository.workspace = true
 gatel-model.workspace = true
 gatel-macros.workspace = true
 gatel-observe.workspace = true
-gatel-plan.workspace = true
+gatel-plugin-runtime.workspace = true
 
-async-compression.workspace = true
-gatel-password.workspace = true
+async-compression = { workspace = true, optional = true }
+gatel-password = { workspace = true, optional = true }
 bytes.workspace = true
 http.workspace = true
-httpdate.workspace = true
-url.workspace = true
+httpdate = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 futures-util.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
-hyper.workspace = true
 pin-project-lite.workspace = true
 salvo_core.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+tokio-util = { workspace = true, optional = true }
 tracing.workspace = true
 
 [dev-dependencies]
+url.workspace = true
+gatel-plan.workspace = true
 bcrypt.workspace = true
 # `start_paused` lets the timeout tests run in milliseconds rather than minutes.
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 
 [features]
-default = []
-argon2 = ["gatel-password/argon2"]
+default = ["core", "files", "auth", "cache", "compress", "ratelimit"]
+core = []
+files = ["dep:httpdate","dep:tokio-util"]
+cache = ["dep:httpdate","dep:url"]
+compress = ["dep:async-compression","dep:tokio-util"]
+auth = ["dep:gatel-password"]
+ratelimit = []
+argon2 = ["auth", "gatel-password/argon2"]

@@ -137,20 +137,21 @@ impl DirectiveConfig for Config {
         hash.update_u64(self.max_buffer);
         hash.update_opt_str(self.remote_root.as_deref());
     }
-    fn state(&self) -> Option<DirectiveState> {
+    fn state_compatibility(&self) -> Option<gatel_model::Fingerprint> {
         let mut hash = Hasher::new();
         hash.update_str("gatel-cgi-capacity-v2");
         hash.update_u64(self.concurrency as u64);
+        Some(hash.finish())
+    }
+
+    fn state(&self) -> Option<DirectiveState> {
         let concurrency = self.concurrency as usize;
-        Some(DirectiveState {
-            compatibility: hash.finish(),
-            create: Box::new(move || {
-                Arc::new(Capacity {
-                    http: Arc::new(Semaphore::new(concurrency)),
-                    process: Arc::new(Semaphore::new(concurrency)),
-                })
-            }),
-        })
+        Some(DirectiveState::new(self.state_compatibility()?, move || {
+            Arc::new(Capacity {
+                http: Arc::new(Semaphore::new(concurrency)),
+                process: Arc::new(Semaphore::new(concurrency)),
+            })
+        }))
     }
     fn prepare(&self, cx: BuildContext<'_>) -> Result<gatel_plugin_runtime::PreparedDirective, String> {
         let script = Script::resolve(
@@ -511,7 +512,7 @@ impl Handler for Terminal {
                 response.stream(stream);
             }
             Err(status) => {
-                depot.insert("gatel.generated", true);
+                depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
                 response.status_code(status);
                 if request.method() != http::Method::HEAD {
                     let _ = response.write_body("CGI request failed\n");

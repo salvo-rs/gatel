@@ -21,7 +21,7 @@ pub fn telemetry() -> &'static Arc<Telemetry> {
 /// A directive that does ask gets a real one from a test that sets a backend
 /// up; there is deliberately no fake that answers, because a fake verdict
 /// would prove nothing about the path a verdict actually takes.
-pub fn no_upstreams() -> &'static gatel_plan::SharedUpstreams {
-    static UPSTREAMS: OnceLock<gatel_plan::SharedUpstreams> = OnceLock::new();
-    UPSTREAMS.get_or_init(|| Arc::new(gatel_plan::NoUpstreams))
+pub fn no_upstreams() -> &'static gatel_plugin_runtime::SharedUpstreams {
+    static UPSTREAMS: OnceLock<gatel_plugin_runtime::SharedUpstreams> = OnceLock::new();
+    UPSTREAMS.get_or_init(|| Arc::new(gatel_plugin_runtime::NoUpstreams))
 }

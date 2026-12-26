@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gatel_macros::FromNode;
 use gatel_model::{ByteSize, Code, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{Directive, DirectiveConfig, DirectiveMeta};
+use gatel_plugin_runtime::{Directive, DirectiveConfig, DirectiveMeta};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -36,7 +36,7 @@ impl DirectiveConfig for Config {
         hasher.update_opt_str(self.content_type.as_deref());
     }
 
-    fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+    fn build(&self, _cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
         Ok(Arc::new(RespondHandler {
             status: self.status,
             body: self.body.clone(),

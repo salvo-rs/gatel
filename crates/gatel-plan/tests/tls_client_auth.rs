@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use gatel_model::{Code, Diagnostics, Hasher, Node, Snapshot, SourceId, SourceRev, SourceSnapshot};
 use gatel_plan::{Bundle, Directive, DirectiveConfig, DirectiveMeta, Registry, Spec, normalize};
-use salvo_core::Handler;
 
 struct Respond(DirectiveMeta);
 struct RespondConfig;
@@ -12,10 +11,6 @@ struct RespondConfig;
 impl DirectiveConfig for RespondConfig {
     fn hash_into(&self, hasher: &mut Hasher) {
         hasher.update_str("respond");
-    }
-
-    fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
-        Err("not built in compiler tests".into())
     }
 
     fn describe(&self) -> String {

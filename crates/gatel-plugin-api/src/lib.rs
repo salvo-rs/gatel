@@ -3,6 +3,9 @@
 use std::fmt;
 
 use gatel_model::Hasher;
+pub mod blocking;
+mod schema;
+pub use schema::{Bundle, CompiledConfig, DirectiveSchema, StateSpec};
 mod effects;
 pub use effects::Effect;
 

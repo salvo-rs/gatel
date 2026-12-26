@@ -187,3 +187,25 @@ fn cargo_packages_and_verifies_a_complete_isolated_workspace_without_publishing(
         );
     }
 }
+
+#[test]
+fn host_publication_includes_the_optional_storage_edge() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let (_, packages) = super::read(root).unwrap();
+    let positions = [
+        "gatel-compile",
+        "gatel-plan",
+        "gatel-wal",
+        "gatel-engine",
+        "gatel-control",
+        "gatel-cli",
+        "gatel",
+    ]
+    .map(|package| {
+        packages
+            .iter()
+            .position(|name| name == package)
+            .expect("missing host package")
+    });
+    assert!(positions.windows(2).all(|p| p[0] < p[1]), "{packages:?}");
+}

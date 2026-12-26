@@ -22,7 +22,7 @@ pub use client::ClientTls;
 pub use internal::InternalCa;
 /// Re-exported so nothing above this crate has to name rustls directly.
 pub use rustls::ServerConfig;
-pub use server::{TlsPreparation, prepare_listener, prepare_listener_observed};
+pub use server::{ListenerTls, TlsPreparation, prepare_listener, prepare_listener_observed};
 pub use server_material::ServerMaterial;
 pub use store::{CertificateStore, SniResolver};
 pub use tokio_rustls::TlsAcceptor;

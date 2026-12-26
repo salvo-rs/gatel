@@ -19,10 +19,28 @@ use crate::directive::Registry;
 use crate::normalize::normalize;
 use crate::plan::{BindingChange, Plan, compile, diff_bindings};
 
+mod durable;
 #[path = "generation_version.rs"]
 mod version;
+pub use version::WriteScope;
 
-struct CandidateBase<R> {
+/// Full snapshots must include every observed source. A scoped submission
+/// replaces only the supplied contributions against the last accepted union.
+/// Both modes check the entire observed Version, including rejected revisions.
+#[derive(Clone, Copy)]
+pub enum Submission<'a> {
+    Complete(&'a Snapshot),
+    Sources(&'a Snapshot),
+}
+
+impl<'a> From<&'a Snapshot> for Submission<'a> {
+    fn from(snapshot: &'a Snapshot) -> Self {
+        Self::Complete(snapshot)
+    }
+}
+
+struct CandidateBase<'a, R> {
+    scope: Option<&'a Snapshot>,
     expected_head: RevVector,
     base_generation: Generation,
     previous: Option<Arc<Committed<R>>>,
@@ -281,13 +299,28 @@ struct State<R> {
     /// The newest source revisions anyone has observed, which is what makes a
     /// slow candidate detect that it was overtaken.
     head: RevVector,
+    /// Last successful input, including semantic NoOps. On recovery start
+    /// from the proven serving input, never unverified checkpoint intent.
+    accepted: Arc<Snapshot>,
     /// Latest admitted source intent, including failed configuration. Arc keeps
     /// readers and replacement cleanup from cloning/dropping trees under locks.
     intent: std::collections::BTreeMap<gatel_model::SourceId, Arc<gatel_model::SourceSnapshot>>,
     last_failure: Option<Failure>,
+    source_failures: std::collections::BTreeMap<gatel_model::SourceId, Failure>,
 }
 
 impl<R> State<R> {
+    fn accepted_scope(&mut self, scope: Option<&Snapshot>) {
+        if let Some(changed) = scope {
+            for source in changed.sources() {
+                self.source_failures.remove(&source.source);
+            }
+        } else {
+            self.source_failures.clear();
+        }
+        self.last_failure = self.source_failures.values().max_by_key(|f| f.at).cloned();
+    }
+
     fn validate_candidate(&self, expected: &RevVector, base: Generation) -> Result<(), Outcome> {
         if self.sealed {
             return Err(Outcome::Stale(StaleReason::Sealed));
@@ -325,6 +358,10 @@ pub use writer::{SourceWriteError, SourceWriter};
 
 /// Holds the current generation and serializes commits.
 pub struct GenerationStore<R> {
+    // Serializes the final version check and durable write with mutations,
+    // without ever blocking current() or status() on storage.
+    writers: std::sync::Mutex<()>,
+    staged: bool,
     state: RwLock<State<R>>,
     source_limit: std::num::NonZeroUsize,
     allowed_sources: Option<std::collections::BTreeSet<gatel_model::SourceId>>,
@@ -346,6 +383,8 @@ impl<R> GenerationStore<R> {
     /// allow old revisions to reappear. This does not bound source payloads.
     pub fn with_source_limit(source_limit: std::num::NonZeroUsize) -> Self {
         Self {
+            writers: Default::default(),
+            staged: false,
             source_limit,
             allowed_sources: None,
             state: RwLock::new(State {
@@ -355,9 +394,17 @@ impl<R> GenerationStore<R> {
                 current: None,
                 head: RevVector::default(),
                 intent: Default::default(),
+                accepted: Arc::new(Snapshot::new()),
                 last_failure: None,
+                source_failures: Default::default(),
             }),
         }
+    }
+
+    /// Last rejected scoped submission for this source in this process.
+    /// A successful unrelated update does not clear the diagnostic.
+    pub fn source_failure(&self, source: &gatel_model::SourceId) -> Option<Failure> {
+        self.read().source_failures.get(source).cloned()
     }
 
     pub fn boot_id(&self) -> BootId {
@@ -417,6 +464,7 @@ impl<R> GenerationStore<R> {
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, State<R>> {
+        let _writer = self.writers.lock().unwrap_or_else(|p| p.into_inner());
         self.state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -441,10 +489,10 @@ impl<R> GenerationStore<R> {
     /// A conflict never observes the supplied revisions or invokes preparation.
     /// Once admitted, normal stale checks still protect preparation and commit.
     /// This is not authorization, source revision allocation, or persistence.
-    pub fn attempt_if<P>(
+    pub fn attempt_if<'a, P>(
         &self,
         expected: &Version,
-        snapshot: &Snapshot,
+        snapshot: impl Into<Submission<'a>>,
         registry: &Registry,
         prepare: P,
     ) -> Result<Outcome, Conflict>
@@ -470,10 +518,10 @@ impl<R> GenerationStore<R> {
 
     /// Version-conditional resource refresh, with the same observation and
     /// publication fencing as `attempt_if`.
-    pub fn refresh_if<P>(
+    pub fn refresh_if<'a, P>(
         &self,
         expected: &Version,
-        snapshot: &Snapshot,
+        snapshot: impl Into<Submission<'a>>,
         registry: &Registry,
         prepare: P,
     ) -> Result<Outcome, Conflict>
@@ -489,13 +537,14 @@ impl<R> GenerationStore<R> {
         snapshot: &Snapshot,
         registry: &Registry,
         prepare: P,
-        base: CandidateBase<R>,
+        base: CandidateBase<'_, R>,
     ) -> Outcome
     where
         P: FnOnce(Preparation<'_, R>) -> Result<R, String>,
         R: crate::publication::PublishRuntime,
     {
         let CandidateBase {
+            scope,
             expected_head,
             base_generation,
             previous,
@@ -507,6 +556,7 @@ impl<R> GenerationStore<R> {
                 if let Err(stale) = self.record_failure(
                     &expected_head,
                     base_generation,
+                    scope,
                     "normalize",
                     format!("{} problems", diagnostics.error_count()),
                 ) {
@@ -530,20 +580,23 @@ impl<R> GenerationStore<R> {
             && committed.plan_hash() == plan.plan_hash()
             && !refresh
         {
+            let accepted = Arc::new(snapshot.clone());
             let mut state = self.write();
             if let Err(stale) = state.validate_candidate(&expected_head, base_generation) {
                 return stale;
             }
-            state.last_failure = None;
-            return Outcome::NoOp {
-                generation: state.generation,
-            };
+            let retired = std::mem::replace(&mut state.accepted, accepted);
+            state.accepted_scope(scope);
+            let generation = state.generation;
+            drop(state);
+            drop(retired);
+            return Outcome::NoOp { generation };
         }
 
         let Some(next_generation) = base_generation.next() else {
             let message = "generation counter exhausted".to_string();
             if let Err(stale) =
-                self.record_failure(&expected_head, base_generation, "prepare", message.clone())
+                self.record_failure(&expected_head, base_generation, scope, "prepare", message.clone())
             {
                 return stale;
             }
@@ -561,7 +614,7 @@ impl<R> GenerationStore<R> {
             Ok(runtime) => runtime,
             Err(message) => {
                 if let Err(stale) =
-                    self.record_failure(&expected_head, base_generation, "prepare", message.clone())
+                    self.record_failure(&expected_head, base_generation, scope, "prepare", message.clone())
                 {
                     return stale;
                 }
@@ -569,7 +622,7 @@ impl<R> GenerationStore<R> {
             }
         };
 
-        // Deep-copy trees outside the generation/publication locks. Pin them
+        // Share immutable source trees outside the publication locks. Pin them
         // with this runtime so later failed intent cannot contaminate recovery
         // input, and old readers retain their own generation's provenance.
         let sources = Arc::new(snapshot.clone());
@@ -593,13 +646,17 @@ impl<R> GenerationStore<R> {
         });
         // Allocate before locking shared runtime state. Publication itself only
         // swaps owned values; no fallible preparation or plugin callbacks here.
-        let publication = committed.runtime.begin_publication();
+        let publication = (!self.staged).then(|| committed.runtime.begin_publication());
         state.generation = next_generation;
+        let retired = std::mem::replace(&mut state.accepted, committed.sources.clone());
         state.current = Some(committed.clone());
-        state.last_failure = None;
+        state.accepted_scope(scope);
         drop(state);
         crate::publication::PublishGuard::published(publication);
-        committed.runtime.finish_publication();
+        drop(retired);
+        if !self.staged {
+            committed.runtime.finish_publication();
+        }
 
         if first {
             Outcome::Started {
@@ -617,12 +674,13 @@ impl<R> GenerationStore<R> {
         &self,
         expected: &RevVector,
         base: Generation,
+        scope: Option<&Snapshot>,
         stage: &'static str,
         summary: String,
     ) -> Result<(), Outcome> {
         let mut state = self.write();
         state.validate_candidate(expected, base)?;
-        state.last_failure = Some(Failure {
+        let failure = Failure {
             attempts: state
                 .last_failure
                 .as_ref()
@@ -630,7 +688,15 @@ impl<R> GenerationStore<R> {
             stage,
             summary,
             at: Instant::now(),
-        });
+        };
+        if let Some(changed) = scope {
+            for source in changed.sources() {
+                state
+                    .source_failures
+                    .insert(source.source.clone(), failure.clone());
+            }
+        }
+        state.last_failure = Some(failure);
         Ok(())
     }
 }
@@ -702,7 +768,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use gatel_model::{Hasher, Node, Origin, Scalar, SourceId, SourceRev, SourceSnapshot, Value};
-    use salvo_core::Handler;
 
     use super::*;
     use crate::directive::{Bundle, Directive, DirectiveConfig, DirectiveMeta, Registry};
@@ -713,10 +778,6 @@ mod tests {
     impl DirectiveConfig for RespondConfig {
         fn hash_into(&self, hasher: &mut Hasher) {
             hasher.update_str(&self.0);
-        }
-
-        fn build(&self, _cx: crate::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
-            Err("not built in tests".into())
         }
 
         fn describe(&self) -> String {

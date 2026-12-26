@@ -25,6 +25,68 @@ pub(crate) fn read(root: &Path) -> Result<BTreeMap<String, Package>, String> {
     parse(&output.stdout)
 }
 
+/// Include normal and build edges under every target and optional feature.
+/// The package list alone cannot detect a runtime hidden behind a helper.
+pub(crate) fn check_compiler_tree(root: &Path) -> Result<(), String> {
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .current_dir(root)
+        .args([
+            "tree",
+            "--locked",
+            "--offline",
+            "--target",
+            "all",
+            "--all-features",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+            "-p",
+            "gatel-compile",
+            "-p",
+            "gatel-plan",
+            "-p",
+            "gatel-model",
+            "-p",
+            "gatel-plugin-api",
+            "-p",
+            "gatel-wal",
+        ])
+        .output()
+        .map_err(|e| format!("cannot inspect compiler dependency tree: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo tree failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    check_tree(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn check_tree(tree: &str) -> Result<(), String> {
+    for name in tree.lines().filter_map(|line| line.split_whitespace().next()) {
+        if matches!(
+            name,
+            "tokio"
+                | "hyper"
+                | "salvo_core"
+                | "rustls"
+                | "gatel-macros"
+                | "gatel-plugin-runtime"
+                | "gatel-state"
+                | "gatel-http"
+                | "gatel-tls"
+        ) {
+            return Err(format!(
+                "compiler dependency tree includes runtime package {name}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse(bytes: &[u8]) -> Result<BTreeMap<String, Package>, String> {
     let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("invalid cargo metadata: {e}"))?;
     let packages = value
@@ -98,6 +160,12 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn transitive_runtime_dependency_is_rejected_by_package_name() {
+        assert!(check_tree("helper v1.0.0\ntokio v1.48.0 (*)").is_err());
+        assert!(check_tree("helper v1.0.0 (/tokio/project)\ntokio-test-data v1.0").is_ok());
+    }
 
     #[test]
     fn real_cargo_manifest_exposes_renamed_optional_target_dependency() {

@@ -20,7 +20,7 @@ use bytes::Bytes;
 use gatel_macros::FromNode;
 use gatel_model::{ByteSize, Code, Diagnostic, Diagnostics, FromNode as _, Hasher, Node};
 use gatel_observe::{Format, Outcome, Record, Rotate, Sink};
-use gatel_plan::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use salvo_core::http::{Request, ResBody, Response};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -214,7 +214,7 @@ impl Handler for AccessLogHandler {
 
         ctrl.call_next(request, depot, response).await;
 
-        let context = gatel_plan::RequestContext::get(depot);
+        let context = gatel_plugin_runtime::RequestContext::get(depot);
         let matched = context.and_then(|context| context.matched.as_ref());
         let pending = Pending {
             format: self.format,
@@ -231,7 +231,10 @@ impl Handler for AccessLogHandler {
                 outcome: Outcome::Completed,
                 site: matched.map(|m| m.site.clone()).unwrap_or_default(),
                 route: matched.and_then(|m| m.route.clone()).unwrap_or_default(),
-                request_id: depot.get::<String>("gatel.request_id").ok().cloned(),
+                request_id: depot
+                    .get_typed::<gatel_plugin_runtime::RequestId>()
+                    .ok()
+                    .map(|id| id.0.clone()),
                 at,
             },
         };
@@ -484,7 +487,7 @@ mod tests {
             .build(BuildContext {
                 log_sinks: None,
                 secrets: Default::default(),
-                blocking: gatel_plan::blocking::Executor::process_default(),
+                blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
                 root: &directory,
                 state: None,
                 telemetry: crate::testing::telemetry(),

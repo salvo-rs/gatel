@@ -3,7 +3,37 @@ use gatel_model::Hasher;
 
 use super::{Conflict, GenerationStore, Outcome, Preparation, Registry, Snapshot, Version};
 
+/// Scope of a trusted writer's optimistic precondition. Network ETags
+/// always retain Whole semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteScope {
+    Whole,
+    Source,
+    Namespace,
+}
+
 impl Version {
+    /// Narrow preconditions are always relative to the writer's bound source.
+    /// Compare in both directions to catch newly observed sources and deletions.
+    pub fn permits(&self, current: &Self, source: &gatel_model::SourceId, scope: WriteScope) -> bool {
+        if self.boot_id != current.boot_id {
+            return false;
+        }
+        match scope {
+            WriteScope::Whole => self == current,
+            WriteScope::Source => self.revs.get(source) == current.revs.get(source),
+            WriteScope::Namespace => {
+                let namespace = source.namespace();
+                let within = |a: &Self, b: &Self| {
+                    a.revs
+                        .iter()
+                        .all(|(id, rev)| id.namespace() != namespace || b.revs.get(id) == Some(rev))
+                };
+                within(self, current) && within(current, self)
+            }
+        }
+    }
+
     /// A single strong entity tag for configuration write preconditions.
     /// Includes failed/no-op intent revisions and the full boot identity.
     /// It is not a credential or a validator for arbitrary status response bytes.

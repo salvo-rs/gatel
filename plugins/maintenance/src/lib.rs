@@ -39,7 +39,7 @@ impl Handler for Config {
         if !self.enabled {
             return;
         }
-        depot.insert("gatel.generated", true);
+        depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
         res.status_code(StatusCode::SERVICE_UNAVAILABLE);
         res.headers_mut()
             .insert("retry-after", self.retry_after.to_string().parse().unwrap());

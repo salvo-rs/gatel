@@ -2,7 +2,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Context;
 
-use gatel_plan::BackgroundTask;
+use gatel_plugin_runtime::BackgroundTask;
 
 use super::*;
 use crate::plugin_tasks::{PluginTasks, TaskOutcome};

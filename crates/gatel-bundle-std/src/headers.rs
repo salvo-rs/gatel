@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use gatel_model::{Code, Diagnostic, Diagnostics, Hasher, Node};
-use gatel_plan::{Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use salvo_core::http::{Request, Response};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -78,7 +78,7 @@ impl DirectiveConfig for Config {
         hasher.update_ordered(&self.response, |operation, hasher| operation.hash_into(hasher));
     }
 
-    fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+    fn build(&self, _cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
         Ok(Arc::new(HeadersHandler {
             request: compile(&self.request)?,
             response: compile(&self.response)?,
@@ -304,10 +304,12 @@ struct HeadersHandler {
     response: Vec<Compiled>,
 }
 
+#[cfg(all(feature = "files", feature = "compress"))]
 const FILE_PREVIEW: &str = "gatel.file.response-header-operations";
 
 /// Replay the configured response operations in unwind order, without changing
 /// the real response. Local files need final policy before selecting their body.
+#[cfg(all(feature = "files", feature = "compress"))]
 pub(crate) fn file_preview(depot: &Depot, headers: &mut http::HeaderMap) {
     if let Ok(layers) = depot.get::<Vec<Vec<Compiled>>>(FILE_PREVIEW) {
         for operations in layers.iter().rev() {
@@ -326,14 +328,19 @@ impl Handler for HeadersHandler {
         ctrl: &mut FlowCtrl,
     ) {
         apply(&self.request, &mut request.headers_mut());
-        let previous = depot
-            .get::<Vec<Vec<Compiled>>>(FILE_PREVIEW)
-            .cloned()
-            .unwrap_or_default();
-        let mut layers = previous.clone();
-        layers.push(self.response.clone());
-        depot.insert(FILE_PREVIEW, layers);
+        #[cfg(all(feature = "files", feature = "compress"))]
+        let previous = {
+            let previous = depot
+                .get::<Vec<Vec<Compiled>>>(FILE_PREVIEW)
+                .cloned()
+                .unwrap_or_default();
+            let mut layers = previous.clone();
+            layers.push(self.response.clone());
+            depot.insert(FILE_PREVIEW, layers);
+            previous
+        };
         ctrl.call_next(request, depot, response).await;
+        #[cfg(all(feature = "files", feature = "compress"))]
         depot.insert(FILE_PREVIEW, previous);
         apply(&self.response, response.headers_mut());
     }

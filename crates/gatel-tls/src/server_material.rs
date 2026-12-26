@@ -16,6 +16,7 @@ const MAX_FILES: usize = 4096;
 /// then reports the error without replacing the serving generation.
 #[derive(Default)]
 pub struct ServerMaterial {
+    renewal: Mutex<Option<std::time::SystemTime>>,
     files: Mutex<BTreeMap<PathBuf, (Secrecy, Fingerprint)>>,
 }
 
@@ -31,8 +32,12 @@ impl std::fmt::Debug for ServerMaterial {
 }
 
 impl ServerMaterial {
-    pub(crate) fn read(&self, path: &Path, secrecy: Secrecy) -> Result<Vec<u8>, String> {
-        let bytes = read_bounded(path, secrecy)?;
+    pub(crate) fn renew_by(&self, deadline: std::time::SystemTime) {
+        let mut due = self.renewal.lock().unwrap_or_else(|p| p.into_inner());
+        *due = Some(due.map_or(deadline, |previous| previous.min(deadline)));
+    }
+    pub(crate) fn read(&self, path: &Path, secrecy: Secrecy) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        let bytes = zeroize::Zeroizing::new(read_bounded(path, secrecy)?);
         let identity = fingerprint(&bytes);
         let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((previous_secrecy, previous)) = files.get_mut(path) {
@@ -54,10 +59,18 @@ impl ServerMaterial {
     /// Compare against the bytes actually parsed while preparing this runtime.
     /// Reads are bounded, and observations are not a cross-file atomic snapshot.
     pub fn changed(&self) -> bool {
+        if self
+            .renewal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|deadline| std::time::SystemTime::now() >= deadline)
+        {
+            return true;
+        }
         let files = self.files.lock().unwrap_or_else(|p| p.into_inner()).clone();
         files.iter().any(
             |(path, (secrecy, expected))| match read_optional(path, *secrecy) {
-                Ok(Some(bytes)) => fingerprint(&bytes) != *expected,
+                Ok(Some(bytes)) => fingerprint(&zeroize::Zeroizing::new(bytes)) != *expected,
                 Ok(None) | Err(_) => true,
             },
         )
@@ -82,7 +95,10 @@ mod tests {
         let path = directory.join("public.pem");
         std::fs::write(&path, "first").unwrap();
         let material = ServerMaterial::default();
-        assert_eq!(material.read(&path, Secrecy::Public).unwrap(), b"first");
+        assert_eq!(
+            material.read(&path, Secrecy::Public).unwrap().as_slice(),
+            b"first"
+        );
         assert!(!material.changed());
         std::fs::write(&path, "second").unwrap();
         assert!(material.changed());

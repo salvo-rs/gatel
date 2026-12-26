@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use gatel_plan::{Limits, Plan, Preparation, Terminal};
 use gatel_state::{StateRegistry, UpstreamRuntimes};
-use gatel_tls::{CertificateStore, InternalCa, ServerConfig, TlsPreparation};
-use salvo_core::{Router, Service};
+use gatel_tls::{CertificateStore, InternalCa, ListenerTls, TlsPreparation};
+use salvo_core::Service;
 
 use crate::bind::BindTable;
 use crate::dispatch::{Dispatcher, PreparedRoute, PreparedSite};
@@ -26,8 +26,8 @@ pub type AcmeIntent = (Arc<gatel_tls::Acme>, Vec<gatel_tls::Wanted>);
 #[derive(Clone)]
 pub struct Resources<'a> {
     /// Optional host controller. Without it explicit KDL budget changes reject.
-    pub blocking_budget: Option<&'a gatel_plan::blocking::Budget>,
-    pub blocking: &'a gatel_plan::blocking::Executor,
+    pub blocking_budget: Option<&'a gatel_plugin_runtime::blocking::Budget>,
+    pub blocking: &'a gatel_plugin_runtime::blocking::Executor,
     pub plugin_retirements: &'a Arc<crate::plugin_retirement::Retirements>,
     pub binds: &'a BindTable,
     pub state: &'a StateRegistry,
@@ -51,7 +51,7 @@ pub struct ListenerRuntime {
     pub bind: SocketAddr,
     /// Present exactly when this listener terminates TLS. Immutable for the
     /// life of the generation; the certificates it resolves are not.
-    pub tls: Option<Arc<ServerConfig>>,
+    pub tls: Option<Arc<ListenerTls>>,
     /// Every connection here begins with a PROXY header, and only a trusted
     /// peer may open one.
     pub proxy_protocol: bool,
@@ -85,10 +85,10 @@ pub struct Runtime {
     bind_change: crate::bind::BindUpdate,
     certificate_change: gatel_tls::store::CertificateUpdates,
     state_change: gatel_state::registry::StateUpdate,
-    pub secrets: Arc<gatel_plan::SecretDependencies>,
+    pub secrets: Arc<gatel_plugin_runtime::SecretDependencies>,
     /// Exact manual server identity and inbound client-CA observations.
     pub server_tls: Arc<gatel_tls::ServerMaterial>,
-    blocking_change: Option<gatel_plan::blocking::PreparedChange>,
+    blocking_change: Option<gatel_plugin_runtime::blocking::PreparedChange>,
     pub plugin_tasks: crate::plugin_tasks::PluginTasks,
     pub listeners: BTreeMap<SocketAddr, Arc<ListenerRuntime>>,
     pub upstreams: Arc<UpstreamRuntimes>,
@@ -115,7 +115,7 @@ pub struct RuntimePublication<'a> {
     bindings: crate::bind::BindPublication<'a>,
     certificates: gatel_tls::store::CertificatePublication<'a>,
     state: gatel_state::registry::StatePublication<'a>,
-    blocking: Option<gatel_plan::blocking::Publication<'a>>,
+    blocking: Option<gatel_plugin_runtime::blocking::Publication<'a>>,
     upstreams: &'a UpstreamRuntimes,
 }
 
@@ -196,7 +196,7 @@ pub fn prepare(
     // The same handle every directive that has to ask a backend something is
     // built with. It is a generation's worth of backends, so a directive holds
     // the set its own generation had rather than whatever is current later.
-    let reachable: gatel_plan::SharedUpstreams = Arc::clone(&upstreams) as _;
+    let reachable: gatel_plugin_runtime::SharedUpstreams = Arc::clone(&upstreams) as _;
     let sinks = resources.telemetry.sinks.stage();
     let plugins = crate::plugin_prepare::PreparedPlugins::prepare(plan, resources, &reachable, &sinks)?;
     for (id, resolution) in &resolutions {
@@ -270,7 +270,7 @@ pub fn prepare(
             fallback.push(Arc::new(crate::dispatch::NotFound));
 
             sites.push(PreparedSite {
-                fallback_execution: gatel_plan::ExecutionIdentity(plan.plan_hash()),
+                fallback_execution: gatel_plugin_runtime::ExecutionIdentity(plan.plan_hash()),
                 id: site.id.clone(),
                 host: site.host.clone(),
                 routes,
@@ -294,7 +294,7 @@ pub fn prepare(
                 bind: listener_plan.listener.bind,
                 tls,
                 proxy_protocol: listener_plan.listener.proxy_protocol,
-                service: Arc::new(Service::new(root_router(dispatcher))),
+                service: Arc::new(Service::new(dispatcher.into_router()?)),
                 metrics: listener_metrics,
             }),
         );
@@ -327,18 +327,6 @@ pub fn prepare(
     }))
 }
 
-/// Gatel routes, so Salvo's router is a single node whose goal is the
-/// dispatcher. The filter consumes the whole path because Salvo only selects a
-/// goal once the path is fully matched, and here the path is matched by us.
-fn root_router(dispatcher: Dispatcher) -> Router {
-    Router::new()
-        .filter_fn(|_request, path_state| {
-            path_state.forward(usize::MAX >> 2);
-            true
-        })
-        .goal(dispatcher.indexed())
-}
-
 fn terminal_name(terminal: &Terminal) -> &'static str {
     match terminal {
         Terminal::Proxy { .. } => "proxy",
@@ -353,11 +341,18 @@ fn terminal_name(terminal: &Terminal) -> &'static str {
 pub(crate) fn resolve_state(
     directive: &gatel_plan::DirectiveInstance,
     state: &StateRegistry,
-) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-    let binding = directive.state_binding()?;
-    let declared = directive.config.state()?;
-    let (value, _) = state.bind_any(&binding, &declared.create);
-    Some(value)
+    executor: &dyn gatel_plugin_runtime::DirectiveConfig,
+) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, String> {
+    match (directive.state_binding(), executor.state()) {
+        (None, None) => Ok(None),
+        (Some(binding), Some(factory)) if binding.compatibility == factory.compatibility => {
+            Ok(Some(state.bind_any(&binding, &factory).0))
+        }
+        _ => Err(format!(
+            "state factory disagrees with compiled compatibility for {}",
+            directive.meta.name
+        )),
+    }
 }
 
 fn build_terminal(

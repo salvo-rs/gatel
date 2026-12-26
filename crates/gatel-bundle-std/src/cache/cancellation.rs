@@ -54,12 +54,15 @@ async fn aborting_body_collection_releases_body_and_retires_only_observed_copy()
                 .headers_mut()
                 .insert("cache-control", "no-cache".parse().unwrap());
             let mut depot = Depot::new();
-            let mut context = gatel_plan::RequestContext::new(None, false);
-            context.matched = Some(gatel_plan::RequestMatch {
-                site: "example.com".to_owned(),
-                route: None,
-                execution: gatel_plan::ExecutionIdentity(gatel_model::Hasher::new().finish()),
-            });
+            let mut context = gatel_plugin_runtime::RequestContext::new(None, false);
+            context.matched = Some(
+                gatel_plugin_runtime::RequestMatch {
+                    site: "example.com".to_owned(),
+                    route: None,
+                    execution: gatel_plugin_runtime::ExecutionIdentity(gatel_model::Hasher::new().finish()),
+                }
+                .into(),
+            );
             context.install(&mut depot);
             let key = handler.key(&request, &depot).unwrap();
             let entry = |body: &'static [u8]| store::Entry {

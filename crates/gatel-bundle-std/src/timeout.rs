@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gatel_macros::FromNode;
 use gatel_model::{Code, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -153,7 +153,7 @@ mod tests {
             .build(BuildContext {
                 log_sinks: None,
                 secrets: Default::default(),
-                blocking: gatel_plan::blocking::Executor::process_default(),
+                blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
                 root: std::path::Path::new("."),
                 state: None,
                 telemetry: crate::testing::telemetry(),
@@ -238,7 +238,10 @@ mod tests {
 
     #[test]
     fn it_wraps_everything_the_route_does() {
-        assert_eq!(Timeout.meta().role, gatel_plan::Role::Middleware(Phase::Guard));
+        assert_eq!(
+            Timeout.meta().role,
+            gatel_plugin_runtime::Role::Middleware(Phase::Guard)
+        );
         // Ahead of every other guard, whatever it is called.
         assert!(Timeout.meta().order < 0);
     }

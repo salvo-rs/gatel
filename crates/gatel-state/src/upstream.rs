@@ -183,7 +183,8 @@ impl UpstreamRuntimes {
 #[cfg(test)]
 mod tests {
     use gatel_model::{Diagnostics, Hasher, Node, Snapshot, SourceId, SourceRev, SourceSnapshot};
-    use gatel_plan::{Bundle, Directive, DirectiveConfig, DirectiveMeta, Registry, compile, normalize};
+    use gatel_plan::{DirectiveMeta, Registry, compile, normalize};
+    use gatel_plugin_runtime::{Bundle, Directive, DirectiveConfig};
     use salvo_core::Handler;
 
     use super::*;
@@ -196,7 +197,7 @@ mod tests {
             hasher.update_str("respond");
         }
 
-        fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+        fn build(&self, _cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
             Err("not built in tests".into())
         }
 

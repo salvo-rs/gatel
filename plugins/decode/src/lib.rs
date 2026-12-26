@@ -35,15 +35,18 @@ impl DirectiveConfig for Config {
         hash.update_u64(self.max_inflight as u64);
         hash.update_u64(self.timeout_ms);
     }
-    fn state(&self) -> Option<DirectiveState> {
+    fn state_compatibility(&self) -> Option<gatel_model::Fingerprint> {
         let mut compatibility = Hasher::new();
         compatibility.update_str("decode-admission-v1");
         compatibility.update_u64(self.max_inflight as u64);
+        Some(compatibility.finish())
+    }
+
+    fn state(&self) -> Option<DirectiveState> {
         let capacity = self.max_inflight as usize;
-        Some(DirectiveState {
-            compatibility: compatibility.finish(),
-            create: Box::new(move || Arc::new(Semaphore::new(capacity))),
-        })
+        Some(DirectiveState::new(self.state_compatibility()?, move || {
+            Arc::new(Semaphore::new(capacity))
+        }))
     }
     fn build(&self, cx: BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
         Ok(Arc::new(DecodeHandler {
@@ -166,7 +169,7 @@ impl Handler for DecodeHandler {
     }
 }
 fn reject(depot: &mut Depot, res: &mut Response, ctrl: &mut FlowCtrl, status: StatusCode) {
-    depot.insert("gatel.generated", true);
+    depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
     res.status_code(status);
     let _ = res.write_body("request decoding rejected\n");
     ctrl.skip_rest();

@@ -87,9 +87,9 @@ to this project:
 - **`certon`** (`salvo-rs/certon`, Apache-2.0) provides the ACME protocol. Same
   organisation, same licence, and already what v1 uses — one implementation
   rather than two. Only its issuer is used; see `FEATURES.md`.
-- **`salvo_core`** (Apache-2.0/MIT) supplies `Request`, `Response`, `Handler` and
-  `FlowCtrl`. It is the execution vocabulary, not the router: routing decisions
-  are this project's, for the reasons in `ARCHITECTURE.md`.
+- **`salvo_core`** (Apache-2.0/MIT) supplies the HTTP router, filters, handlers,
+  request and response types, `Depot` and `FlowCtrl`. Gatel registers routes in
+  compiled priority order. See [HTTP routing](../ARCHITECTURE.md#http-routing).
 
 `cargo run -p xtask` enforces which crate may depend on what. It does not check
 licences; that is `cargo deny`'s job and is not yet wired up — see `FEATURES.md`.

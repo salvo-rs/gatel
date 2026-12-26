@@ -84,7 +84,7 @@ impl std::error::Error for ObservationError {}
 /// empty SourceSnapshot at a newer revision, not by omitting the source.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
-    sources: BTreeMap<SourceId, SourceSnapshot>,
+    sources: BTreeMap<SourceId, std::sync::Arc<SourceSnapshot>>,
 }
 
 impl Snapshot {
@@ -98,7 +98,8 @@ impl Snapshot {
     }
 
     pub fn insert(&mut self, snapshot: SourceSnapshot) {
-        self.sources.insert(snapshot.source.clone(), snapshot);
+        self.sources
+            .insert(snapshot.source.clone(), std::sync::Arc::new(snapshot));
     }
 
     /// Compose one trusted frontend observation without overwriting other sources.
@@ -128,12 +129,20 @@ impl Snapshot {
         Ok(revision)
     }
 
+    /// Share immutable trees when composing or capturing source unions.
+    pub fn insert_shared(&mut self, source: std::sync::Arc<SourceSnapshot>) {
+        self.sources.insert(source.source.clone(), source);
+    }
+    pub fn shared_sources(&self) -> impl Iterator<Item = &std::sync::Arc<SourceSnapshot>> {
+        self.sources.values()
+    }
+
     pub fn get(&self, source: &SourceId) -> Option<&SourceSnapshot> {
-        self.sources.get(source)
+        self.sources.get(source).map(AsRef::as_ref)
     }
 
     pub fn sources(&self) -> impl Iterator<Item = &SourceSnapshot> {
-        self.sources.values()
+        self.sources.values().map(AsRef::as_ref)
     }
 
     pub fn is_empty(&self) -> bool {

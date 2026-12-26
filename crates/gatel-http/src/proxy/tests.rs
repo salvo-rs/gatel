@@ -33,7 +33,8 @@ fn headers_named_by_connection_are_treated_as_hop_by_hop() {
     let request = request_with(&[("connection", "keep-alive, X-Custom-Hop"), ("x-custom-hop", "1")]);
     let tokens = connection_tokens(&request);
     assert!(tokens.contains(&"x-custom-hop".to_string()));
-    assert!(tokens.contains(&"keep-alive".to_string()));
+    assert!(super::outbound::HOP_BY_HOP.contains(&"keep-alive"));
+    assert!(connection_tokens(&request_with(&[("connection", "Keep-Alive")])).is_empty());
 }
 
 #[test]

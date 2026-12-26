@@ -89,7 +89,7 @@ impl http_body::Body for Limited {
                         // The frame is not passed on. Whatever is reading this
                         // body — a proxy writing to a backend, a form parser —
                         // sees the error rather than the excess.
-                        return Poll::Ready(Some(Err(Box::new(gatel_plan::BodyTooLarge {
+                        return Poll::Ready(Some(Err(Box::new(gatel_plugin_runtime::BodyTooLarge {
                             limit: *this.max,
                         }))));
                     }
@@ -201,8 +201,8 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(
-            gatel_plan::BodyTooLarge::find(error.as_ref()),
-            Some(gatel_plan::BodyTooLarge { limit: u64::MAX })
+            gatel_plugin_runtime::BodyTooLarge::find(error.as_ref()),
+            Some(gatel_plugin_runtime::BodyTooLarge { limit: u64::MAX })
         );
         assert!(body.is_end_stream());
     }

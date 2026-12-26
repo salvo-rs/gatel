@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gatel_macros::FromNode;
 use gatel_model::{Code, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{Directive, DirectiveConfig, DirectiveMeta};
+use gatel_plugin_runtime::{Directive, DirectiveConfig, DirectiveMeta};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -32,7 +32,7 @@ impl DirectiveConfig for Config {
         hasher.update_u64(self.status.as_u16() as u64);
     }
 
-    fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+    fn build(&self, _cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
         let location = http::HeaderValue::from_str(&self.to)
             .map_err(|_| format!("`{}` cannot be sent as a Location header", self.to))?;
         Ok(Arc::new(RedirectHandler {
@@ -129,11 +129,11 @@ mod tests {
     use super::*;
 
     /// A context with nothing in it, for a directive that needs nothing.
-    fn empty_context() -> gatel_plan::BuildContext<'static> {
-        gatel_plan::BuildContext {
+    fn empty_context() -> gatel_plugin_runtime::BuildContext<'static> {
+        gatel_plugin_runtime::BuildContext {
             log_sinks: None,
             secrets: Default::default(),
-            blocking: gatel_plan::blocking::Executor::process_default(),
+            blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
             telemetry: crate::testing::telemetry(),
             upstreams: crate::testing::no_upstreams(),
             root: std::path::Path::new("."),

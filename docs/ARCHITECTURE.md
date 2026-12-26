@@ -12,6 +12,13 @@ not cancelled or extended by another reload. See CLI.md and reload_drain.rs.
 The optional loopback control-plane HTTP listener/handler and its security /
 transaction boundaries are documented in [ADMIN.md](ADMIN.md).
 
+The HTTP listener uses Salvo Router, Handler, FlowCtrl and typed Depot.
+The Cargo workspaces pin the same Salvo revision for route compilation.
+Each exact site uses HostFilter, and route predicates stay on the original
+path node. Salvo compiles host and path indexes and shares handler chains.
+Gatel retains site-specific fallbacks and canonical path checks. See
+[measurements and limitations](../benchmarks/salvo-routing.md).
+
 Plugin contracts and extension sequencing are documented in [PLUGINS.md](PLUGINS.md).
 Pure metadata lives in `gatel-plugin-api`; the version-coupled handler bridge
 lives in `gatel-plugin-runtime`, independently of `gatel-plan`. Optional packages live under `plugins/` and the
@@ -27,10 +34,52 @@ the tunnel after Hyper completes its HTTP phase. The original connection task
 keeps its generation and capacity permit until the tunnel ends. Listener drain
 owns all such tasks and cancels/joins them at the configured grace deadline.
 
+## Host packages
+
+- [gatel-engine](../crates/gatel-engine) exposes Host, named sources, reloads,
+  conditional transactions and shutdown. It runs on the caller's Tokio runtime.
+  Its default build has no CLI, filesystem watcher or administration server.
+- [gatel-control](../crates/gatel-control) adapts file notifications to reloads.
+  Its optional admin-api feature provides the loopback server and scoped credentials.
+- [gatel-wal](../crates/gatel-wal) owns the current log, checkpoint format,
+  recovery, offline compaction and storage fault tests. The production write
+  path still uses complete checkpoints. Segmented replay and receipts are pending.
+- [gatel-cli](../crates/gatel-cli) provides argument parsing and offline commands.
+  The gatel package retains the binary and forwards all existing features.
+
+Run `cargo run -p xtask -- publish-plan` to check the release sequence. The
+optional storage dependency must be published before the engine.
+
+## HTTP routing
+
+The plan compiler orders sites and routes once. The same order drives
+`gatel explain` and the Salvo Router built for each listener. Exact hosts,
+literal paths, segment wildcards and methods use Salvo's built-in filters.
+GET also registers HEAD at the same rank, before any less specific fallback.
+A site's final wildcard runs that site's 404 chain, so a path miss cannot
+fall through to another site. Host suffixes, partial-segment prefixes,
+literal template characters and extra KDL conditions use Salvo filter
+functions. Very deep paths also use a filter to bound recursive trie depth.
+
+Each route installs a gateway hoop, the directive hoops and a terminal goal.
+Salvo owns the flow and can compile supported trees into its own trie.
+The gateway handles HTTP-01, validates authority, enforces body limits and
+checks the TLS site before calling user handlers. The same hoop installs
+typed facts in Depot and observes the final body after middleware returns.
+Salvo's initial path checks still precede this hoop.
+
 ## Request path identity
 
-Before selecting a route or its guards, the dispatcher decodes the URL path
-exactly once and normalizes repeated separators and dot components. Backslash
+Salvo interprets encoded separators as data within a segment and ignores
+trailing slashes when selecting a literal. Gatel distinguishes exact paths
+such as `/docs` and `/docs/`. For an encoded separator, a conflicting literal,
+the asterisk request target or whitespace around Host, the gateway skips the
+initial chain and uses the ordered plan to resolve the original URI. This
+keeps the public synchronous resolver usable for the same cases. There is
+no second route index.
+
+Gateway path validation uses one level of URL decoding and normalizes
+repeated separators and dot components before running plugins. Backslash
 is treated as a separator on every platform. Route declarations use the same
 identity, and overlap checks run on those normalized patterns. Only a literal
 final `*` in the declaration selects prefix syntax; an encoded asterisk remains
@@ -122,7 +171,7 @@ they affect configuration health but do not invent a revision or replace intent.
 Returning to the same valid text can recover health through NoOp. Syntax error
 diagnostics still require filtering before exposure to untrusted clients.
 
-The optional CLI loopback Admin adapter now privately owns an AppSourceWriter;
+The optional gatel-control loopback Admin adapter now privately owns an AppSourceWriter;
 authenticated HTTP clients receive only the constrained text protocol, never
 the Rust handle or App. Explicit `run --admin-listen ... --admin-token-file ...`
 registers Admin alongside file sources; the default run path does not. The host
@@ -133,9 +182,8 @@ task termination also initiates shutdown with a failing exit status. No durable
 intent or token hot rotation is implied. Source-registration
 metadata is immutable and is not itself a write permit.
 
-`App::reload_source_if(expected, source)` is a trusted binary-host integration
-point for submitting one already-observed SourceSnapshot. It captures retained
-intent and checks the whole Version inside the bounded configuration worker,
+`App::reload_source_if(expected, source)` is a trusted host integration
+point for submitting one already-observed SourceSnapshot. It checks the whole Version inside the bounded configuration worker,
 replaces only that contribution, and delegates to the ordinary resource-refresh,
 prepare and publication path, which checks Version again. It shares reload task
 admission, owned activation and shutdown drain with full-union reloads; queueing
@@ -148,11 +196,10 @@ The binary host exposes `App::attempt_snapshot_if(expected, snapshot)` internall
 for a trusted coordinator's complete source union. It checks the whole version
 before external-resource reads, then uses the same conditional refresh/attempt,
 Resources, plugin retirement, ACME factory and runtime publication as file reload.
-File reload atomically captures the current Version and latest intent union before
-source observation, replaces only the observed file contributions in that union,
-and delegates here. Non-file intent, including rejected input and tombstones,
-survives subsequent file edits. A concurrent update during file observation is
-still a conflict, not an excuse to recapture a newer version and overwrite it.
+File reload captures Version before I/O and submits the registered file set as
+one atomic update. It composes with accepted external contributions. Rejected
+observations remain visible for diagnostics and version checks. A concurrent
+write during file observation causes a conflict.
 File-source identities remain owned by their frontend; trusted runtime writers
 must not impersonate them, and the CLI does not automatically register Admin.
 Conflict returns the actual version without preparing the supplied candidate;
@@ -173,13 +220,22 @@ that merged head. An unauthorized source, capacity violation or equal-revision
 fingerprint mismatch is rejected before replacing any retained tree. Seal and
 conditional conflicts do not admit new intent.
 
-`attempt_source_if` composes one complete source contribution with this observed
-union, preserving other sources even if their latest intent is invalid. It checks
-the supplied whole Version and rechecks through the normal transaction after
-composition, so it is not last-writer-wins or an automatic conflict retry. Empty
-nodes remove contributions while retaining the source revision. This low-level
-plan API does not do host external-resource refresh or worker activation; the
-host's full-union reload path remains responsible for those operations.
+`Submission::Sources` overlays only the supplied contributions on the last
+successful input, including accepted NoOps. This applies to source writers,
+file reload, and their checkpointed equivalents. A committed generation pins
+its actual compilation input. Checkpoints preserve that input and the newer
+observed union separately. Recovery starts from the proven serving input.
+An empty contribution retains a tombstone. Each failed scoped normalization
+or preparation remains diagnostic until that source succeeds or a complete
+submission succeeds. Per-source failure summaries are process-local.
+
+The default write precondition, including HTTP If-Match, checks the full
+Version. Trusted writers can opt into `WriteScope::Source` or
+`WriteScope::Namespace`. File identities share the root namespace. Admin
+owns runtime/ and each Kubernetes namespace has its own prefix. A scoped
+writer checks the boot identity and relevant revisions, then revalidates
+the full current Version at admission and publication. A concurrent change
+during preparation still invalidates the candidate.
 
 Retained source trees are Arc-owned. A brief read of the monotonic head selects
 only previously unseen revisions for retention copying; unchanged/older trees
@@ -233,8 +289,14 @@ An async execution mutex, owned by that task, serializes high-level reload work
 through the end of activation. The next reload cannot begin its work while the
 preceding one is waiting to activate, even if either caller has disappeared.
 Queued work checks the sealed state after acquiring this mutex and is refused
-without executing its closure after shutdown. Future checkpoint writes must be
-inside this ownership interval; they are not integrated yet. App's writable
+without executing its closure after shutdown. In checkpoint mode this same ownership interval includes disk persistence.
+The host prepares against a private copy of the immutable source map and
+rechecks the version under writer admission. Readers keep seeing the old
+generation during the save. After replacement and sync, the host publishes
+the candidate, activates it and confirms completion. If a pre-replacement
+write fails, the old generation stays live. An uncertain replacement or
+activation requires reconciliation. See [Admin](ADMIN.md) for response headers.
+App's writable
 GenerationStore and synchronous attempt/activation stages are private to its
 transaction module. Admin, watcher and CLI read status copies, not that store;
 their configuration writes use the owned high-level reload path. Internal host
@@ -286,11 +348,9 @@ The authoritative transaction failure source now handles NoOp health recovery,
 so recovering identical config does not require another activation merely to
 clear a stale pushed failure. File observation, transaction validation and
 metrics still run: this is not a claim of zero work or measured latency savings.
-Immutable CLI-generated input also uses this entry; ordinary
-file reload still captures its version before file observation. Neither entry
-persists submitted intent or replaces the frontend's source cache. This is an
-internal binary-host API, not a public embedding crate or an authenticated Admin
-endpoint; frontend composition and durable recovery remain separate work.
+The embedding API lives in gatel-engine. Ordinary source writers update
+memory. Checkpoint-backed writers persist the proposed serving and observed
+snapshots before publication. The host owns writer authorization and recovery.
 
 The App installs a one-time `ReloadStatus` adapter backed by a Weak reference to
 its GenerationStore. Health reports sample the authoritative `last_failure`
@@ -407,13 +467,13 @@ first one's plan for its own.
 
 ## What each layer may not do
 
-The layering is enforced by `cargo run -p xtask`, which reads each crate's
-declared dependencies and compares them against a whitelist. The same command
-enforces three other things the compiler cannot: file length, agreement between
-the events the code emits and `docs/EVENTS.md` in both directions, and that
-every configuration field the compiler produces is read by something above it —
-because a knob that is accepted and quietly ignored sends an operator looking
-in the wrong place.
+Run cargo run -p xtask -- check to compare direct build and production
+dependencies with each package's allowlist in both directions. A Cargo tree
+check also looks for runtime dependencies in the transitive closure of the
+compiler, model and plugin API. Tests may use the runtime bridge.
+The tool parses Rust items to exclude tests from line counts and to find
+field reads. Field names alone cannot prove the receiver type. The remaining
+checks cover event documentation and the CI fuzz matrix.
 
 | Crate | Cannot reach |
 |---|---|
@@ -421,7 +481,8 @@ in the wrong place.
 | `gatel-macros` | anything but syn/quote and the model |
 | `gatel-kdl` | anything but the model and `kdl` |
 | `gatel-observe` | everything but the model — it is written to from the data plane, so it must sit under all of it |
-| `gatel-plan` | hyper, rustls, `tokio::net` — it may name `salvo_core::Handler`, but it cannot open a socket |
+| `gatel-compile` | transactions, observation, gatel-macros and runtime dependencies. Its only direct dependencies are the model and plugin contracts |
+| `gatel-plan` | hyper, rustls, Tokio, Salvo and the plugin runtime in the production tree |
 | `gatel-state` | Salvo routing; it owns transport to backends, not request dispatch |
 
 The point is what they *cannot* do. A compiler that cannot open a socket cannot
@@ -1185,18 +1246,15 @@ So the seam is a capability, not a client, and it is deliberately narrow:
 
 | | Where | What it says |
 |---|---|---|
-| `Ask` / `Answer` / `Upstreams` | `gatel-plan/src/subrequest.rs` | *ask one declared upstream one question about this request*, in the vocabulary of a method, a path and headers |
+| `Ask` / `Answer` / `Upstreams` | `gatel-plugin-runtime/src/subrequest.rs` | *ask one declared upstream one question about this request*, in the vocabulary of a method, a path and headers |
 | the implementation | `gatel-state/src/ask.rs` | the same selector, pool, health, timeouts and retry a proxied request uses, because it is the same backend |
 | `BuildContext::upstreams` | handed over when a handler is built | so the set a directive can reach is fixed at build time, not reachable from a request |
 | `DirectiveConfig::upstreams()` | checked while compiling | so a name with a typo in it is a diagnostic with a position, not a 502 the first time somebody is refused |
 
-A question carries no body and an answer carries at most 64 KiB of one, read to
-the end before the call returns. That bound is what keeps this from quietly
-becoming a second way to proxy: it is enough for the page an identity service
-writes when it refuses somebody — which is the whole point, since a refusal is
-useless without its `Location` — and nowhere near enough to stream a response
-through. Nothing about a subrequest outlives it, so a directive cannot hold a
-connection.
+The runtime accepts up to 64 KiB per request or answer. An oversized body
+fails the call. A directive can shorten the upstream deadline, including
+checkout and retries. Only safe methods with empty bodies can be retried
+after a send error. The built-in authorizer continues to use a bodyless GET.
 
 The state model has the same shape and for the same reason: a directive names
 what it needs and the kernel decides how it is satisfied. Neither is an
@@ -1212,12 +1270,15 @@ Body delivery consumes the same owner instead of reopening its pathname. A
 deployment that replaces the directory entry cannot switch the response body to
 the replacement after its validators have been chosen.
 
-Responses of at most 64 KiB transfer the already-opened
-idle Tokio file to a standard file handle. One blocking task reads exactly the
-selected length into the outgoing buffer, avoiding a separate file read buffer.
-For a nonzero range, that same task seeks before reading. This does not reopen
-the pathname. Reads below 32 KiB keep the original outgoing
-buffer conversion on the asynchronous task.
+The file server uses the host blocking executor for resolution and inline
+reads. The host owns a separate FIFO semaphore with 64 file slots by default,
+shared across generations and independent of the plugin CPU job limit.
+A file job waits up to 100 ms for admission and keeps its slot through
+completion even if the caller disconnects. An unconditional identity GET of
+a whole file up to 64 KiB reads from the opened handle in the resolution
+worker. Conditional requests and ranges select the representation first.
+Inline ranges seek and read on the same handle in one worker. Larger bodies
+transfer the original handle to the asynchronous reader.
 
 Direct reads of 32–64 KiB use initialized buffers from two process-wide size
 classes, 32 and 64 KiB. Each outgoing pooled Bytes owns a lease until its last

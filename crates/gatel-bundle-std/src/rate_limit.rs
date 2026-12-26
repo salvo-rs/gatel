@@ -5,7 +5,6 @@
 //! what makes the reload rules apply to them: raising the limit keeps every
 //! client's current allowance, and changing what is counted does not.
 
-use std::any::Any;
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use gatel_macros::FromNode;
 use gatel_model::{Code, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{Directive, DirectiveConfig, DirectiveMeta, DirectiveState, Phase, Scopes};
+use gatel_plugin_runtime::{Directive, DirectiveConfig, DirectiveMeta, DirectiveState, Phase, Scopes};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -105,7 +104,7 @@ impl DirectiveConfig for Config {
         hasher.update_u64(self.max_keys as u64);
     }
 
-    fn state(&self) -> Option<DirectiveState> {
+    fn state_compatibility(&self) -> Option<gatel_model::Fingerprint> {
         // A table-capacity change explicitly resets this state. The ordinary
         // binding diff reports an incompatible restart; a failed candidate cannot change the
         // live table. Raising only the token allowance still preserves counts.
@@ -113,14 +112,17 @@ impl DirectiveConfig for Config {
         compatibility.update_str(&self.key.describe());
         compatibility.update_duration(self.window);
         compatibility.update_u64(self.max_keys as u64);
-        let max_keys = self.max_keys as usize;
-        Some(DirectiveState {
-            compatibility: compatibility.finish(),
-            create: Box::new(move || Arc::new(Buckets::new(max_keys)) as Arc<dyn Any + Send + Sync>),
-        })
+        Some(compatibility.finish())
     }
 
-    fn build(&self, cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+    fn state(&self) -> Option<DirectiveState> {
+        let max_keys = self.max_keys as usize;
+        Some(DirectiveState::new(self.state_compatibility()?, move || {
+            Arc::new(Buckets::new(max_keys))
+        }))
+    }
+
+    fn build(&self, cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
         let buckets: Arc<Buckets> = cx.state("the rate limit's buckets")?;
         Ok(Arc::new(RateLimitHandler {
             buckets,
@@ -148,7 +150,7 @@ impl Directive for RateLimit {
         // A guard: it rejects, so it belongs with the other rejections and
         // ahead of anything that would do work on the request.
         static META: DirectiveMeta = DirectiveMeta::middleware("rate-limit", Phase::Guard, Scopes::BOTH)
-            .with_effects(&[gatel_plan::Effect::ConsumeQuota]);
+            .with_effects(&[gatel_plugin_runtime::Effect::ConsumeQuota]);
         &META
     }
 
@@ -398,7 +400,8 @@ impl Handler for RateLimitHandler {
         response: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let client_ip = gatel_plan::RequestContext::get(depot).and_then(|context| context.client_ip);
+        let client_ip =
+            gatel_plugin_runtime::RequestContext::get(depot).and_then(|context| context.client_ip);
         let Some(key) = self.key.extract(request, client_ip) else {
             // Nothing to count against. Refusing is the only safe answer: the
             // alternative is an unlimited lane for anyone who omits the header.
@@ -446,11 +449,11 @@ mod tests {
     use super::*;
 
     /// A context with nothing in it, for a directive that needs nothing.
-    fn empty_context() -> gatel_plan::BuildContext<'static> {
-        gatel_plan::BuildContext {
+    fn empty_context() -> gatel_plugin_runtime::BuildContext<'static> {
+        gatel_plugin_runtime::BuildContext {
             log_sinks: None,
             secrets: Default::default(),
-            blocking: gatel_plan::blocking::Executor::process_default(),
+            blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
             telemetry: crate::testing::telemetry(),
             upstreams: crate::testing::no_upstreams(),
             root: std::path::Path::new("."),
@@ -708,8 +711,14 @@ mod tests {
 
     #[test]
     fn it_guards_rather_than_observes() {
-        assert_eq!(RateLimit.meta().role, gatel_plan::Role::Middleware(Phase::Guard));
-        assert_eq!(RateLimit.meta().failure_policy, gatel_plan::FailurePolicy::Closed);
+        assert_eq!(
+            RateLimit.meta().role,
+            gatel_plugin_runtime::Role::Middleware(Phase::Guard)
+        );
+        assert_eq!(
+            RateLimit.meta().failure_policy,
+            gatel_plugin_runtime::FailurePolicy::Closed
+        );
     }
 
     #[test]

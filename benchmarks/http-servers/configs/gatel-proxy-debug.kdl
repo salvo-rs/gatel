@@ -3,7 +3,6 @@
 // it is brought up on its own by `docker compose --profile debug up gatel-scratch`.
 global {
     http ":8080"
-    log level="info" format="json"
 }
 
 upstream "backend" {

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt;
-use gatel_plan::{BackgroundTask, Shutdown, ShutdownSignal};
+use gatel_plugin_runtime::{BackgroundTask, Shutdown, ShutdownSignal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

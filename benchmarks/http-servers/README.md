@@ -123,7 +123,7 @@ fast it is.
 The proxy scenario points all three at the same nginx origin, so what is being
 compared is the proxying rather than the backend.
 
-Connection budgets still differ: Gatel defaults to 32 active / 8 idle upstream
+Connection budgets still differ: Gatel defaults to 32 active / 32 idle upstream
 connections, nginx here allows 128 idle connections per worker, and Caddy 2.9
 defaults to 32 idle connections per host with no active limit. Idle capacity
 is not an active limit. Preserve this default-profile comparison and use a
@@ -137,6 +137,66 @@ Harness regression tests (without Docker):
 ```bash
 python -B -m unittest discover -s benchmarks/http-servers -p 'test_*.py'
 ```
+
+## Large route table
+
+To measure a fallback request behind 9,999 unrelated exact and prefix paths,
+build the regular images first and run this from the repository root in PowerShell.
+The preflight checks the same 4 KiB file as the single-route workload. The
+measurements include file I/O, HTTP parsing and response delivery. They do
+not measure configuration reload time.
+
+```powershell
+$previousFile = $env:COMPOSE_FILE
+$previousSeparator = $env:COMPOSE_PATH_SEPARATOR
+try {
+    $profile = python benchmarks/http-servers/route_table.py --output-dir target/benchmarks/routes
+    $env:COMPOSE_PATH_SEPARATOR = ";"
+    $env:COMPOSE_FILE = "compose.yml;$profile"
+    python benchmarks/http-servers/run.py --no-build --target gatel --scenario static-4k --rounds 3 --duration 8 --warmup 3
+} finally {
+    $env:COMPOSE_FILE = $previousFile
+    $env:COMPOSE_PATH_SEPARATOR = $previousSeparator
+}
+```
+
+On Unix use `profile=$(python benchmarks/http-servers/route_table.py --output-dir target/benchmarks/routes)`
+and prefix the run command with `COMPOSE_FILE="compose.yml:$profile"`.
+Pass `--mixed` to the generator to use the exact host `gatel-static` and a single
+conditional exact route without a same-path fallback. This exercises Salvo's
+partial plan and uses the same 4 KiB payload.
+Use `--image` on the generator to select a locally tagged Gatel image and
+`--routes 1` to remove the competing paths. Only compare Gatel runs under
+this override. The other servers still have their usual configurations.
+
+## Upstream connection budget controls
+
+The [local comparison](performance-2026-12-26.md) includes matched named
+upstreams. Both profiles use the same binary and backend. Only the maximum
+active and idle connection counts change. The default scenario still uses its
+original inline upstream. Build the benchmark images once before using these
+commands. On Windows, run each command inside its own PowerShell scope and
+restore the existing Compose settings after the test.
+
+```powershell
+$previousFile = $env:COMPOSE_FILE
+$previousSeparator = $env:COMPOSE_PATH_SEPARATOR
+try {
+    $env:COMPOSE_PATH_SEPARATOR = ';'
+    foreach ($size in 128, 32) {
+        $env:COMPOSE_FILE = "compose.yml;profiles/proxy-$size.yml"
+        python benchmarks/http-servers/run.py --no-build --target gatel --scenario proxy --rounds 3 --warmup 2 --duration 5 --output-dir "target/benchmarks/pool-$size"
+        if ($LASTEXITCODE) { throw "Benchmark failed for pool $size" }
+    }
+} finally {
+    $env:COMPOSE_FILE = $previousFile
+    $env:COMPOSE_PATH_SEPARATOR = $previousSeparator
+}
+```
+
+On Unix, prefix each Python command with
+`COMPOSE_FILE=compose.yml:profiles/proxy-128.yml` or the corresponding
+`proxy-32.yml` setting. Keep the client concurrency fixed at 128.
 
 ## Diagnosing receive-queue pressure
 

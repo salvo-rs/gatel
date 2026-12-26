@@ -1,24 +1,19 @@
 //! Answering a directive's question by asking a backend.
 //!
-//! This is the runtime half of [`gatel_plan::Upstreams`]. The half in
+//! This is the runtime half of [`gatel_plugin_runtime::Upstreams`]. The half in
 //! `gatel-plan` says what a question is; this one puts it on a socket, and it
 //! does so through the same balancer, the same pool, the same health and the
 //! same timeouts a proxied request goes through — because it is the same
 //! backend, and a second path to it would be a second set of everything.
 //!
-//! # What it deliberately does not do
-//!
-//! It sends no body. It reads one, to the end and into memory, but only up to
-//! [`Answer::LIMIT`] — enough for the page an identity service writes when it
-//! refuses somebody, and not enough to be a proxy. Past that bound the answer
-//! keeps its head, loses its body, and takes its connection with it rather
-//! than reading further.
+//! Both bodies are bounded. Only safe, bodyless requests can be retried
+//! after transmission starts.
 
 use std::sync::Arc;
 
 use gatel_model::ResourceId;
-use gatel_plan::{Answer, Ask, Upstreams, async_trait};
-use http_body_util::{BodyExt, Empty};
+use gatel_plugin_runtime::{Answer, Ask, Upstreams, async_trait};
+use http_body_util::{BodyExt, Full};
 
 use crate::endpoint::Endpoint;
 use crate::pool::{Body, CheckoutError};
@@ -41,15 +36,11 @@ impl Upstreams for UpstreamRuntimes {
 
 /// Put one question to one upstream, retrying elsewhere while nothing has been
 /// sent.
-///
-/// A question carries no body, so every failure before the response head is
-/// safe to retry on another endpoint: there is nothing the backend could have
-/// acted on. That is a stronger guarantee than the proxy has, and it is why
-/// this loop is shorter than the proxy's rather than shared with it.
 pub async fn ask_upstream(runtime: &Arc<UpstreamRuntime>, ask: Ask) -> Result<Answer, String> {
     let spec = &runtime.spec;
     let timeouts = &spec.timeouts;
-    let deadline = tokio::time::Instant::now() + timeouts.overall;
+    let overall = ask.budget(timeouts.overall)?;
+    let deadline = tokio::time::Instant::now() + overall;
     let attempts = spec
         .retry
         .as_ref()
@@ -92,7 +83,7 @@ pub async fn ask_upstream(runtime: &Arc<UpstreamRuntime>, ask: Ask) -> Result<An
                 last = Some(describe(&error));
                 continue;
             }
-            Err(_) => return Err(format!("no answer within {:?}", timeouts.overall)),
+            Err(_) => return Err(format!("no answer within {:?}", overall)),
         };
 
         let request = build(&ask, &endpoint, spec.protocol, spec.tls.as_ref())?;
@@ -101,11 +92,12 @@ pub async fn ask_upstream(runtime: &Arc<UpstreamRuntime>, ask: Ask) -> Result<An
         let response = match sent {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
-                // Nothing was sent that the backend could have acted on, so
-                // unlike a proxied request this may be tried elsewhere.
                 runtime.endpoints.report_traffic(&endpoint.id, true);
                 excluded.push(endpoint.id.clone());
                 lease.poison();
+                if !ask.method.is_safe() || !ask.body.is_empty() {
+                    return Err(error.to_string());
+                }
                 last = Some(error.to_string());
                 continue;
             }
@@ -120,7 +112,7 @@ pub async fn ask_upstream(runtime: &Arc<UpstreamRuntime>, ask: Ask) -> Result<An
         let failed = runtime.endpoints.counts_as_failure(status.as_u16());
         runtime.endpoints.report_traffic(&endpoint.id, failed);
 
-        let (mut head, body) = response.into_parts();
+        let (head, body) = response.into_parts();
         // A refusal is an answer, so the connection is worth keeping — but only
         // if what is left on it is read off first. Under the overall deadline
         // like everything else: a backend that sends a head and then stalls
@@ -129,9 +121,7 @@ pub async fn ask_upstream(runtime: &Arc<UpstreamRuntime>, ask: Ask) -> Result<An
             Ok(ReadBody::Complete(bytes)) => bytes,
             Ok(ReadBody::OverLimit) => {
                 lease.poison();
-                head.headers.remove(http::header::CONTENT_ENCODING);
-                head.headers.remove(http::header::CONTENT_LENGTH);
-                Vec::new()
+                return Err(format!("upstream answer exceeds {} bytes", Answer::LIMIT));
             }
             Ok(ReadBody::Failed(error)) => {
                 lease.poison();
@@ -139,7 +129,7 @@ pub async fn ask_upstream(runtime: &Arc<UpstreamRuntime>, ask: Ask) -> Result<An
             }
             Err(_) => {
                 lease.poison();
-                return Err(format!("answer body exceeded {:?}", timeouts.overall));
+                return Err(format!("answer body exceeded {:?}", overall));
             }
         };
         return Ok(Answer {
@@ -194,7 +184,10 @@ fn build(
     };
     let headers = builder.headers_mut().expect("a fresh builder has no error");
     for (name, value) in &ask.headers {
-        if protocol == gatel_plan::UpstreamProtocol::Http2 && name == http::header::HOST {
+        if name == http::header::CONTENT_LENGTH
+            || name == http::header::TRANSFER_ENCODING
+            || (protocol == gatel_plan::UpstreamProtocol::Http2 && name == http::header::HOST)
+        {
             continue;
         }
         headers.append(name.clone(), value.clone());
@@ -207,7 +200,7 @@ fn build(
     }
     builder
         .body(
-            Empty::<bytes::Bytes>::new()
+            Full::new(bytes::Bytes::copy_from_slice(&ask.body))
                 .map_err(|never| match never {})
                 .boxed(),
         )
@@ -222,7 +215,7 @@ enum ReadBody {
 
 /// Read the whole answer, or give up on it.
 ///
-/// Over-limit truncates the answer body and poisons the connection; transport
+/// Over-limit fails the call and poisons the connection. Transport
 /// errors fail closed rather than looking like an empty answer.
 async fn read_bounded(mut body: hyper::body::Incoming) -> ReadBody {
     let mut collected: Vec<u8> = Vec::new();
@@ -249,7 +242,7 @@ fn describe(error: &CheckoutError) -> String {
 #[cfg(test)]
 mod tests {
     use gatel_model::ResourceKind;
-    use gatel_plan::{HeaderMap, Method};
+    use gatel_plugin_runtime::{HeaderMap, Method};
 
     use super::*;
 
@@ -262,6 +255,8 @@ mod tests {
             .ask(
                 &id,
                 Ask {
+                    body: Vec::new(),
+                    timeout: None,
                     method: Method::GET,
                     path: "/verify".into(),
                     headers: HeaderMap::new(),

@@ -1,6 +1,6 @@
 //! Building a listener's TLS configuration.
 //!
-//! One immutable `ServerConfig` per generation. Certificates are reached
+//! Immutable TLS policies per site. Certificates are reached
 //! through the store, so the configuration a connection handshakes against is
 //! fixed while the certificate behind it can still be renewed.
 
@@ -57,7 +57,7 @@ pub fn prepare_listener(
     acme_config: Option<&gatel_plan::Acme>,
     preparation: &TlsPreparation<'_>,
 ) -> Result<Option<Arc<ServerConfig>>, String> {
-    prepare(listener, acme_config, preparation, None)
+    prepare(listener, &listener.sites, acme_config, preparation, None)
 }
 
 /// Prepare TLS while recording exactly the manual identity and client-CA bytes
@@ -67,12 +67,64 @@ pub fn prepare_listener_observed(
     acme_config: Option<&gatel_plan::Acme>,
     preparation: &TlsPreparation<'_>,
     material: &crate::ServerMaterial,
-) -> Result<Option<Arc<ServerConfig>>, String> {
-    prepare(listener, acme_config, preparation, Some(material))
+) -> Result<Option<Arc<ListenerTls>>, String> {
+    if !listener.listener.protocol.is_tls() {
+        return Ok(None);
+    }
+    if listener.sites.is_empty() {
+        return Err(format!(
+            "TLS listener `{}` serves no sites",
+            listener.listener.name
+        ));
+    }
+    let mut sites = Vec::new();
+    for site in &listener.sites {
+        let config = prepare(
+            listener,
+            std::slice::from_ref(site),
+            acme_config,
+            preparation,
+            Some(material),
+        )?
+        .ok_or("missing TLS configuration")?;
+        sites.push((site.host.clone(), site.id.clone(), config));
+    }
+    sites.sort_by_key(|(host, ..)| std::cmp::Reverse(host.specificity()));
+    Ok(Some(Arc::new(ListenerTls { sites })))
+}
+
+/// Server policy is selected before the handshake. Each site has its own
+/// client verifier and resumption cache, including for wildcard names.
+#[derive(Debug)]
+pub struct ListenerTls {
+    sites: Vec<(HostMatch, ResourceId, Arc<ServerConfig>)>,
+}
+impl ListenerTls {
+    pub fn select(&self, name: Option<&str>) -> Option<(&ResourceId, &Arc<ServerConfig>)> {
+        let name = name.map(str::to_ascii_lowercase);
+        self.sites
+            .iter()
+            .find(|(host, ..)| match &name {
+                Some(name) => host.matches(name),
+                None => matches!(host, HostMatch::Any),
+            })
+            .map(|(_, site, config)| (site, config))
+    }
+    pub async fn accept<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        io: IO,
+    ) -> std::io::Result<(tokio_rustls::server::TlsStream<IO>, ResourceId)> {
+        let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await?;
+        let (site, config) = self
+            .select(start.client_hello().server_name())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no matching TLS site"))?;
+        Ok((start.into_stream(config.clone()).await?, site.clone()))
+    }
 }
 
 fn prepare(
     listener: &ListenerPlan,
+    selected: &[gatel_plan::SitePlan],
     acme_config: Option<&gatel_plan::Acme>,
     preparation: &TlsPreparation<'_>,
     material: Option<&crate::ServerMaterial>,
@@ -84,7 +136,7 @@ fn prepare(
     let mut sites: Vec<(HostMatch, ResourceId)> = Vec::new();
     let mut client_auth: Option<(ResourceId, SecretRef, bool)> = None;
 
-    for site in &listener.sites {
+    for site in selected {
         let Some(tls) = &site.tls else {
             // A site with no certificate cannot be served over TLS. Saying so
             // during prepare is better than a handshake failure per request.
@@ -124,6 +176,9 @@ fn prepare(
         ));
     }
 
+    if client_auth.is_some() && selected.len() > 1 {
+        return Err("multiple sites with client authentication require per-SNI TLS selection".into());
+    }
     let resolver = Arc::new(SniResolver::new(Arc::clone(preparation.store), sites));
     let provider = crate::crypto_provider();
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
@@ -225,12 +280,25 @@ fn load_certificate(
                 }
             };
             let name = &name;
-            // Only issue once per process: a new certificate on every reload
-            // would make browsers re-prompt and would defeat session resumption.
-            if preparation.get(&site).is_none() {
+            let now = std::time::SystemTime::now();
+            let existing = preparation.get(&site);
+            if let Some(deadline) = existing.as_ref().and_then(|cert| cert.renew_at)
+                && deadline > now
+                && let Some(current) = &existing
+                && current.source == format!("internal:{name}")
+            {
+                if let Some(material) = material {
+                    material.renew_by(deadline);
+                }
+            } else {
                 let authority = (preparation.internal)()?;
                 let certificate = authority.issue(name)?;
-                preparation.put(site, certificate, true);
+                if let Some(material) = material
+                    && let Some(deadline) = certificate.renew_at
+                {
+                    material.renew_by(deadline);
+                }
+                preparation.put(site, certificate, existing.is_none());
                 tracing::info!(
                     target: "gatel::certificate",
                     event = "certificate_issued",
@@ -295,7 +363,10 @@ fn load_roots(
     let path = ca.resolve_path(root)?;
     let bytes = match material {
         Some(material) => material.read(&path, crate::certificate::Secrecy::Public)?,
-        None => crate::certificate::read_bounded(&path, crate::certificate::Secrecy::Public)?,
+        None => zeroize::Zeroizing::new(crate::certificate::read_bounded(
+            &path,
+            crate::certificate::Secrecy::Public,
+        )?),
     };
     let certificates = crate::certificate::read_chain(&bytes, "client CA")?;
     let mut roots = rustls::RootCertStore::empty();
@@ -514,6 +585,23 @@ mod tests {
             first.certified.cert, second.certified.cert,
             "a reload is not a renewal"
         );
+        let id = ResourceId::new(ResourceKind::Site, "app.localhost");
+        let deadline = second.renew_at.unwrap();
+        let remaining = deadline.duration_since(std::time::SystemTime::now()).unwrap();
+        assert!(remaining <= crate::internal::leaf_lifetime() * 2 / 3);
+        assert!(remaining > crate::internal::leaf_lifetime() / 2);
+        let observations = crate::ServerMaterial::default();
+        observations.renew_by(deadline);
+        assert!(!observations.changed());
+        let mut due = second;
+        due.renew_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        observations.renew_by(due.renew_at.unwrap());
+        assert!(observations.changed());
+        fixture.store.put(id.clone(), due);
+        fixture.prepare(&listener).unwrap();
+        let renewed = fixture.store.get(&id).unwrap();
+        assert_ne!(first.certified.cert, renewed.certified.cert);
+        assert!(renewed.renew_at.unwrap() > std::time::SystemTime::now());
     }
 
     #[test]

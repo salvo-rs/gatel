@@ -22,6 +22,7 @@ mod contracts;
 mod dependencies;
 mod layers;
 mod publish;
+mod syntax;
 use layers::ALLOWED;
 
 const TARGET_LINES: usize = 600;
@@ -74,12 +75,10 @@ fn main() -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Fields that are genuinely read, in a way this check cannot see.
-///
-/// Empty on purpose. Anything added here needs a sentence saying where the
-/// field is actually consulted, because the whole point of the rule is that
-/// "it is used somewhere, trust me" is what let three dead knobs survive.
-const READ_ELSEWHERE: &[&str] = &[];
+/// Consumed by plan construction before the HTTP runtime sees the chain.
+/// Route and Site directives become ordered handlers in plan.rs. Explicit
+/// order participates in DirectiveInstance::sort_key in directive.rs.
+const READ_ELSEWHERE: &[&str] = &["directives", "order"];
 
 /// The files the compiler's output is described in. A `pub` field on a type
 /// here is something an operator can write in a configuration file.
@@ -99,92 +98,50 @@ const CONSUMERS: &[&str] = &[
     "gatel-tls",
     "gatel-observe",
     "gatel-bundle-std",
+    "gatel-engine",
+    "gatel-control",
+    "gatel-cli",
     "gatel",
 ];
 
 /// Find configuration the compiler carries and nothing acts on.
-///
-/// Deliberately crude: it collects `pub` field names from the plan's public
-/// types and then checks whether the identifier appears anywhere in the crates
-/// above. That cannot prove a field is *applied* — only that something at least
-/// mentions it — but it is enough to catch a whole block of settings that is
-/// decoded, validated, hashed and then dropped, which is the failure this is
-/// for.
 fn check_inert_configuration(root: &Path) -> Vec<String> {
     let mut declared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut mentioned = BTreeSet::new();
+    let mut failures = Vec::new();
     for name in CONFIGURATION {
-        let path = root.join("crates/gatel-plan/src").join(name);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let mut owner = String::new();
-        for line in production(&text).lines() {
-            let line = line.trim();
-            if let Some(rest) = line
-                .strip_prefix("pub struct ")
-                .or_else(|| line.strip_prefix("pub enum "))
-            {
-                owner = rest
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                continue;
+        let path = root.join("crates/gatel-compile/src").join(name);
+        match syntax::scan(&path) {
+            Ok(scan) => {
+                for (owner, field) in scan.declared {
+                    declared.entry(field).or_default().insert(owner);
+                }
             }
-            let Some(rest) = line.strip_prefix("pub ") else {
-                continue;
-            };
-            let Some((field, _)) = rest.split_once(": ") else {
-                continue;
-            };
-            if owner.is_empty()
-                || field.is_empty()
-                || !field
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
-            {
-                continue;
-            }
-            declared
-                .entry(field.to_string())
-                .or_default()
-                .insert(owner.clone());
+            Err(error) => failures.push(error),
         }
     }
-
-    let mut mentioned = BTreeSet::new();
     for crate_name in CONSUMERS {
         for path in rust_files_under(&root.join("crates").join(crate_name).join("src")) {
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            if path
+                .file_stem()
+                .is_some_and(|name| name.to_string_lossy().ends_with("tests"))
+            {
                 continue;
-            };
-            for word in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
-                mentioned.insert(word.to_string());
+            }
+            match syntax::scan(&path) {
+                Ok(scan) => mentioned.extend(scan.read),
+                Err(error) => failures.push(error),
             }
         }
     }
-
-    declared
-        .into_iter()
-        .filter(|(field, _)| !mentioned.contains(field) && !READ_ELSEWHERE.contains(&field.as_str()))
-        .map(|(field, owners)| {
-            let owners: Vec<&str> = owners.iter().map(String::as_str).collect();
-            format!(
-                "`{field}` on {} is configuration nothing above the compiler reads\n           \
-                 either apply it, refuse it at compile time, or delete it",
-                owners.join(" and ")
-            )
-        })
-        .collect()
-}
-
-/// Everything before an inline `#[cfg(test)]`, so a field named only by a test
-/// fixture is not mistaken for a declaration.
-fn production(text: &str) -> &str {
-    match text.find("#[cfg(test)]") {
-        Some(index) => &text[..index],
-        None => text,
+    for (field, owners) in declared {
+        if !mentioned.contains(&field) && !READ_ELSEWHERE.contains(&field.as_str()) {
+            failures.push(format!(
+                "no field access for {field} on {owners:?} in runtime consumers"
+            ));
+        }
     }
+    failures
 }
 
 fn rust_files_under(directory: &Path) -> Vec<PathBuf> {
@@ -228,6 +185,9 @@ fn check_dependencies(root: &Path) -> Vec<String> {
         Ok(packages) => packages,
         Err(error) => return vec![error],
     };
+    if let Err(error) = dependencies::check_compiler_tree(root) {
+        failures.push(error);
+    }
     let allowed: BTreeMap<&str, &[&str]> = ALLOWED.iter().copied().collect();
     for manifest in package_manifests(root) {
         if !packages.values().any(|package| package.manifest == manifest) {
@@ -247,6 +207,11 @@ fn check_dependencies(root: &Path) -> Vec<String> {
             failures.push(format!("{name}: no workspace package"));
             continue;
         };
+        for permission in *permitted {
+            if !package.dependencies.iter().any(|name| name == permission) {
+                failures.push(format!("{name}: unused dependency permission {permission}"));
+            }
+        }
         for dependency in &package.dependencies {
             if !permitted.contains(&dependency.as_str()) {
                 failures.push(format!("{name} depends on {dependency}, which its layer does not allow; review xtask/src/layers.rs"));
@@ -273,10 +238,13 @@ fn check_file_sizes(root: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
 
     for path in rust_files(root) {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        let lines = match syntax::scan(&path) {
+            Ok(scan) => scan.lines,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
         };
-        let lines = production_lines(&text);
         let relative = path.strip_prefix(root).unwrap_or(&path).display().to_string();
         let is_test = relative.contains("tests");
         let limit = if is_test {
@@ -298,19 +266,6 @@ fn check_file_sizes(root: &Path) -> Vec<String> {
         println!("xtask: note: {warning}");
     }
     failures
-}
-
-/// Count production lines only: an inline `#[cfg(test)]` module sits next to
-/// the code it tests on purpose, and penalising that would push tests away from
-/// what they cover. The rule is about how much production code one file holds.
-fn production_lines(text: &str) -> usize {
-    match text
-        .lines()
-        .position(|line| line.trim_start().starts_with("#[cfg(test)]"))
-    {
-        Some(index) => index,
-        None => text.lines().count(),
-    }
 }
 
 fn rust_files(root: &Path) -> Vec<PathBuf> {

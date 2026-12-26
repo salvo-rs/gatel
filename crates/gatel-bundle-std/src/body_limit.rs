@@ -19,7 +19,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use gatel_macros::FromNode;
 use gatel_model::{ByteSize, Code, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{BuildContext, Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use salvo_core::http::{ReqBody, Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -55,7 +55,7 @@ impl Directive for BodyLimit {
         // A guard: it can refuse the request outright, and it must be in place
         // before anything downstream starts reading.
         static META: DirectiveMeta = DirectiveMeta::middleware("body-limit", Phase::Guard, Scopes::BOTH)
-            .with_effects(&[gatel_plan::Effect::RequestBodyLimit]);
+            .with_effects(&[gatel_plugin_runtime::Effect::RequestBodyLimit]);
         &META
     }
 
@@ -90,7 +90,7 @@ impl Handler for BodyLimitHandler {
         response: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        gatel_plan::RequestBodyLimit::install(depot, self.max);
+        gatel_plugin_runtime::RequestBodyLimit::install(depot, self.max);
         if let Some(declared) = declared_length(request)
             && declared > self.max
         {
@@ -157,7 +157,7 @@ impl http_body::Body for Limited {
                         // The frame is not passed on: whatever is reading —
                         // a proxy writing to a backend, a form parser — sees
                         // the error rather than the excess.
-                        return Poll::Ready(Some(Err(Box::new(gatel_plan::BodyTooLarge {
+                        return Poll::Ready(Some(Err(Box::new(gatel_plugin_runtime::BodyTooLarge {
                             limit: *this.max,
                         }))));
                     }
@@ -270,8 +270,8 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(
-            gatel_plan::BodyTooLarge::find(error.as_ref()),
-            Some(gatel_plan::BodyTooLarge { limit: u64::MAX })
+            gatel_plugin_runtime::BodyTooLarge::find(error.as_ref()),
+            Some(gatel_plugin_runtime::BodyTooLarge { limit: u64::MAX })
         );
         assert!(body.is_end_stream());
     }
@@ -294,7 +294,7 @@ mod tests {
             .build(BuildContext {
                 log_sinks: None,
                 secrets: Default::default(),
-                blocking: gatel_plan::blocking::Executor::process_default(),
+                blocking: gatel_plugin_runtime::blocking::Executor::process_default(),
                 root: std::path::Path::new("."),
                 state: None,
                 telemetry: crate::testing::telemetry(),
@@ -393,6 +393,9 @@ mod tests {
 
     #[test]
     fn it_is_a_guard_so_it_is_in_place_before_anything_reads() {
-        assert_eq!(BodyLimit.meta().role, gatel_plan::Role::Middleware(Phase::Guard));
+        assert_eq!(
+            BodyLimit.meta().role,
+            gatel_plugin_runtime::Role::Middleware(Phase::Guard)
+        );
     }
 }

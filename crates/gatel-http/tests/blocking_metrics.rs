@@ -3,7 +3,7 @@ mod support;
 use std::sync::Arc;
 
 use gatel_plan::Outcome;
-use gatel_plan::blocking::Budget;
+use gatel_plugin_runtime::blocking::Budget;
 use support::*;
 
 async fn login(gateway: &Gateway, password: &str, status: u16) {

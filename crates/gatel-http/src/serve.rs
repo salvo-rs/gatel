@@ -12,7 +12,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use gatel_plan::{Committed, GenerationStore};
-use gatel_tls::TlsAcceptor;
 use hyper::service::Service as _;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -33,7 +32,7 @@ struct AcceptTask {
 
 /// Owns the accept loops and keeps them in step with the current generation.
 pub struct Server {
-    blocking: gatel_plan::blocking::Executor,
+    blocking: gatel_plugin_runtime::blocking::Executor,
     closed: std::sync::atomic::AtomicBool,
     plugin_retirements: Arc<crate::plugin_retirement::Retirements>,
     store: Arc<Store>,
@@ -48,14 +47,18 @@ pub struct Server {
 
 impl Server {
     pub fn new(store: Arc<Store>, binds: Arc<BindTable>) -> Self {
-        Self::with_blocking_executor(store, binds, gatel_plan::blocking::Executor::process_default())
+        Self::with_blocking_executor(
+            store,
+            binds,
+            gatel_plugin_runtime::blocking::Executor::process_default(),
+        )
     }
 
     /// Embedded hosts own the controller and must reuse its executor on reload.
     pub fn with_blocking_executor(
         store: Arc<Store>,
         binds: Arc<BindTable>,
-        blocking: gatel_plan::blocking::Executor,
+        blocking: gatel_plugin_runtime::blocking::Executor,
     ) -> Self {
         Self {
             blocking,
@@ -74,7 +77,7 @@ impl Server {
         &self.plugin_retirements
     }
 
-    pub fn blocking_executor(&self) -> &gatel_plan::blocking::Executor {
+    pub fn blocking_executor(&self) -> &gatel_plugin_runtime::blocking::Executor {
         &self.blocking
     }
 
@@ -357,50 +360,59 @@ async fn serve_connection(
     let request_activity = activity.clone();
     let handler = Arc::new((handler, output));
     let write_stall = limits.write_stall;
-    let pressure = generation.runtime.pressure.clone();
+    let (driver, registration) =
+        crate::write_stall::Driver::new(write_stall, generation.runtime.pressure.clone());
     let proxy = Arc::new(crate::request_budget::ProxyContext {
         work: work.clone(),
         replay: budgets.replay.clone(),
         listener: metrics.clone(),
     });
-    let handler = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
-        let h2 = request.version() == http::Version::HTTP_2;
-        let http1 = request.version() == hyper::Version::HTTP_11;
-        let mut active = request_activity.request();
-        active.permit = budgets.requests.reserve(1);
-        let rejected = active.permit.is_none();
-        if rejected {
-            proxy.listener.requests_rejected.increment();
-        } else {
-            request.extensions_mut().insert(proxy.clone());
-        }
-        let handler = handler.clone();
-        let delivery = write_stall.map(|d| (d, pressure.clone()));
-        async move {
+    let handler = |site: Option<crate::dispatch::TlsSite>| {
+        hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
+            let h2 = request.version() == http::Version::HTTP_2;
+            let http1 = request.version() == hyper::Version::HTTP_11;
+            let mut active = request_activity.request();
+            active.permit = budgets.requests.reserve(1);
+            let rejected = active.permit.is_none();
             if rejected {
-                let mut response = http::Response::new(Default::default());
-                *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
-                if request.version() != http::Version::HTTP_2 {
-                    response
-                        .headers_mut()
-                        .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+                proxy.listener.requests_rejected.increment();
+            } else {
+                request.extensions_mut().insert(proxy.clone());
+                if let Some(site) = &site {
+                    request.extensions_mut().insert(site.clone());
                 }
-                return Ok(response.map(|body| crate::write_stall::response(body, active, h2, delivery)));
             }
-            handler.0.call(request).await.map(|response| {
-                if let Some(output) = &handler.1 {
-                    output.set_file(
-                        http1
-                            && response
-                                .extensions()
-                                .get::<gatel_plan::BoundedFileOutput>()
-                                .is_some(),
-                    );
-                }
-                response.map(|body| crate::write_stall::response(body, active, h2, delivery))
-            })
-        }
-    });
+            let handler = handler.clone();
+            let delivery = registration.clone();
+            async move {
+                let response = if rejected {
+                    let mut response = http::Response::new(Default::default());
+                    *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+                    if request.version() != http::Version::HTTP_2 {
+                        response
+                            .headers_mut()
+                            .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+                    }
+                    response
+                } else {
+                    let response = handler.0.call(request).await?;
+                    if let Some(output) = &handler.1 {
+                        output.set_file(
+                            http1
+                                && response
+                                    .extensions()
+                                    .get::<gatel_plugin_runtime::BoundedFileOutput>()
+                                    .is_some(),
+                        );
+                    }
+                    response
+                };
+                let (parts, body) = response.into_parts();
+                let body = crate::write_stall::response(body, active, h2, delivery).await;
+                Ok::<_, hyper::Error>(http::Response::from_parts(parts, body))
+            }
+        })
+    };
     let mut builder = auto::Builder::new(TokioExecutor::new());
     // What the head may cost, and how long a connection may go without one
     // arriving. The second covers a keep-alive connection waiting for its next
@@ -428,22 +440,22 @@ async fn serve_connection(
                     write_stall,
                     generation.runtime.pressure.clone(),
                 )),
-                handler,
+                handler(None),
             );
-            crate::connection_drain::http(
-                connection,
-                stop,
-                retirement,
-                &work,
-                &activity,
-                limits.idle_timeout,
-            )
-            .await
+            driver
+                .run(crate::connection_drain::http(
+                    connection,
+                    stop,
+                    retirement,
+                    &work,
+                    &activity,
+                    limits.idle_timeout,
+                ))
+                .await
         }
         Some(config) => {
-            let acceptor = TlsAcceptor::from(Arc::clone(config));
-            match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream.into_inner())).await {
-                Ok(Ok(stream)) => {
+            match tokio::time::timeout(limits.handshake_timeout, config.accept(stream.into_inner())).await {
+                Ok(Ok((stream, site))) => {
                     metrics.handshakes_ok.increment();
                     let connection = builder.serve_connection_with_upgrades(
                         TokioIo::new(crate::write_stall::Transport::new(
@@ -451,17 +463,18 @@ async fn serve_connection(
                             write_stall,
                             generation.runtime.pressure.clone(),
                         )),
-                        handler,
+                        handler(Some(crate::dispatch::TlsSite(Arc::new(site)))),
                     );
-                    crate::connection_drain::http(
-                        connection,
-                        stop,
-                        retirement,
-                        &work,
-                        &activity,
-                        limits.idle_timeout,
-                    )
-                    .await
+                    driver
+                        .run(crate::connection_drain::http(
+                            connection,
+                            stop,
+                            retirement,
+                            &work,
+                            &activity,
+                            limits.idle_timeout,
+                        ))
+                        .await
                 }
                 Ok(Err(error)) => {
                     metrics.handshakes_failed.increment();

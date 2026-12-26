@@ -7,9 +7,9 @@ use super::{
 };
 
 impl<R> GenerationStore<R> {
-    pub(super) fn attempt_conditionally<P>(
+    pub(super) fn attempt_conditionally<'a, P>(
         &self,
-        snapshot: &Snapshot,
+        input: impl Into<super::Submission<'a>>,
         registry: &Registry,
         expected: Option<&Version>,
         refresh: bool,
@@ -22,13 +22,17 @@ impl<R> GenerationStore<R> {
         // Publishing the observation first is what makes staleness detectable:
         // a candidate that started earlier will find the head has moved past
         // the revisions it was built from.
-        let expected_head = snapshot.revs();
+        let (snapshot, scoped) = match input.into() {
+            super::Submission::Complete(s) => (s, false),
+            super::Submission::Sources(s) => (s, true),
+        };
+        let mut expected_head = snapshot.revs();
         // Revisions never decrease: a source already observed here cannot
         // become new while we clone outside the lock. A concurrent newer writer
         // can only make this work redundant; the write-lock checks below decide.
         let observed = self.new_intent(snapshot);
         let mut retired = Vec::new();
-        let (base_generation, previous) = {
+        let (base_generation, previous, accepted) = {
             let mut state = self.write();
             if state.sealed {
                 return Ok(Outcome::Stale(super::StaleReason::Sealed));
@@ -61,6 +65,9 @@ impl<R> GenerationStore<R> {
                 return Ok(Outcome::Stale(super::StaleReason::SourceLimit));
             }
             for source in snapshot.sources() {
+                if scoped && state.head.get(&source.source).is_some_and(|rev| rev > source.rev) {
+                    return Ok(Outcome::Stale(stale_reason(&expected_head, &state.head)));
+                }
                 if state.head.get(&source.source) == Some(source.rev)
                     && state.intent.get(&source.source).map(|source| source.content) != Some(source.content)
                 {
@@ -72,21 +79,40 @@ impl<R> GenerationStore<R> {
                     retired.extend(state.intent.insert(source.source.clone(), source.clone()));
                 }
             }
+            if scoped {
+                // The admission fence covers all sources, even ones excluded
+                // from compilation. Never roll a rejected revision back.
+                expected_head.merge_max(&state.head);
+            }
             state.head.merge_max(&expected_head);
             // A late observation cannot borrow the newer merged head as its
             // own revision vector. Snapshot is the complete set of sources.
             if state.head != expected_head {
                 return Ok(Outcome::Stale(stale_reason(&expected_head, &state.head)));
             }
-            (state.generation, state.current.clone())
+            (
+                state.generation,
+                state.current.clone(),
+                scoped.then(|| state.accepted.clone()),
+            )
         };
         drop(retired);
 
+        // Build outside the lock. This also excludes other writers' still
+        // in-flight input and failed preparations, not just normalize errors.
+        let candidate = accepted.map(|base| {
+            let mut union = (*base).clone();
+            for source in snapshot.shared_sources() {
+                union.insert_shared(source.clone());
+            }
+            union
+        });
         Ok(self.finish_attempt(
-            snapshot,
+            candidate.as_ref().unwrap_or(snapshot),
             registry,
             prepare,
             CandidateBase {
+                scope: scoped.then_some(snapshot),
                 expected_head,
                 base_generation,
                 previous,
@@ -96,16 +122,12 @@ impl<R> GenerationStore<R> {
     }
 
     fn new_intent(&self, snapshot: &Snapshot) -> Vec<std::sync::Arc<gatel_model::SourceSnapshot>> {
-        let sources: Vec<_> = {
-            let state = self.read();
-            snapshot
-                .sources()
-                .filter(|source| state.head.get(&source.source).is_none_or(|rev| source.rev > rev))
-                .collect()
-        };
-        // No tree copy or destruction under the state lock. Unchanged/stale
-        // sources need no duplicate retained tree on every polling reload.
-        sources.into_iter().cloned().map(std::sync::Arc::new).collect()
+        let state = self.read();
+        snapshot
+            .shared_sources()
+            .filter(|source| state.head.get(&source.source).is_none_or(|rev| source.rev > rev))
+            .cloned()
+            .collect()
     }
 }
 

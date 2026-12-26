@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use gatel_model::{Diagnostics, Hasher, Node, Snapshot, SourceId, SourceRev, SourceSnapshot};
 use gatel_plan::{Bundle, Directive, DirectiveConfig, DirectiveMeta, Phase, Registry, Scopes, compile};
-use salvo_core::Handler;
 
 fn snapshot(text: &str) -> Snapshot {
     let nodes = gatel_kdl::lower(text, "gatel.kdl").expect("valid KDL");
@@ -174,10 +173,6 @@ impl DirectiveConfig for StubConfig {
         hasher.update_str(&self.0);
     }
 
-    fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
-        Err("not built in compiler tests".into())
-    }
-
     fn describe(&self) -> String {
         self.0.clone()
     }
@@ -220,14 +215,7 @@ impl DirectiveConfig for CountingConfig {
                 hasher.update_u64(window as u64);
                 hasher.finish()
             },
-            create: Box::new(|| {
-                Arc::new(std::sync::atomic::AtomicU64::new(0)) as Arc<dyn std::any::Any + Send + Sync>
-            }),
         })
-    }
-
-    fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
-        Err("not built in compiler tests".into())
     }
 
     fn describe(&self) -> String {

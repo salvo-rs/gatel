@@ -14,4 +14,4 @@ gatel-plugin-api.workspace = true
 salvo_core.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

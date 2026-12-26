@@ -116,6 +116,12 @@ plan is [ROADMAP.md](docs/ROADMAP.md); this branch does not yet restore all v1 f
 
 ## Building
 
+Both Cargo workspaces pin the same Salvo revision for host and mixed-route
+compilation. To test edits in a sibling checkout, replace the `salvo_core`
+entry under `[patch.crates-io]` with `{ path = "../salvo/crates/core" }`
+(use `../../salvo/crates/core` in `fuzz`) and regenerate the local lockfiles.
+Restore the pinned revision and lockfiles before publishing changes.
+
 Requires Rust 1.95 or newer (2024 edition). Use the committed lockfile for
 reproducible dependency resolution. Optional plugins are checked together with
 `cargo check --workspace --all-features --all-targets --locked`; this is also
@@ -126,6 +132,8 @@ cargo build -p gatel --release --locked
 cargo test --workspace --locked
 cargo run -p xtask --locked # dependency layering and file size checks
 ```
+
+See the [embedding example](crates/gatel-engine/README.md) for a host without the CLI.
 
 The default host includes the standard directives but none of the optional
 capabilities. For example, build a host with FastCGI and request decompression:
@@ -166,7 +174,8 @@ crates/
   gatel-macros       #[derive(FromNode)]: a struct becomes a strict decoder
   gatel-kdl          the KDL frontend — the only crate that knows KDL exists
   gatel-observe      metrics and health — below everything that can open a socket
-  gatel-plan         normalize, compile, and the configuration transaction
+  gatel-compile      pure normalization and compilation, including WASM
+  gatel-plan         configuration transactions and compiler re-exports
   gatel-plugin-api   format-neutral plugin capabilities and effect metadata
   gatel-plugin-runtime runtime bridge for source-linked plugins
   gatel-state        endpoints, health, balancing, connection pools
@@ -177,7 +186,11 @@ crates/
   gatel-cgi-protocol shared CGI-family protocol types
   gatel-cgi-http    shared CGI-family HTTP adaptation and admission
   gatel-process-windows Windows child-process support
-  gatel              the command line
+  gatel-wal          journal recovery and durable checkpoints
+  gatel-engine       embeddable host, runtime coordination and drain
+  gatel-control      file watcher and optional loopback management API
+  gatel-cli          argument parsing and operational commands
+  gatel              executable and compatibility exports
 plugins/             optional maintenance, fastcgi, scgi, cgi, and decode packages
 xtask/               checks cargo cannot express
 ```

@@ -137,75 +137,59 @@ impl StateRegistry {
         T: Send + Sync + 'static,
         F: FnOnce() -> T,
     {
-        let key = StateKey {
-            owner: binding.owner.clone(),
-            kind: binding.kind,
-        };
-        let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-
-        if binding.policy == ResetPolicy::Preserve
-            && let Some(slot) = slots.get(&key)
-            && slot.compatibility == binding.compatibility
-            && let Ok(existing) = Arc::clone(&slot.value).downcast::<T>()
-        {
-            return (existing, Resolution::Reused);
-        }
-
-        let replaced = slots.contains_key(&key);
-        let value = Arc::new(create());
-        slots.insert(
-            key,
-            Slot {
-                compatibility: binding.compatibility,
-                value: Arc::clone(&value) as Arc<dyn Any + Send + Sync>,
-            },
-        );
-        (
-            value,
-            if replaced {
-                Resolution::Replaced
-            } else {
-                Resolution::Created
-            },
-        )
+        let (value, resolution) = self.resolve(binding, std::any::TypeId::of::<T>(), || Arc::new(create()));
+        (value.downcast::<T>().expect("checked state type"), resolution)
     }
 
-    /// Resolve a binding whose type is only known to the directive that
-    /// declared it.
-    ///
-    /// The same reuse rule as [`StateRegistry::bind`], for callers that hold an
-    /// already-erased value: a directive builds its own state, so the registry
-    /// never needs to know what is inside.
     pub fn bind_any(
         &self,
         binding: &StateBinding,
-        create: &dyn Fn() -> Arc<dyn Any + Send + Sync>,
+        factory: &gatel_plugin_runtime::DirectiveState,
+    ) -> (Arc<dyn Any + Send + Sync>, Resolution) {
+        self.resolve(binding, factory.value_type(), || factory.create())
+    }
+
+    fn resolve(
+        &self,
+        binding: &StateBinding,
+        expected: std::any::TypeId,
+        create: impl FnOnce() -> Arc<dyn Any + Send + Sync>,
     ) -> (Arc<dyn Any + Send + Sync>, Resolution) {
         let key = StateKey {
             owner: binding.owner.clone(),
             kind: binding.kind,
         };
-        let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-
-        if binding.policy == ResetPolicy::Preserve
-            && let Some(slot) = slots.get(&key)
-            && slot.compatibility == binding.compatibility
-        {
-            return (Arc::clone(&slot.value), Resolution::Reused);
+        let existing = |slots: &BTreeMap<StateKey, Slot>| {
+            slots
+                .get(&key)
+                .filter(|slot| {
+                    binding.policy == ResetPolicy::Preserve
+                        && slot.compatibility == binding.compatibility
+                        && slot.value.as_ref().type_id() == expected
+                })
+                .map(|slot| slot.value.clone())
+        };
+        if let Some(value) = existing(&self.slots.lock().unwrap_or_else(|p| p.into_inner())) {
+            return (value, Resolution::Reused);
         }
-
-        let replaced = slots.contains_key(&key);
+        // Factories and destructors may reenter the registry. A competing
+        // builder can win while we construct, so check again before inserting.
         let value = create();
-        slots.insert(
+        let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(winner) = existing(&slots) {
+            return (winner, Resolution::Reused);
+        }
+        let old = slots.insert(
             key,
             Slot {
                 compatibility: binding.compatibility,
-                value: Arc::clone(&value),
+                value: value.clone(),
             },
         );
+        drop(slots);
         (
             value,
-            if replaced {
+            if old.is_some() {
                 Resolution::Replaced
             } else {
                 Resolution::Created
@@ -226,7 +210,7 @@ impl StateRegistry {
     /// Forget everything no longer named by a plan. Live generations keep what
     /// they hold, so this releases rather than interrupts.
     pub fn retain(&self, bindings: &[StateBinding]) -> Vec<StateKey> {
-        let keep: Vec<StateKey> = bindings
+        let keep: std::collections::BTreeSet<StateKey> = bindings
             .iter()
             .map(|binding| StateKey {
                 owner: binding.owner.clone(),
@@ -235,9 +219,9 @@ impl StateRegistry {
             .collect();
         let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         let retired: Vec<StateKey> = slots.keys().filter(|key| !keep.contains(key)).cloned().collect();
-        for key in &retired {
-            slots.remove(key);
-        }
+        let removed: Vec<_> = retired.iter().filter_map(|key| slots.remove(key)).collect();
+        drop(slots);
+        drop(removed);
         retired
     }
 
@@ -283,6 +267,24 @@ mod tests {
             compatibility: fingerprint(tag),
             policy,
         }
+    }
+
+    #[test]
+    fn erased_state_checks_type_and_allows_reentrant_construction() {
+        let registry = StateRegistry::new();
+        let binding = binding(StateKind::Directive("test"), "same", ResetPolicy::Preserve);
+        registry.bind(&binding, || 42u64);
+        let view = registry.clone();
+        let factory = gatel_plugin_runtime::DirectiveState::new(binding.compatibility, move || {
+            assert_eq!(view.len(), 1);
+            Arc::new(true)
+        });
+        let (value, resolution) = registry.bind_any(&binding, &factory);
+        assert_eq!(resolution, Resolution::Replaced);
+        assert_eq!(value.downcast_ref::<bool>(), Some(&true));
+        let (next, resolution) = registry.bind_any(&binding, &factory);
+        assert_eq!(resolution, Resolution::Reused);
+        assert!(Arc::ptr_eq(&next, &value));
     }
 
     #[test]

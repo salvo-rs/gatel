@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures_util::TryStreamExt;
 use gatel_macros::FromNode;
 use gatel_model::{ByteSize, Code, Diagnostic, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
+use gatel_plugin_runtime::{Directive, DirectiveConfig, DirectiveMeta, Phase, Scopes};
 use salvo_core::http::{Request, ResBody, Response};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 use tokio_util::io::{ReaderStream, StreamReader};
@@ -74,7 +74,7 @@ impl DirectiveConfig for Config {
         hasher.update_u64(self.min_size.bytes());
     }
 
-    fn build(&self, _cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+    fn build(&self, _cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
         Ok(Arc::new(EncodeHandler {
             encodings: self.encodings.clone(),
             min_size: self.min_size,
@@ -175,8 +175,10 @@ impl Handler for EncodeHandler {
         let head_only = request.method() == http::Method::HEAD;
         let no_transform = crate::encode_metadata::no_transform(request.headers());
 
+        #[cfg(feature = "files")]
         let previous = crate::file_encoding::push(depot, &self.encodings, self.min_size.bytes());
         ctrl.call_next(request, depot, response).await;
+        #[cfg(feature = "files")]
         crate::file_encoding::restore(depot, previous);
 
         // Whatever happens, the response depends on what the client accepts,
@@ -187,6 +189,7 @@ impl Handler for EncodeHandler {
 
         // The file producer already selected both bytes and validators using
         // our offers; transforming again would invalidate its preconditions.
+        #[cfg(feature = "files")]
         if crate::file_encoding::is_selected(depot) {
             return;
         }
@@ -261,6 +264,9 @@ pub(crate) fn is_compressible(content_type: &str) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    if base.starts_with("application/grpc") {
+        return false;
+    }
     if base.starts_with("text/") {
         return true;
     }
@@ -287,27 +293,45 @@ pub(crate) fn is_compressible(content_type: &str) -> bool {
 /// Nothing is buffered: the encoder reads as the client reads, so a slow client
 /// slows the backend rather than filling memory.
 pub(crate) fn compress(body: ResBody, encoding: Encoding) -> ResBody {
+    // Codecs consume bytes only. Retain the final metadata frame until the
+    // compressor has flushed all bytes including its footer.
+    let trailers = Arc::new(std::sync::Mutex::new(None));
+    let captured = trailers.clone();
     let stream = http_body_util::BodyStream::new(body)
-        .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
+        .try_filter_map(move |frame| {
+            let data = match frame.into_data() {
+                Ok(data) => Some(data),
+                Err(frame) => {
+                    *captured.lock().unwrap_or_else(|p| p.into_inner()) = frame.into_trailers().ok();
+                    None
+                }
+            };
+            std::future::ready(Ok(data))
+        })
         .map_err(std::io::Error::other);
     let reader = StreamReader::new(stream);
 
-    fn boxed<R>(reader: R) -> ResBody
+    fn boxed<R>(reader: R, trailers: Arc<std::sync::Mutex<Option<http::HeaderMap>>>) -> ResBody
     where
         R: tokio::io::AsyncRead + Send + Sync + 'static,
     {
+        use futures_util::StreamExt;
         let stream = ReaderStream::new(reader)
-            .map_ok(|chunk: Bytes| hyper::body::Frame::data(chunk))
-            .map_err(|error| Box::new(error) as salvo_core::BoxedError);
+            .map_ok(|chunk: Bytes| http_body::Frame::data(chunk))
+            .map_err(|error| Box::new(error) as salvo_core::BoxedError)
+            .chain(futures_util::stream::poll_fn(move |_| {
+                let last = trailers.lock().unwrap_or_else(|p| p.into_inner()).take();
+                std::task::Poll::Ready(last.map(|map| Ok(http_body::Frame::trailers(map))))
+            }));
         ResBody::Boxed(Box::pin(http_body_util::StreamBody::new(stream)))
     }
 
     match encoding {
-        Encoding::Zstd => boxed(ZstdEncoder::with_quality(reader, Level::Precise(3))),
-        Encoding::Brotli => boxed(BrotliEncoder::with_quality(reader, Level::Precise(4))),
-        Encoding::Gzip => boxed(GzipEncoder::with_quality(reader, Level::Precise(5))),
+        Encoding::Zstd => boxed(ZstdEncoder::with_quality(reader, Level::Precise(3)), trailers),
+        Encoding::Brotli => boxed(BrotliEncoder::with_quality(reader, Level::Precise(4)), trailers),
+        Encoding::Gzip => boxed(GzipEncoder::with_quality(reader, Level::Precise(5)), trailers),
         // RFC 9110 section 8.4.1.2 requires the RFC 1950 zlib wrapper.
-        Encoding::Deflate => boxed(ZlibEncoder::with_quality(reader, Level::Precise(5))),
+        Encoding::Deflate => boxed(ZlibEncoder::with_quality(reader, Level::Precise(5)), trailers),
     }
 }
 
@@ -316,6 +340,43 @@ mod tests {
     use gatel_model::{Origin, Value};
 
     use super::*;
+
+    #[tokio::test]
+    async fn compressors_flush_before_forwarding_trailers() {
+        use http_body::Frame;
+        use http_body_util::BodyExt;
+        assert!(!is_compressible("application/grpc+json; charset=utf-8"));
+        for encoding in [
+            Encoding::Gzip,
+            Encoding::Deflate,
+            Encoding::Zstd,
+            Encoding::Brotli,
+        ] {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-final", "yes".parse().unwrap());
+            let frames = futures_util::stream::iter([
+                Ok(Frame::data(Bytes::from_static(b"hello"))),
+                Ok(Frame::trailers(trailers.clone())),
+            ]);
+            let input = ResBody::Boxed(Box::pin(http_body_util::StreamBody::new(frames)));
+            let mut compressed = compress(input, encoding);
+            let mut data = false;
+            let mut seen = false;
+            while let Some(frame) = compressed.frame().await {
+                let frame = frame.unwrap();
+                if frame.is_data() {
+                    data = true;
+                    continue;
+                }
+                assert!(data);
+                assert_eq!(frame.trailers_ref(), Some(&trailers));
+                assert!(compressed.frame().await.is_none());
+                seen = true;
+                break;
+            }
+            assert!(seen);
+        }
+    }
 
     #[tokio::test]
     async fn http_deflate_has_zlib_framing_and_an_adler_checksum() {
@@ -352,7 +413,7 @@ mod tests {
     /// response does not.
     fn streaming_body() -> ResBody {
         use futures_util::stream;
-        let chunks = stream::iter(Vec::<Result<hyper::body::Frame<Bytes>, salvo_core::BoxedError>>::new());
+        let chunks = stream::iter(Vec::<Result<http_body::Frame<Bytes>, salvo_core::BoxedError>>::new());
         ResBody::Boxed(Box::pin(http_body_util::StreamBody::new(chunks)))
     }
 

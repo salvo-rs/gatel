@@ -16,6 +16,7 @@ use rcgen::{
     SanType,
 };
 use time::OffsetDateTime;
+use zeroize::Zeroizing;
 
 use crate::certificate::Certificate;
 
@@ -28,7 +29,7 @@ const LEAF_DAYS: i64 = 14;
 /// A locally generated authority.
 pub struct InternalCa {
     root_pem: String,
-    key_pem: String,
+    key_pem: Zeroizing<String>,
     issuer: Issuer<'static, KeyPair>,
     directory: PathBuf,
 }
@@ -54,7 +55,7 @@ impl InternalCa {
 
         let (root_pem, key_pem) = match (
             std::fs::read_to_string(&root_path),
-            std::fs::read_to_string(&key_path),
+            std::fs::read_to_string(&key_path).map(Zeroizing::new),
         ) {
             (Ok(root), Ok(key)) => (root, key),
             _ => {
@@ -106,11 +107,13 @@ impl InternalCa {
             .signed_by(&key, &self.issuer)
             .map_err(|error| format!("cannot sign a certificate for `{host}`: {error}"))?;
 
-        Certificate::from_pem(
+        let mut leaf = Certificate::from_pem(
             certificate.pem().as_bytes(),
-            key.serialize_pem().as_bytes(),
+            Zeroizing::new(key.serialize_pem()).as_bytes(),
             &format!("internal:{host}"),
-        )
+        )?;
+        leaf.renew_at = Some(std::time::SystemTime::now() + leaf_lifetime() * 2 / 3);
+        Ok(leaf)
     }
 
     /// The root, in PEM, for installing into a trust store.
@@ -161,7 +164,7 @@ fn root_params() -> CertificateParams {
     params
 }
 
-fn generate_root() -> Result<(String, String), String> {
+fn generate_root() -> Result<(String, Zeroizing<String>), String> {
     let mut params = root_params();
     params.not_before = OffsetDateTime::now_utc();
     params.not_after = OffsetDateTime::now_utc() + time::Duration::days(ROOT_DAYS);
@@ -170,7 +173,7 @@ fn generate_root() -> Result<(String, String), String> {
     let certificate = params
         .self_signed(&key)
         .map_err(|error| format!("cannot sign the root: {error}"))?;
-    Ok((certificate.pem(), key.serialize_pem()))
+    Ok((certificate.pem(), Zeroizing::new(key.serialize_pem())))
 }
 
 /// Write a private key so only its owner can read it.

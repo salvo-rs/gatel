@@ -76,7 +76,7 @@ pub(crate) enum Payload {
     Empty,
     /// Held in memory because the configuration asked for replay and the body
     /// was small enough to fit the buffer it named.
-    Buffered(Bytes),
+    Buffered(Bytes, Option<Box<http::HeaderMap>>),
     /// Passed straight through. Reproducing it is impossible, so nothing that
     /// happens after it starts moving may be tried again.
     Streaming,
@@ -164,7 +164,7 @@ impl Handler for ProxyTerminal {
         let started = std::time::Instant::now();
         match self.proxy(request, depot, response).await {
             Ok(attempts) => {
-                depot.insert("gatel.upstream_attempts", attempts);
+                depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Upstream { attempts });
             }
             Err(error) => {
                 tracing::warn!(
@@ -178,7 +178,7 @@ impl Handler for ProxyTerminal {
                 // The gateway could not reach the backend, so this answer is
                 // the gateway's own and an error page may replace it. A status
                 // the backend itself returned is not marked.
-                depot.insert("gatel.generated", true);
+                depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
                 if matches!(error, ProxyError::ReplayFull) && request.version() != http::Version::HTTP_2 {
                     response
                         .headers_mut()
@@ -202,15 +202,11 @@ impl ProxyTerminal {
         let timeouts = &spec.timeouts;
         let deadline = tokio::time::Instant::now() + timeouts.overall;
 
-        let context = gatel_plan::RequestContext::get(depot).ok_or(ProxyError::MissingContext)?;
+        let context = gatel_plugin_runtime::RequestContext::get(depot).ok_or(ProxyError::MissingContext)?;
         let client_ip = context.client_ip;
         let tls = context.tls;
         let uri = request.uri().clone();
-        let target = uri
-            .path_and_query()
-            .map(|value| value.as_str())
-            .unwrap_or("/")
-            .to_string();
+        let target = uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
         let authority = outbound::client_authority(request);
 
         let upgrade_to = upgrade::requested_protocol(request.headers());
@@ -258,7 +254,7 @@ impl ProxyTerminal {
         };
         let key = RequestKey {
             client_ip,
-            uri: &target,
+            uri: target,
             header: hashed_header.as_deref(),
             cookie: hashed_cookie.as_deref(),
         };
@@ -384,8 +380,8 @@ impl ProxyTerminal {
             lease.observe(self.metrics.clone());
             let request_out = self.build_request(
                 request,
-                &target,
-                &authority,
+                target,
+                authority.as_ref().map_or("", |value| value.as_str()),
                 &endpoint,
                 client_ip,
                 tls,
@@ -507,6 +503,11 @@ impl ProxyTerminal {
             });
         };
         if length == 0 {
+            use http_body::Body as _;
+            // A zero-length H2 body can still carry trailers.
+            if request.version() == http::Version::HTTP_2 && !request.body().is_end_stream() {
+                return Ok(Payload::Streaming);
+            }
             return Ok(Payload::Empty);
         }
         let Some(max_buffer) = retry.and_then(|retry| {
@@ -530,6 +531,7 @@ impl ProxyTerminal {
         let mut body = request.take_body();
         let cap = usize::try_from(length.min(max_buffer)).unwrap_or(usize::MAX);
         let mut collected = BytesMut::with_capacity(cap.min(64 * 1024));
+        let mut trailers = None;
         loop {
             let next = tokio::time::timeout(body_idle, body.frame())
                 .await
@@ -545,10 +547,17 @@ impl ProxyTerminal {
                     ));
                 }
                 collected.extend_from_slice(data);
+            } else if let Ok(fields) = frame.into_trailers() {
+                trailers = Some(Box::new(fields));
             }
         }
+        if collected.len() as u64 != length {
+            return Err(ProxyError::ClientBody(
+                "incomplete request body for replay".into(),
+            ));
+        }
         buffered.0 = collected.freeze();
-        Ok(Payload::Buffered(Bytes::from_owner(buffered)))
+        Ok(Payload::Buffered(Bytes::from_owner(buffered), trailers))
     }
 }
 

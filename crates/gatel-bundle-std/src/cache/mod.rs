@@ -50,14 +50,13 @@ mod policy;
 mod revalidate;
 mod store;
 
-use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fill::{Collected, collect};
 use gatel_macros::FromNode;
 use gatel_model::{ByteSize, Code, Diagnostic, Diagnostics, FromNode as _, Hasher, Node};
-use gatel_plan::{Directive, DirectiveConfig, DirectiveMeta, DirectiveState, Phase, Scopes};
+use gatel_plugin_runtime::{Directive, DirectiveConfig, DirectiveMeta, DirectiveState, Phase, Scopes};
 pub use policy::Refusal;
 use salvo_core::http::{Request, ResBody, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
@@ -99,21 +98,24 @@ impl DirectiveConfig for Config {
         };
     }
 
-    fn state(&self) -> Option<DirectiveState> {
+    fn state_compatibility(&self) -> Option<gatel_model::Fingerprint> {
         // Policy changes create a new generation-owned store. Mutating the
         // old store during prepare would affect live requests even if another
         // resource later fails. Unchanged policy retains warmed entries.
         let mut compatibility = Hasher::new();
         compatibility.update_str("cache-policy-state-v2");
         self.hash_into(&mut compatibility);
-        let max_size = self.max_size;
-        Some(DirectiveState {
-            compatibility: compatibility.finish(),
-            create: Box::new(move || Arc::new(Store::new(max_size)) as Arc<dyn Any + Send + Sync>),
-        })
+        Some(compatibility.finish())
     }
 
-    fn build(&self, cx: gatel_plan::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
+    fn state(&self) -> Option<DirectiveState> {
+        let max_size = self.max_size;
+        Some(DirectiveState::new(self.state_compatibility()?, move || {
+            Arc::new(Store::new(max_size))
+        }))
+    }
+
+    fn build(&self, cx: gatel_plugin_runtime::BuildContext<'_>) -> Result<Arc<dyn Handler>, String> {
         let store: Arc<Store> = cx.state("the cache")?;
         Ok(Arc::new(CacheHandler {
             store,
@@ -138,7 +140,7 @@ impl Directive for Cache {
         // way past one, and outside the terminal, so there is a response to
         // store.
         static META: DirectiveMeta = DirectiveMeta::middleware("cache", Phase::Request, Scopes::BOTH)
-            .with_effects(&[gatel_plan::Effect::CacheLookup])
+            .with_effects(&[gatel_plugin_runtime::Effect::CacheLookup])
             .with_version("17");
         &META
     }
@@ -187,7 +189,7 @@ impl CacheHandler {
             .path_and_query()
             .map(|path| path.as_str())
             .unwrap_or("/");
-        let context = gatel_plan::RequestContext::get(depot)?;
+        let context = gatel_plugin_runtime::RequestContext::get(depot)?;
         let matched = context.matched.as_ref()?;
         let mut key = store::Key::new(request.method(), context.scheme(), host, target);
         key.namespace = matched.execution.0.to_string();
@@ -459,7 +461,10 @@ mod tests {
     #[test]
     fn it_is_a_request_phase_directive() {
         // After the guards, so a cached copy is never a way past one.
-        assert_eq!(Cache.meta().role, gatel_plan::Role::Middleware(Phase::Request));
+        assert_eq!(
+            Cache.meta().role,
+            gatel_plugin_runtime::Role::Middleware(Phase::Request)
+        );
     }
 
     #[test]

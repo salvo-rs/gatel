@@ -1,0 +1,48 @@
+[package]
+name = "gatel-engine"
+description = "Embeddable Gatel host, generation transactions and resource lifecycle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gatel-plugin-runtime.workspace = true
+gatel-bundle-std = { workspace = true, features = ["core"] }
+gatel-http.workspace = true
+gatel-kdl.workspace = true
+gatel-model.workspace = true
+gatel-observe.workspace = true
+gatel-plan.workspace = true
+gatel-state.workspace = true
+gatel-tls.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+gatel-wal = { workspace = true, optional = true }
+gatel-decode = { version = "0.2.0", path = "../../plugins/decode", optional = true }
+gatel-cgi = { version = "0.2.0", path = "../../plugins/cgi", optional = true }
+gatel-scgi = { version = "0.2.0", path = "../../plugins/scgi", optional = true }
+gatel-fastcgi = { version = "0.2.0", path = "../../plugins/fastcgi", optional = true }
+gatel-maintenance = { version = "0.2.0", path = "../../plugins/maintenance", optional = true }
+
+[features]
+default = ["files", "auth", "cache", "compress", "ratelimit"]
+auth = ["gatel-bundle-std/auth"]
+cache = ["gatel-bundle-std/cache"]
+compress = ["gatel-bundle-std/compress"]
+files = ["gatel-bundle-std/files"]
+ratelimit = ["gatel-bundle-std/ratelimit"]
+admin-api = ["dep:gatel-wal"]
+test-util = []
+argon2 = ["auth", "gatel-bundle-std/argon2"]
+decode = ["dep:gatel-decode"]
+cgi = ["dep:gatel-cgi"]
+scgi = ["dep:gatel-scgi"]
+fastcgi = ["dep:gatel-fastcgi"]
+maintenance = ["dep:gatel-maintenance"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread", "signal"] }
+bcrypt.workspace = true
+rcgen.workspace = true

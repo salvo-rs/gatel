@@ -2,7 +2,7 @@
 mod support;
 use std::sync::Arc;
 
-use gatel_plan::blocking::{Budget, Limits};
+use gatel_plugin_runtime::blocking::{Budget, Limits};
 use support::*;
 
 async fn authenticated(gateway: &Gateway, status: u16) -> String {

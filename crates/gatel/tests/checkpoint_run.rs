@@ -14,7 +14,7 @@ impl Drop for Process {
     }
 }
 
-fn serving(address: std::net::SocketAddr) -> bool {
+fn serving(address: std::net::SocketAddr, body: &str) -> bool {
     use std::io::{Read, Write};
     let result = (|| -> std::io::Result<String> {
         let timeout = std::time::Duration::from_millis(200);
@@ -26,11 +26,11 @@ fn serving(address: std::net::SocketAddr) -> bool {
         stream.take(16 * 1024).read_to_string(&mut response)?;
         Ok(response)
     })();
-    result.is_ok_and(|text| text.starts_with("HTTP/1.1 200") && text.ends_with("checkpoint-cli"))
+    result.is_ok_and(|text| text.starts_with("HTTP/1.1 200") && text.ends_with(body))
 }
 
 #[test]
-fn live_checkpoint_process_exits_on_save_failure_and_releases_listener_and_lock() {
+fn live_checkpoint_process_serves_old_generation_until_storage_recovers() {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
     let directory = Directory::new();
@@ -56,7 +56,7 @@ fn live_checkpoint_process_exits_on_save_failure_and_releases_listener_and_lock(
     );
     let deadline = Instant::now() + Duration::from_secs(15);
     let path = directory.0.join("checkpoint.bin");
-    while !path.is_file() || !serving(address) {
+    while !path.is_file() || !serving(address, "checkpoint-cli") {
         assert!(
             process.0.try_wait().unwrap().is_none(),
             "server exited before readiness"
@@ -70,35 +70,49 @@ fn live_checkpoint_process_exits_on_save_failure_and_releases_listener_and_lock(
     let backup = directory.0.join("confirmed.bin");
     std::fs::rename(&path, &backup).unwrap();
     std::fs::create_dir(&path).unwrap();
-    std::fs::write(&root, format!("{config}\n// trigger checkpoint save\n")).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let status = loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
-            break status;
+    let updated = config.replace("checkpoint-cli", "checkpoint-new");
+    // Wait for the actual watcher error before checking the live endpoint.
+    let (seen, errors) = std::sync::mpsc::channel();
+    let stderr = process.0.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            if line.contains("checkpoint not replaced") {
+                let _ = seen.send(());
+            }
         }
-        assert!(Instant::now() < deadline, "watcher failure did not terminate run");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(status.code(), Some(3));
-    let mut error = String::new();
-    std::io::Read::read_to_string(&mut process.0.stderr.take().unwrap(), &mut error).unwrap();
-    assert!(error.contains("checkpoint watcher stopped"), "{error}");
-    assert!(error.contains("persistence"), "{error}");
+    });
+    std::fs::write(&root, &updated).unwrap();
+    errors
+        .recv_timeout(Duration::from_secs(15))
+        .expect("watcher did not report failed save");
+    assert!(process.0.try_wait().unwrap().is_none());
+    assert!(serving(address, "checkpoint-cli"));
     assert_eq!(std::fs::read(&backup).unwrap(), saved);
-    let released = std::net::TcpListener::bind(address).unwrap();
-    drop(released);
     std::fs::remove_dir(&path).unwrap();
     std::fs::rename(&backup, &path).unwrap();
+    // Retry exactly the failed snapshot, without a new revision.
+    std::fs::write(&root, &updated).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !serving(address, "checkpoint-new") {
+        assert!(process.0.try_wait().unwrap().is_none());
+        assert!(
+            Instant::now() < deadline,
+            "recovered storage never received a retry"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let confirmed = std::fs::read(&path).unwrap();
+    assert_ne!(confirmed, saved);
+    drop(process);
     std::fs::write(&root, "site {").unwrap();
-    // Reopen only after explicit fixture repair: old confirmed state survives,
-    // and graceful error termination released the exclusive writer lock.
     let restored = directory.run("fixture");
     assert!(
         restored.status.success(),
         "{}",
         String::from_utf8_lossy(&restored.stderr)
     );
-    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(std::fs::read(&path).unwrap(), confirmed);
 }
 
 struct Directory(PathBuf);

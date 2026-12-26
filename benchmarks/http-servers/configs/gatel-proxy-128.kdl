@@ -1,0 +1,15 @@
+// Opt-in concurrency control. Keep the normal proxy scenario unchanged.
+global {
+    http ":8080"
+}
+
+upstream "backend" {
+    endpoint "backend:8080"
+    pool max-per-endpoint=128 max-idle-per-endpoint=128
+}
+
+site "*" {
+    route "/*" {
+        proxy upstream="backend"
+    }
+}

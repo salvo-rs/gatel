@@ -37,6 +37,7 @@ pub struct Certificate {
     pub certified: Arc<CertifiedKey>,
     /// Where it came from, for events and `explain`. Never the key itself.
     pub source: String,
+    pub(crate) renew_at: Option<std::time::SystemTime>,
 }
 
 impl Certificate {
@@ -48,7 +49,7 @@ impl Certificate {
         // The chain is public — it is sent to every client that connects — so
         // it is read without a permission check. The key is not, and is.
         let chain_bytes = read_bounded(chain, Secrecy::Public)?;
-        let key_bytes = read_bounded(key, Secrecy::Private)?;
+        let key_bytes = zeroize::Zeroizing::new(read_bounded(key, Secrecy::Private)?);
         Self::from_pem(&chain_bytes, &key_bytes, &describe(chain))
     }
 
@@ -60,6 +61,7 @@ impl Certificate {
             error => format!("cannot read the private key: {error}"),
         })?;
 
+        let private_key = zeroize::Zeroizing::new(private_key);
         // Building the signing key is also what proves the key belongs to the
         // certificate, and it happens here — during prepare — rather than on
         // the first handshake.
@@ -73,6 +75,7 @@ impl Certificate {
         Ok(Self {
             certified: Arc::new(certified),
             source: source.to_string(),
+            renew_at: None,
         })
     }
 }

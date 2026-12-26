@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+gatel-plugin-runtime.workspace = true
 gatel-model.workspace = true
 gatel-observe.workspace = true
 gatel-plan.workspace = true
@@ -24,10 +25,11 @@ hyper-util = { workspace = true, features = ["server-graceful"] }
 pin-project-lite.workspace = true
 salvo_core.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+stats_alloc = "0.1.10"
 gatel-decode = { version = "0.2.0", path = "../../plugins/decode" }
 async-compression.workspace = true
 gatel-cgi-http.workspace = true
@@ -36,10 +38,10 @@ gatel-scgi = { version = "0.2.0", path = "../../plugins/scgi" }
 gatel-fastcgi = { version = "0.2.0", path = "../../plugins/fastcgi" }
 bcrypt.workspace = true
 # `start_paused` lets the watchdog tests run in milliseconds rather than minutes.
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 # `x509-parser` only for the test authority, which has to read a real CSR.
 rcgen = { workspace = true, features = ["x509-parser"] }
-gatel-bundle-std.workspace = true
+gatel-bundle-std = { workspace = true, features = ["default"] }
 gatel-kdl.workspace = true
 # A backend that only speaks TLS, for the upstream-TLS tests.
 rustls.workspace = true

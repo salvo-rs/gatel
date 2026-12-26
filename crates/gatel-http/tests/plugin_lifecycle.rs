@@ -4,10 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gatel_model::{Diagnostics, Hasher, Node, ResourceId, ResourceKind};
-use gatel_plan::{
-    BackgroundTask, BuildContext, Bundle, Directive, DirectiveConfig, DirectiveMeta, Outcome, Phase,
-    Registry, Scopes,
-};
+use gatel_plan::{DirectiveMeta, Outcome, Phase, Registry, Scopes};
+use gatel_plugin_runtime::{BackgroundTask, BuildContext, Bundle, Directive, DirectiveConfig};
 use salvo_core::http::{Request, Response};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 

@@ -15,15 +15,8 @@
 //! gets a capability instead, and the capability is satisfied by the same
 //! pool, the same health and the same policy as a proxied request.
 //!
-//! # Why this shape
-//!
-//! [`Ask`] and [`Answer`] describe a *question*, not a transport. A question
-//! carries no body at all, and an answer carries at most [`Answer::LIMIT`] of
-//! one, read to the end before the call returns. Nothing streams and no
-//! connection stays open past the answer, so this cannot become a second way
-//! to proxy — while a refusal that an identity service wrote a page for still
-//! arrives intact, which is the whole reason the answer has a body and the
-//! question does not.
+//! Requests and responses are bounded and buffered. A directive may narrow
+//! the overall deadline. No connection stays open past the answer.
 //!
 //! An implementation of [`Upstreams`] lives in `gatel-state`, next to the pool
 //! it uses. This crate only says what the question is.
@@ -41,6 +34,10 @@ pub use salvo_core::http::{HeaderMap, Method, StatusCode};
 #[derive(Debug, Clone)]
 pub struct Ask {
     pub method: Method,
+    /// Buffered payload, limited to Ask::LIMIT bytes.
+    pub body: Vec<u8>,
+    /// Narrow the upstream overall timeout, including queueing and retries.
+    pub timeout: Option<std::time::Duration>,
     /// The path and query to request, as the directive decided it — usually a
     /// fixed verification endpoint rather than the caller's own path.
     pub path: String,
@@ -52,13 +49,27 @@ pub struct Ask {
     pub headers: HeaderMap,
 }
 
+impl Ask {
+    pub const LIMIT: usize = 64 * 1024;
+
+    pub fn budget(&self, overall: std::time::Duration) -> Result<std::time::Duration, String> {
+        if self.body.len() > Self::LIMIT {
+            return Err(format!("subrequest body exceeds {} bytes", Self::LIMIT));
+        }
+        let budget = self.timeout.unwrap_or(overall).min(overall);
+        if budget.is_zero() {
+            return Err("subrequest deadline expired".into());
+        }
+        Ok(budget)
+    }
+}
+
 /// What the upstream said.
 #[derive(Debug, Clone)]
 pub struct Answer {
     pub status: StatusCode,
     pub headers: HeaderMap,
-    /// The whole body, already read, truncated to nothing if it was larger
-    /// than [`Answer::LIMIT`].
+    /// The whole body. The call fails if it exceeds [`Answer::LIMIT`].
     ///
     /// It exists so a refusal an identity service wrote — a sign-in page, a
     /// problem document — can be shown to the client who was refused. It is
@@ -208,6 +219,8 @@ mod tests {
         let admin = ResourceId::new(ResourceKind::Upstream, "admin");
         let scoped = ScopedUpstreams::restrict(runtime.clone(), vec![auth.clone()]);
         let ask = || Ask {
+            body: Vec::new(),
+            timeout: None,
             method: Method::GET,
             path: "/".into(),
             headers: HeaderMap::new(),
@@ -222,6 +235,28 @@ mod tests {
         let widened = ScopedUpstreams::restrict(scoped, vec![admin.clone()]);
         assert!(widened.ask(&admin, ask()).await.is_err());
         assert_eq!(*runtime.0.lock().unwrap(), vec![auth]);
+    }
+
+    #[test]
+    fn subrequest_bounds_are_checked_before_dialing() {
+        use std::time::Duration;
+        let mut ask = Ask {
+            method: Method::POST,
+            path: "/".into(),
+            headers: HeaderMap::new(),
+            body: vec![1; Ask::LIMIT],
+            timeout: Some(Duration::from_secs(2)),
+        };
+        assert_eq!(
+            ask.budget(Duration::from_secs(1)).unwrap(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            ask.budget(Duration::from_secs(4)).unwrap(),
+            Duration::from_secs(2)
+        );
+        ask.body.push(0);
+        assert!(ask.budget(Duration::from_secs(4)).is_err());
     }
 
     #[test]
@@ -247,6 +282,8 @@ mod tests {
             .ask(
                 &id,
                 Ask {
+                    body: Vec::new(),
+                    timeout: None,
                     method: Method::GET,
                     path: "/verify".into(),
                     headers: HeaderMap::new(),

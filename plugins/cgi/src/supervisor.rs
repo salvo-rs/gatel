@@ -65,7 +65,6 @@ impl<J> Clone for Client<J> {
 }
 pub struct Supervisor<J> {
     receiver: mpsc::Receiver<Request<J>>,
-    capacity: Arc<Semaphore>,
     closed: Arc<AtomicBool>,
 }
 
@@ -80,7 +79,7 @@ pub fn channel<J: Job>(capacity: usize) -> Result<(Client<J>, Supervisor<J>), &'
 
 /// Share process permits between compatible generations, but not their queues
 /// or retirement flags. The caller owns pool sizing and compatibility policy.
-/// Cleanup failure poisons the shared pool; ordinary retirement does not.
+/// Unverified cleanup quarantines only the affected process permit.
 pub fn channel_with_capacity<J: Job>(
     queue: usize,
     capacity: Arc<Semaphore>,
@@ -93,14 +92,10 @@ pub fn channel_with_capacity<J: Job>(
     Ok((
         Client {
             sender,
-            capacity: capacity.clone(),
+            capacity,
             closed: closed.clone(),
         },
-        Supervisor {
-            receiver,
-            capacity,
-            closed,
-        },
+        Supervisor { receiver, closed },
     ))
 }
 impl<J: Job> Client<J> {
@@ -145,7 +140,7 @@ impl<J: Job> Supervisor<J> {
                 }
                 request = self.receiver.recv() => match request {
                     Some(request) if !request.reply.is_closed() => {
-                        jobs.push(owned(request, cancelled.clone(), self.capacity.clone()));
+                        jobs.push(owned(request, cancelled.clone()));
                     }
                     Some(_) => (), // Cancelled while queued: it has never started.
                     None => break,
@@ -175,29 +170,23 @@ impl<J> Drop for Supervisor<J> {
     }
 }
 
-async fn owned<J: Job>(request: Request<J>, mut shutdown: Shutdown, capacity: Arc<Semaphore>) -> bool {
+async fn owned<J: Job>(request: Request<J>, mut shutdown: Shutdown) -> bool {
     let Request {
         mut job,
         mut reply,
         permit,
     } = request;
-    struct ReapGuard {
-        capacity: Arc<Semaphore>,
-        verified: bool,
-    }
+    // An aborted owner cannot prove that this process tree is gone.
+    // Keep its slot charged across generations without closing unrelated slots.
+    struct ReapGuard(Option<OwnedSemaphorePermit>);
     impl Drop for ReapGuard {
         fn drop(&mut self) {
-            // A forced owner abort cannot prove cleanup. Poison before the
-            // owned permit drops, including across compatible generations.
-            if !self.verified {
-                self.capacity.close();
+            if let Some(permit) = self.0.take() {
+                permit.forget();
             }
         }
     }
-    let mut guard = ReapGuard {
-        capacity: capacity.clone(),
-        verified: false,
-    };
+    let mut guard = ReapGuard(Some(permit));
     let result = tokio::select! {
         biased;
         () = shutdown.requested() => Err(Error::Cancelled),
@@ -215,14 +204,11 @@ async fn owned<J: Job>(request: Request<J>, mut shutdown: Shutdown, capacity: Ar
             .await,
         Ok(Ok(()))
     );
-    guard.verified = clean;
-    if !clean {
-        // Never admit replacement work after an unverified reap, even in the
-        // scheduling window before the supervisor observes this completion.
-        capacity.close();
-    }
     drop(job);
-    drop(permit);
+    if clean {
+        drop(guard.0.take());
+    }
+    drop(guard);
     let _ = reply.send(if clean { result } else { Err(Error::Cleanup) });
     clean
 }

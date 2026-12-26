@@ -1,0 +1,41 @@
+[package]
+name = "gatel-cli"
+description = "Gatel command line and offline operations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gatel-engine.workspace = true
+gatel-control.workspace = true
+gatel-wal = { workspace = true, optional = true }
+async-compression.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+clap_mangen.workspace = true
+gatel-kdl.workspace = true
+gatel-model.workspace = true
+gatel-plan.workspace = true
+gatel-tls.workspace = true
+gatel-plugin-runtime.workspace = true
+gatel-password.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize = "1"
+
+[features]
+default = []
+admin-api = ["gatel-control/admin-api", "gatel-engine/admin-api", "dep:gatel-wal"]
+argon2 = ["gatel-engine/argon2", "gatel-password/argon2"]
+decode = ["gatel-engine/decode"]
+cgi = ["gatel-engine/cgi"]
+scgi = ["gatel-engine/scgi"]
+fastcgi = ["gatel-engine/fastcgi"]
+maintenance = ["gatel-engine/maintenance"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+bcrypt.workspace = true

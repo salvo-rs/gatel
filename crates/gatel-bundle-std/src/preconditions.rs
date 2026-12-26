@@ -1,7 +1,11 @@
 //! Selected-representation preconditions (RFC 9110 section 13.2.2).
 use std::time::SystemTime;
 
-use http::{HeaderMap, HeaderName, Method, StatusCode, header};
+#[cfg(any(feature = "files", test))]
+use http::header;
+use http::{HeaderMap, HeaderName};
+#[cfg(feature = "files")]
+use http::{Method, StatusCode};
 
 pub(crate) fn single_date(headers: &HeaderMap, name: HeaderName) -> Option<SystemTime> {
     let mut values = headers.get_all(name).iter();
@@ -19,10 +23,12 @@ fn tag(bytes: &[u8]) -> Option<(bool, &[u8])> {
         .then_some((weak, opaque))
 }
 
+#[cfg(feature = "files")]
 pub(crate) fn strong_equal(left: &[u8], right: &[u8]) -> bool {
     matches!((tag(left), tag(right)), (Some((false, a)), Some((false, b))) if a == b)
 }
 
+#[cfg(feature = "cache")]
 pub(crate) fn valid_tag(bytes: &[u8]) -> bool {
     tag(bytes).is_some()
 }
@@ -74,6 +80,7 @@ pub(crate) fn tags_match(
 
 /// Origin evaluation after normal resource checks, before ranges. Invalid
 /// entity tags are rejected; invalid or duplicated dates are ignored.
+#[cfg(feature = "files")]
 pub(crate) fn evaluate(method: &Method, request: &HeaderMap, selected: &HeaderMap) -> Option<StatusCode> {
     if matches!(*method, Method::CONNECT | Method::OPTIONS | Method::TRACE) {
         return None;

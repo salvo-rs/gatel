@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gatel_model::{Fingerprint, Hasher, SecretRef, SecretString};
 
+pub use crate::secret_provider::resolve_secret;
 const LIMIT: usize = 4096;
 
 #[derive(Default)]
@@ -30,7 +31,7 @@ impl SecretDependencies {
         if existing.is_none() && entries.len() >= LIMIT {
             return Err("generation secret dependency limit exceeded".into());
         }
-        let secret = gatel_model::resolve_secret(reference, root)?;
+        let secret = resolve_secret(reference, root)?;
         let digest = digest(&secret);
         if let Some(index) = existing {
             if entries[index].1 != digest {
@@ -47,7 +48,7 @@ impl SecretDependencies {
     pub fn changed(&self, root: &Path) -> bool {
         let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         entries.iter().any(|(reference, expected)| {
-            gatel_model::resolve_secret(reference, root)
+            resolve_secret(reference, root)
                 .map(|value| digest(&value) != *expected)
                 .unwrap_or(true)
         })

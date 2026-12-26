@@ -4,7 +4,7 @@
 
 ## CLI 源码映射
 
-旧来源：`main:crates/gatel/src/cli.rs`、`main:crates/gatel/src/main.rs`；新来源：`crates/gatel/src/main.rs`、`src/watch.rs`、`src/trust.rs`、`src/cli_output.rs`。
+旧来源：`main:crates/gatel/src/cli.rs`、`main:crates/gatel/src/main.rs`；新来源：`crates/gatel/src/main.rs`、`crates/gatel-control/src/watch.rs`、`crates/gatel-cli/src/trust.rs`、`crates/gatel-cli/src/cli_output.rs`。
 
 | 旧命令 / 参数 / 默认值 | 当前 v2 | 差异及后续任务 |
 |---|---|---|
