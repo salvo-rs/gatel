@@ -317,7 +317,7 @@ impl Store {
         &self,
         key: &Key,
         headers: &http::HeaderMap,
-        accepts: impl Fn(&Entry) -> bool,
+        accepts: impl FnMut(&Entry) -> bool,
     ) -> Option<Entry> {
         self.lookup(key, |vary| signature(headers, vary), accepts)
     }
@@ -326,7 +326,7 @@ impl Store {
         &self,
         key: &Key,
         signature_for: impl FnOnce(&[String]) -> String,
-        accepts: impl Fn(&Entry) -> bool,
+        mut accepts: impl FnMut(&Entry) -> bool,
     ) -> Option<Entry> {
         let mut contents = self.lock(self.index(key));
         let Contents { held, vary, lru, .. } = &mut *contents;
