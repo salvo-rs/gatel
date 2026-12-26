@@ -143,11 +143,11 @@ The metrics terminal exposes a coherent budget sample and fixed-cardinality admi
 | `headers` | yes | done | unit tests; framing headers are protected |
 | `encode` — gzip, brotli, zstd, deflate, streaming, `Vary`, minimum size | yes | done | `gatel-bundle-std/src/encode.rs`, `tests/directives.rs` |
 | `rewrite` | yes | done | unit tests; runs after the guards |
-| `access-log` — text, JSON, CLF, stderr or a rolled file | yes | done | `gatel-observe/src/access.rs`, `gatel-http/tests/observe.rs` |
+| `access-log` — text, JSON, CLF, stderr or a rolled file | yes | done | `gatel-observe/src/access.rs`, `gatel-http/tests/observe.rs`. The stream tests in `gatel-bundle-std/src/access_log.rs` cover empty bodies, final data or trailers, cancellation and body errors. |
 | `request-id` | yes | done | unit tests |
 | `basic-auth` — bcrypt, hashes by reference only | yes | done | `gatel-http/tests/auth.rs` |
 | `ip-filter` | yes | done | unit tests, `tests/guards.rs` |
-| `rate-limit` — typed state kept across a reload | yes | done | `tests/directives.rs` |
+| `rate-limit` — typed state kept across a reload | yes | done | `tests/directives.rs`, `gatel-bundle-std/src/rate_limit.rs`. Frequent checks preserve partial credit. A 429 rounds the remaining delay up to whole seconds. |
 | `cors` | yes | done | `gatel-bundle-std/src/cors.rs`, `tests/guards.rs` |
 | `timeout` | yes | done | `tests/guards.rs` |
 | `force-https` | yes | done | `tests/guards.rs` |
@@ -156,8 +156,8 @@ The metrics terminal exposes a coherent budget sample and fixed-cardinality admi
 | `error-pages` | yes | done | `tests/guards.rs` |
 | `metrics`, `health` | yes | done | `gatel-http/tests/observe.rs` |
 | `forward-auth` | yes | done | `gatel-bundle-std/src/forward_auth.rs`, `gatel-http/tests/forward_auth.rs`; asks a declared upstream through the same pool the proxy uses, and one of those tests proves it shares the connection |
-| `cache` — in memory, bounded, honouring the response and `Vary` | yes | done | `gatel-bundle-std/src/cache/`, `gatel-http/tests/cache.rs`; expired entries are reclaimed on read or eviction rather than by a sweeper |
-| `cache` — bounded in-progress fills | yes | bounded implementation | `cache_fill_bounds.rs`, `cache_fill_budget.rs`: known oversize skips collection; unknown oversize replays the prefix and remaining stream, retaining errors/trailers. Each store has a separate `max-size` fill payload reservation budget and at most 64 collectors; exhaustion streams without caching. Retained data and unfinished fills can each use `max-size`; transport buffers, allocator overhead and RSS are outside this logical bound. |
+| `cache` — in memory, bounded, honouring the response and `Vary` | yes | done | `gatel-bundle-std/src/cache/`, `gatel-http/tests/cache.rs`. Expired entries are reclaimed on read or eviction. Invalid or duplicate `Expires` fields prevent fallback to `default-ttl`. |
+| `cache` — bounded in-progress fills | yes | bounded implementation | `cache_fill_bounds.rs`, `cache_fill_budget.rs`, `cache/cancellation.rs`. Known oversized responses skip collection. Unknown oversized bodies replay the prefix and remaining stream, including errors and trailers. Each store limits pending fills and stale bodies awaiting validation to a combined `max-size` payload and 64 reservations. When a stale body cannot fit, the gateway fetches a fresh response without adding a validator. Retained entries have their own `max-size` budget. Transport buffers, allocator overhead and RSS are outside these logical bounds. |
 | `cache` — origin revalidation | yes | partial | `gatel-http/tests/cache_revalidate.rs`: unencoded GET with ETag or Last-Modified, 304 reconstruction and invalid-validator rejection; client-conditional requests, HEAD, encoded representations, request coalescing and stale-on-error remain outside this profile |
 | `cache` — ambiguous cached ETag handling | yes | bounded implementation | Fresh entries with duplicate or malformed ETag forward client If-None-Match to the origin instead of deciding 304/body locally; real HTTP coverage in `cache_revalidate.rs`. Unconditional cache hits remain allowed; this is not wholesale validation of every origin header. |
 | `cache` — retirement after an unstoreable new 200 | yes | bounded implementation | `cache_replacement.rs`: private/no-store, missing freshness, invalid Age, oversized and truncated Content-Length/chunked bodies retire the observed copy. Per-copy identity preserves concurrent replacements and other Vary copies; removal advances the bounded global invalidation revision. Non-200 responses and bypassed requests are outside this rule; client-cancellation injection remains pending. |

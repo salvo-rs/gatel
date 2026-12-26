@@ -627,6 +627,27 @@ site "*" {{ route "/*" {{ cache default-ttl="5m"
 }
 
 #[tokio::test]
+async fn an_invalid_expires_header_disables_the_default_ttl() {
+    let gateway = Gateway::new("cache-invalid-expires");
+    let port = gateway.reserve_http_port();
+    let (backend, reached) = counting_backend("Expires: 0\r\n").await;
+    gateway
+        .apply(&format!(
+            r#"
+global {{ http "127.0.0.1:{port}" }}
+site "*" {{ route "/*" {{ cache default-ttl="5m"
+        proxy "{backend}" }} }}
+"#
+        ))
+        .await;
+    for _ in 0..2 {
+        let response = get(gateway.address(), "/page").await;
+        assert!(response.contains("detail=no-freshness"), "{response}");
+    }
+    assert_eq!(reached.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn a_cached_copy_is_never_a_way_past_a_guard() {
     // The reason `cache` is a request-phase directive. If a hit were served
     // before the guards, storing one response would open the route to

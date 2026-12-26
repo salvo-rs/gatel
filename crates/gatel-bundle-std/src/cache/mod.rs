@@ -35,7 +35,8 @@
 //! caches, and a restart starts empty. Two routes that each write `cache` get
 //! a store each. Each store has a retained-data budget of `max-size` and a
 //! separate unfinished-fill budget of `max-size` logical payload bytes, with
-//! at most 64 fills. Unknown-length fills reserve `max-entry` before reading;
+//! at most 64 fills, including stale bodies pending origin validation.
+//! Unknown-length fills reserve `max-entry` before reading;
 //! when no reservation fits the response streams uncached. These bounds do
 //! not include transport buffers or allocator overhead.
 
@@ -267,8 +268,8 @@ impl Handler for CacheHandler {
         let stale = if !only_if_cached && revalidate::eligible(request) {
             self.store
                 .take_stale(&key, request.headers())
-                .and_then(|(revision, entry)| {
-                    revalidate::validator(&entry).map(|validator| (revision, entry, validator))
+                .and_then(|(revision, entry, fill)| {
+                    revalidate::validator(&entry).map(|validator| (revision, (entry, validator, fill)))
                 })
         } else {
             None
@@ -297,10 +298,10 @@ impl Handler for CacheHandler {
             return;
         }
         let (revision, stale) = match stale {
-            Some((revision, entry, validator)) => (revision, Some((entry, validator))),
+            Some((revision, candidate)) => (revision, Some(candidate)),
             None => (self.store.revision(&key), None),
         };
-        if let Some((_, validator)) = &stale {
+        if let Some((_, validator, _)) = &stale {
             request
                 .headers_mut()
                 .insert(validator.header(), validator.value());
@@ -314,12 +315,12 @@ impl Handler for CacheHandler {
         // preserve concurrent replacements; successful put replaces identity.
         let _retirement = (response.status_code.unwrap_or(StatusCode::OK) == StatusCode::OK)
             .then(|| self.store.retire_on_drop(observed));
-        let revalidated = stale.is_some() && response.status_code == Some(StatusCode::NOT_MODIFIED);
-        if let Some((entry, validator)) = &stale {
+        let validating = stale.is_some();
+        let revalidated = validating && response.status_code == Some(StatusCode::NOT_MODIFIED);
+        let mut validation_fill = None;
+        if let Some((entry, validator, fill)) = stale {
             request.headers_mut().remove(validator.header());
-            if response.status_code == Some(StatusCode::NOT_MODIFIED)
-                && revalidate::merge(entry, validator, response).is_err()
-            {
+            if revalidated && revalidate::merge(&entry, &validator, response).is_err() {
                 crate::generated(depot);
                 response.status_code(StatusCode::BAD_GATEWAY);
                 response.headers_mut().clear();
@@ -327,6 +328,11 @@ impl Handler for CacheHandler {
                 let _ = response.write_body("502 invalid cache validation response\n");
                 status_header(response, "fwd=miss; detail=invalid-validation");
                 return;
+            }
+            // A 304 reuses exactly the old bytes. For a replacement, release
+            // the stale payload and its charge before reserving the new body.
+            if revalidated {
+                validation_fill = Some(fill);
             }
         }
         let Some(initial_age) = age::initial(
@@ -367,7 +373,7 @@ impl Handler for CacheHandler {
             .min(self.max_entry);
         // Reserve before touching the stream. Budget exhaustion falls through
         // to ordinary streaming rather than parking or creating a fill task.
-        let Some(fill) = self.store.fills.reserve(reserve) else {
+        let Some(fill) = validation_fill.or_else(|| self.store.fills.reserve(reserve)) else {
             status_header(response, "fwd=miss; detail=fill-budget");
             return;
         };
@@ -407,7 +413,7 @@ impl Handler for CacheHandler {
                 ttl,
                 age_on_arrival: initial_age,
             },
-            stale.is_some(),
+            validating,
         );
 
         status_header(

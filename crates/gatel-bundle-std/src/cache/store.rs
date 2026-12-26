@@ -274,8 +274,13 @@ impl Store {
         }
     }
 
-    /// Remove a stale copy and pin its URI identity under the same lock.
-    pub(super) fn take_stale(&self, key: &Key, headers: &http::HeaderMap) -> Option<(Revision<'_>, Entry)> {
+    /// Transfer the payload to the fill budget before releasing retained
+    /// capacity. Without space for validation, discard the stale copy.
+    pub(super) fn take_stale(
+        &self,
+        key: &Key,
+        headers: &http::HeaderMap,
+    ) -> Option<(Revision<'_>, Entry, super::fill::Reservation)> {
         let mut contents = self.lock(self.index(key));
         let signature = signature(headers, contents.vary.get(key)?);
         let copies = contents.held.get_mut(key)?;
@@ -283,13 +288,15 @@ impl Store {
             .iter()
             .position(|copy| copy.signature == signature && !copy.entry.is_fresh())?;
         let held = copies.remove(index);
+        let fill = self.fills.reserve(held.entry.body.len() as u64);
         self.bytes.fetch_sub(held.weight, Ordering::Relaxed);
         if copies.is_empty() {
             contents.held.remove(key);
             contents.vary.remove(key);
         }
         contents.lru.remove(&held.used);
-        Some((contents.track(self, key), held.entry))
+        let fill = fill?;
+        Some((contents.track(self, key), held.entry, fill))
     }
 
     #[cfg(test)]
@@ -696,7 +703,7 @@ mod tests {
             Vec::new(),
             entry("stale", Duration::ZERO),
         );
-        let (revision, _) = store.take_stale(&key("/a"), &http::HeaderMap::new()).unwrap();
+        let (revision, _, _fill) = store.take_stale(&key("/a"), &http::HeaderMap::new()).unwrap();
         assert_eq!(store.held_bytes(), 0);
         store.put(key("/a"), String::new(), Vec::new(), entry("new", MINUTE));
         assert!(!store.put_guarded(

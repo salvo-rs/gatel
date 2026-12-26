@@ -257,6 +257,10 @@ impl Handler for AccessLogHandler {
                 );
                 *response.body_mut() = ResBody::Chunks(chunks);
             }
+            other if http_body::Body::is_end_stream(&other) => {
+                pending.emit(Outcome::Completed, 0);
+                *response.body_mut() = other;
+            }
             other => {
                 *response.body_mut() = ResBody::Boxed(Box::pin(ObservedBody {
                     inner: other,
@@ -332,6 +336,13 @@ impl http_body::Body for ObservedBody {
                 if let Some(data) = frame.data_ref() {
                     *this.sent += data.len() as u64;
                 }
+                // A consumer can stop after the final data or trailers frame
+                // without polling once more for None.
+                if this.inner.is_end_stream()
+                    && let Some(pending) = this.pending.take()
+                {
+                    pending.emit(Outcome::Completed, *this.sent);
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(error))) => {
@@ -364,6 +375,86 @@ mod tests {
     use gatel_model::{Origin, Value};
 
     use super::*;
+
+    struct Frames(std::collections::VecDeque<Result<http_body::Frame<Bytes>, salvo_core::BoxedError>>);
+
+    impl http_body::Body for Frames {
+        type Data = Bytes;
+        type Error = salvo_core::BoxedError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            Poll::Ready(self.0.pop_front())
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_outcomes_are_logged_once_even_without_a_final_poll() {
+        use http_body::Frame;
+        use http_body_util::BodyExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "gatel-log-end-{}-{}.log",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sinks = gatel_observe::Sinks::new();
+        let handler = AccessLogHandler {
+            format: Format::Text,
+            query: false,
+            sink: sinks.file(&path, Rotate::NEVER).unwrap(),
+        };
+        let data = || Ok(Frame::data(Bytes::from_static(b"hello")));
+        for (frames, polls) in [
+            (vec![], 0),
+            (vec![data()], 1),
+            (vec![data()], 2),
+            (vec![data(), Ok(Frame::trailers(http::HeaderMap::new()))], 2),
+            (vec![data(), data()], 1),
+            (vec![data(), Err(std::io::Error::other("failed").into())], 2),
+        ] {
+            let mut response = Response::new();
+            *response.body_mut() = ResBody::Boxed(Box::pin(Frames(frames.into())));
+            handler
+                .handle(
+                    &mut Request::default(),
+                    &mut Depot::new(),
+                    &mut response,
+                    &mut FlowCtrl::new(vec![]),
+                )
+                .await;
+            for _ in 0..polls {
+                let _ = response.body_mut().frame().await;
+            }
+        }
+        sinks.shutdown().await;
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let outcomes: Vec<_> = log
+            .lines()
+            .map(|line| line.rsplit_once("ms ").unwrap().1)
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                "0B completed",
+                "5B completed",
+                "5B completed",
+                "5B completed",
+                "5B cancelled",
+                "5B body_error",
+            ]
+        );
+    }
 
     fn origin() -> Origin {
         Origin::synthetic("test")
