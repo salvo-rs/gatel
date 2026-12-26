@@ -65,7 +65,7 @@ gatel-bundle-std = { version = "0.3.0", path = "crates/gatel-bundle-std", defaul
 async-trait = "0.1"
 async-compression = { version = "0.4.51", features = ["tokio", "gzip", "brotli", "zstd", "zlib"] }
 bcrypt = { version = "0.17", default-features = false, features = ["std"] }
-certon = { version = "0.3.0", default-features = false, features = ["ring"] }
+certon = { version = "0.7.0", default-features = false, features = ["ring"] }
 blake3 = "1.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
