@@ -1,16 +1,16 @@
 //! Request-scoped offers shared by the encoder and local file producer.
 //! File metadata allows negotiation before preconditions or body delivery.
+#[cfg(feature = "compress")]
+pub(crate) use offers::*;
 use salvo_core::Depot;
 use salvo_core::http::{Response, StatusCode};
 
 #[cfg(feature = "compress")]
-pub(crate) use offers::*;
-
-#[cfg(feature = "compress")]
 mod offers {
+    use salvo_core::http::Request;
+
     use super::Depot;
     use crate::encode::Encoding;
-    use salvo_core::http::Request;
 
     const OFFERS: &str = "gatel.file.encoding-offers";
     const SELECTED: &str = "gatel.file.encoding-selected";

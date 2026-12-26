@@ -207,29 +207,29 @@ impl Directive for RateLimit {
 #[derive(Debug)]
 struct Bucket {
     key: Arc<str>,
-    /// Available allowance in millionths of a token.
-    tokens: u64,
+    /// One token costs window.as_nanos() credits, and each nanosecond adds
+    /// max credits. Compatible generations always share the same window.
+    credit: u128,
     last: Instant,
 }
 
-const SCALE: u64 = 1_000_000;
+fn refill_delay(missing: u128, max: u32) -> Duration {
+    let nanos = missing.div_ceil(u128::from(max));
+    Duration::new((nanos / 1_000_000_000) as u64, (nanos % 1_000_000_000) as u32)
+}
 
 impl Bucket {
     /// The first instant at which forgetting this bucket cannot change its allowance.
-    fn full_at(&self, capacity: u64, window: Duration) -> Option<Instant> {
-        let missing = u128::from(capacity.saturating_sub(self.tokens));
-        let capacity = u128::from(capacity);
-        let window = window.as_nanos();
-        // Divide before multiplying so even Duration::MAX fits.
-        let nanos = (window / capacity) * missing + ((window % capacity) * missing).div_ceil(capacity);
-        let delay = Duration::new((nanos / 1_000_000_000) as u64, (nanos % 1_000_000_000) as u32);
-        self.last.checked_add(delay)
+    fn full_at(&self, capacity: u32, window: Duration) -> Option<Instant> {
+        let full = window.as_nanos() * u128::from(capacity);
+        self.last
+            .checked_add(refill_delay(full.saturating_sub(self.credit), capacity))
     }
 }
 
 #[derive(Debug)]
 struct PreviousPolicy {
-    capacity: u64,
+    capacity: u32,
     window: Duration,
     deadlines: BTreeSet<(Instant, usize)>,
 }
@@ -240,12 +240,12 @@ struct Table {
     buckets: Vec<Bucket>,
     by_use: BTreeSet<(Instant, usize)>,
     by_refill: BTreeSet<(Instant, usize)>,
-    refill_policy: Option<(u64, Duration)>,
+    refill_policy: Option<(u32, Duration)>,
     previous: Option<PreviousPolicy>,
 }
 
 impl Table {
-    fn index(&mut self, slot: usize, capacity: u64, window: Duration) {
+    fn index(&mut self, slot: usize, capacity: u32, window: Duration) {
         let bucket = &mut self.buckets[slot];
         self.by_use.insert((bucket.last, slot));
         if let Some(other) = &mut self.previous
@@ -305,11 +305,11 @@ impl Buckets {
         window: Duration,
         now: Instant,
     ) -> Result<u32, Duration> {
-        let capacity = max as u64 * SCALE;
-        let per_nano = capacity as f64 / window.as_nanos().max(1) as f64;
+        let cost = window.as_nanos();
+        let full = cost * u128::from(max);
         // Overlapping generations can use different allowances for the same table. Only
         // rebuild the refill ordering when an eviction actually needs the new policy.
-        let policy = (capacity, window);
+        let policy = (max, window);
         let mut indexed = *table.refill_policy.get_or_insert(policy);
         let existing = table.clients.get(key).copied();
         if indexed != policy && table.buckets.len() == self.max_keys && existing.is_none() {
@@ -321,7 +321,7 @@ impl Buckets {
                     .buckets
                     .iter()
                     .enumerate()
-                    .filter_map(|(slot, bucket)| bucket.full_at(capacity, window).map(|at| (at, slot)))
+                    .filter_map(|(slot, bucket)| bucket.full_at(max, window).map(|at| (at, slot)))
                     .collect(),
             };
             table.previous = Some(PreviousPolicy {
@@ -339,7 +339,7 @@ impl Buckets {
             let key: Arc<str> = Arc::from(key);
             let bucket = Bucket {
                 key: key.clone(),
-                tokens: capacity,
+                credit: full,
                 last: now,
             };
             let slot = if table.buckets.len() == self.max_keys {
@@ -360,16 +360,17 @@ impl Buckets {
             slot
         };
         let bucket = &mut table.buckets[slot];
-        let elapsed = now.duration_since(bucket.last).as_nanos() as f64;
-        bucket.tokens = (bucket.tokens as f64 + elapsed * per_nano).min(capacity as f64) as u64;
+        // Duration::MAX in nanoseconds is below 2^94. Even two such
+        // intervals multiplied by u32::MAX fit in u128.
+        let elapsed = now.duration_since(bucket.last).as_nanos();
+        bucket.credit = (bucket.credit + elapsed * u128::from(max)).min(full);
         bucket.last = now;
 
-        let result = if bucket.tokens >= SCALE {
-            bucket.tokens -= SCALE;
-            Ok((bucket.tokens / SCALE) as u32)
+        let result = if bucket.credit >= cost {
+            bucket.credit -= cost;
+            Ok((bucket.credit / cost) as u32)
         } else {
-            let missing = (SCALE - bucket.tokens) as f64;
-            Err(Duration::from_nanos((missing / per_nano).ceil() as u64))
+            Err(refill_delay(cost - bucket.credit, max))
         };
         table.index(slot, indexed.0, indexed.1);
         result
@@ -421,10 +422,9 @@ impl Handler for RateLimitHandler {
                 add_header(response, "x-ratelimit-remaining", &remaining.to_string());
             }
             Err(wait) => {
-                let seconds = wait.as_secs().max(1);
                 crate::generated(depot);
                 response.status_code(StatusCode::TOO_MANY_REQUESTS);
-                add_header(response, "retry-after", &seconds.to_string());
+                add_retry_after(response, wait);
                 add_header(response, "x-ratelimit-limit", &self.max.to_string());
                 add_header(response, "x-ratelimit-remaining", "0");
                 let _ = response.write_body("429 too many requests\n");
@@ -432,6 +432,14 @@ impl Handler for RateLimitHandler {
             }
         }
     }
+}
+
+fn add_retry_after(response: &mut Response, wait: Duration) {
+    let seconds = wait
+        .as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() != 0))
+        .max(1);
+    add_header(response, "retry-after", &seconds.to_string());
 }
 
 fn add_header(response: &mut Response, name: &'static str, value: &str) {
@@ -667,12 +675,78 @@ mod tests {
                         .filter_map(|(slot, b)| b.full_at(capacity, window).map(|t| (t, slot)))
                         .collect::<BTreeSet<_>>()
                 };
-                assert_eq!(table.by_refill, expected(u64::from(max) * SCALE));
+                assert_eq!(table.by_refill, expected(max));
                 let other = table.previous.as_ref().unwrap();
                 assert_eq!(other.deadlines, expected(other.capacity));
                 assert_eq!(table.clients.len(), 16);
             }
         }
+    }
+
+    #[test]
+    fn frequent_rejections_do_not_postpone_a_refill() {
+        let buckets = Buckets::new(2);
+        let mut table = Table::default();
+        let start = Instant::now();
+        let window = Duration::from_secs(86_400);
+        for key in ["busy", "quiet"] {
+            assert_eq!(buckets.take_at(&mut table, key, 1, window, start), Ok(0));
+        }
+        for n in 1..=1_000 {
+            let elapsed = Duration::from_millis(n * 50);
+            assert_eq!(
+                buckets.take_at(&mut table, "busy", 1, window, start + elapsed),
+                Err(window - elapsed)
+            );
+        }
+        assert_eq!(
+            buckets.take_at(&mut table, "quiet", 1, window, start + Duration::from_secs(50)),
+            Err(Duration::from_secs(86_350))
+        );
+        for key in ["busy", "quiet"] {
+            assert_eq!(buckets.take_at(&mut table, key, 1, window, start + window), Ok(0));
+        }
+    }
+
+    #[test]
+    fn refill_arithmetic_handles_long_windows_and_fractional_nanoseconds() {
+        let buckets = Buckets::new(2);
+        let mut table = Table::default();
+        let start = Instant::now();
+        let window = Duration::from_nanos(10);
+        for _ in 0..3 {
+            buckets.take_at(&mut table, "a", 3, window, start).unwrap();
+        }
+        assert_eq!(
+            buckets.take_at(&mut table, "a", 3, window, start),
+            Err(Duration::from_nanos(4))
+        );
+        assert_eq!(buckets.take_at(&mut table, "a", 3, window, start + window), Ok(2));
+        let full = Duration::MAX.as_nanos() * u128::from(u32::MAX);
+        assert_eq!(refill_delay(full, u32::MAX), Duration::MAX);
+        assert_eq!(
+            buckets.take_at(&mut table, "b", u32::MAX, Duration::MAX, start),
+            Ok(u32::MAX - 1)
+        );
+    }
+
+    #[test]
+    fn retry_after_rounds_up_without_overflow() {
+        let mut response = Response::new();
+        for (ms, seconds) in [
+            (0, 1),
+            (100, 1),
+            (1000, 1),
+            (1001, 2),
+            (1500, 2),
+            (2000, 2),
+            (2999, 3),
+        ] {
+            add_retry_after(&mut response, Duration::from_millis(ms));
+            assert_eq!(response.headers()["retry-after"], seconds.to_string());
+        }
+        add_retry_after(&mut response, Duration::MAX);
+        assert_eq!(response.headers()["retry-after"], u64::MAX.to_string());
     }
 
     #[test]

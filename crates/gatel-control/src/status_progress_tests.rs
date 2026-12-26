@@ -1,10 +1,11 @@
-use http_body_util::{BodyExt, Empty};
+use std::sync::Arc;
 
-use crate::admin::AdminApi;
 use gatel_engine::App;
 use gatel_model::{Snapshot, SourceId, SourceSnapshot};
 use gatel_plan::Outcome;
-use std::sync::Arc;
+use http_body_util::{BodyExt, Empty};
+
+use crate::admin::AdminApi;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 

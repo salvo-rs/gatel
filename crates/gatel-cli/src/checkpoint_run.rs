@@ -3,10 +3,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use gatel_engine::CheckpointSession;
 use gatel_plan::Outcome;
 
 use crate::{App, CONFIG_REJECTED, RUNTIME_FAILURE, admin, watch};
-use gatel_engine::CheckpointSession;
 
 #[derive(clap::Args, Default)]
 #[group(id = "CheckpointRunOptions")]

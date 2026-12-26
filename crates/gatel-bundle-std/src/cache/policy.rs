@@ -163,12 +163,12 @@ pub fn freshness(
             Ok(Duration::from_secs(seconds))
         };
     }
-    if let Some(lifetime) = expires_in(response) {
-        return if lifetime.is_zero() {
-            Err(Refusal::NoFreshness)
-        } else {
-            Ok(lifetime)
-        };
+    // An invalid Expires value means the response is already stale. Only
+    // an absent field allows a fallback lifetime (RFC 9111 section 5.3).
+    if response.headers().contains_key(http::header::EXPIRES) {
+        return expires_in(response)
+            .filter(|lifetime| !lifetime.is_zero())
+            .ok_or(Refusal::NoFreshness);
     }
 
     default_ttl.ok_or(Refusal::NoFreshness)
@@ -181,7 +181,11 @@ pub fn freshness(
 /// lifetime by a minute.
 fn expires_in(response: &Response) -> Option<Duration> {
     let headers = response.headers();
-    let expires = http_date(header(headers, http::header::EXPIRES)?)?;
+    let mut values = headers.get_all(http::header::EXPIRES).iter();
+    let expires = http_date(values.next()?.to_str().ok()?)?;
+    if values.next().is_some() {
+        return None;
+    }
     let date = header(headers, http::header::DATE)
         .and_then(http_date)
         .unwrap_or_else(now_seconds);
@@ -392,6 +396,25 @@ mod tests {
             Err(Refusal::NoFreshness),
             "a response saying it is already stale must not be revived by a default"
         );
+    }
+
+    #[test]
+    fn default_ttl_does_not_revive_invalid_or_ambiguous_expires() {
+        let default = Some(Duration::from_secs(60));
+        for expires in ["0", "invalid", ""] {
+            let res = response(200, &[("expires", expires)]);
+            assert_eq!(freshness(&plain(), &res, default), Err(Refusal::NoFreshness));
+        }
+        let mut res = response(200, &[("date", "Sun, 06 Nov 1994 08:49:37 GMT")]);
+        assert_eq!(freshness(&plain(), &res, default), Ok(Duration::from_secs(60)));
+        let future = http::HeaderValue::from_static("Sun, 06 Nov 1994 09:49:37 GMT");
+        res.headers_mut().append("expires", future.clone());
+        assert_eq!(freshness(&plain(), &res, default), Ok(Duration::from_secs(3600)));
+        res.headers_mut().append("expires", future);
+        assert_eq!(freshness(&plain(), &res, default), Err(Refusal::NoFreshness));
+        res.headers_mut()
+            .insert("cache-control", "max-age=10".parse().unwrap());
+        assert_eq!(freshness(&plain(), &res, default), Ok(Duration::from_secs(10)));
     }
 
     #[test]
