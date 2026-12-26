@@ -1,8 +1,7 @@
 //! Building the request that goes out, and writing the answer that comes back.
 //!
-//! Both directions rebuild the header map rather than editing it, so a
-//! hop-by-hop header cannot survive by being spelled unusually, and neither
-//! direction trusts anything the previous hop wrote about who the client is.
+//! Filter hop-by-hop fields in both directions. Rebuild client forwarding
+//! headers from trusted connection information.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -279,24 +278,7 @@ impl ProxyTerminal {
 
         let (parts, body) = upstream.into_parts();
         response.status_code(parts.status);
-        let connection_tokens: Vec<String> = parts
-            .headers
-            .get_all(http::header::CONNECTION)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(',').map(str::trim))
-        // Already stripped unconditionally. The usual keep-alive header
-        // requires no allocation.
-        .filter(|token| !token.eq_ignore_ascii_case("keep-alive"))
-        .map(str::to_ascii_lowercase)
-            .collect();
-        for (name, value) in &parts.headers {
-            let lower = name.as_str();
-            if HOP_BY_HOP.contains(&lower) || connection_tokens.iter().any(|token| token == lower) {
-                continue;
-            }
-            response.headers_mut().append(name.clone(), value.clone());
-        }
+        forward_response_headers(parts.headers, response.headers_mut());
         if body.is_end_stream() {
             // Trailers-only (gRPC) or empty responses are already complete on
             // the wire: return the lease and in-flight slot immediately without
@@ -318,6 +300,31 @@ impl ProxyTerminal {
             lease,
         };
         response.replace_body(salvo_core::http::ResBody::Boxed(Box::pin(guarded)));
+    }
+}
+
+pub(super) fn forward_response_headers(mut headers: http::HeaderMap, dest: &mut http::HeaderMap) {
+    let connection_tokens: Vec<String> = headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(',').map(str::trim))
+        // Keep-Alive is already covered by HOP_BY_HOP.
+        .filter(|token| !token.eq_ignore_ascii_case("keep-alive"))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    headers.retain(|name, _| {
+        let lower = name.as_str();
+        !HOP_BY_HOP.contains(&lower) && !connection_tokens.iter().any(|token| token == lower)
+    });
+    if dest.is_empty() {
+        // Hyper has already allocated and populated this map.
+        *dest = headers;
+    } else {
+        // Preserve middleware values, including earlier Set-Cookie fields.
+        for (name, value) in &headers {
+            dest.append(name.clone(), value.clone());
+        }
     }
 }
 

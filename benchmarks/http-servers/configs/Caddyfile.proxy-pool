@@ -1,0 +1,13 @@
+{
+    admin off
+    auto_https off
+}
+
+:8080 {
+    reverse_proxy backend:8080 {
+        transport http {
+            keepalive_idle_conns_per_host 128
+            keepalive_idle_conns 256
+        }
+    }
+}

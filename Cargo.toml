@@ -72,7 +72,7 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4.6"
 clap_mangen = "0.3"
 futures-util = "0.3"
-http = "1"
+http = "1.6"
 httpdate = "1.0.3"
 url = "2.5.9"
 http-body = "1"

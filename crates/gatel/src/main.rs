@@ -6,6 +6,12 @@
 
 #![forbid(unsafe_code)]
 
+// Use per-thread allocation on the static Linux binary. Embedders choose
+// their own allocator, so this belongs only to the CLI entry point.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> std::process::ExitCode {
     gatel::cli_main()
 }

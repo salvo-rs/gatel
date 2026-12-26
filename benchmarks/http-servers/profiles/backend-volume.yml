@@ -1,0 +1,15 @@
+# Copy generated fixtures once, before nginx starts. Only the origin changes.
+services:
+  backend:
+    volumes:
+      - ./fixtures/www:/fixtures:ro
+      - type: volume
+        target: /srv/www
+        volume:
+          nocopy: true
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        cp -p /fixtures/payload-* /srv/www/
+        exec /docker-entrypoint.sh nginx -g 'daemon off;'

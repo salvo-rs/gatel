@@ -275,8 +275,10 @@ pub struct Pool {
 impl Default for Pool {
     fn default() -> Self {
         Self {
-            max_per_endpoint: 32,
-            max_idle_per_endpoint: 32,
+            // HTTP/1 leases are exclusive through the last response frame.
+            // Retain a full burst so the next one can reuse those sockets.
+            max_per_endpoint: 128,
+            max_idle_per_endpoint: 128,
             idle_timeout: Duration::from_secs(30),
             max_lifetime: Duration::from_secs(300),
             max_waiters: 256,

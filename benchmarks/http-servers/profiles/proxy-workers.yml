@@ -1,0 +1,6 @@
+# Optional single-process HTTP worker comparison. Pair with backend-volume.yml.
+services:
+  gatel-proxy:
+    environment:
+      GATEL_HTTP_WORKERS: "8"
+      TOKIO_WORKER_THREADS: "1"

@@ -34,6 +34,47 @@ would actually be published — rather than from a benchmark-only build. Measuri
 something compiled differently from what people run would say more about the
 build than about the gateway.
 
+## Proxy benchmark with a Docker volume
+
+See the [clock investigation and CPU measurements](proxy-volume.md) for the
+2026-12-26 comparison with nginx and the individual proxy experiments. The
+[28-window repeat run](proxy-recheck.md) includes the Caddy connection pool
+control and a comparison with equal Tokio worker counts.
+
+Use this profile to isolate shared-directory overhead on Docker Desktop. The
+origin copies the generated fixtures into an anonymous volume before starting
+nginx. Only the proxy workloads use this volume. The harness removes it on exit.
+On PowerShell run from the repository root:
+
+~~~powershell
+$previousFile = $env:COMPOSE_FILE
+$previousSeparator = $env:COMPOSE_PATH_SEPARATOR
+try {
+    $env:COMPOSE_PATH_SEPARATOR = ";"
+    $env:COMPOSE_FILE = "compose.yml;profiles/backend-volume.yml"
+    python benchmarks/http-servers/run.py --scenario proxy --target gatel --target nginx --rounds 3 --duration 10
+} finally {
+    $env:COMPOSE_FILE = $previousFile
+    $env:COMPOSE_PATH_SEPARATOR = $previousSeparator
+}
+~~~
+
+To test dedicated HTTP workers, append `;profiles/proxy-workers.yml` to
+the Compose file list on Windows or `:profiles/proxy-workers.yml` on Unix.
+This assigns connections to eight independent single-threaded I/O runtimes
+and sets the primary runtime to one worker. Compare against the same binary
+with only `profiles/backend-volume.yml`. Report both throughput and tail latency.
+
+On Unix prefix the same Python command with
+`COMPOSE_FILE=compose.yml:profiles/backend-volume.yml`.
+
+Rebuild the bench image before using `--no-build` with an older setup.
+The runner wraps Alpine's dynamically linked wrk 4.2.0. Its `gettimeofday`
+calls use `CLOCK_MONOTONIC` for elapsed time so a backwards wall-clock
+step cannot wrap an unsigned latency into a spurious timeout. The same
+histogram limit applies. For diagnostics `/usr/bin/wrk` runs the original
+binary without the wrapper.
+
 ## Requirements
 
 - Docker with Compose
@@ -123,8 +164,8 @@ fast it is.
 The proxy scenario points all three at the same nginx origin, so what is being
 compared is the proxying rather than the backend.
 
-Connection budgets still differ: Gatel defaults to 32 active / 32 idle upstream
-connections, nginx here allows 128 idle connections per worker, and Caddy 2.9
+Gatel now defaults to 128 active and 128 idle HTTP/1 connections per endpoint.
+nginx here allows 128 idle connections per worker, and Caddy 2.9
 defaults to 32 idle connections per host with no active limit. Idle capacity
 is not an active limit. Preserve this default-profile comparison and use a
 separate, explicitly budgeted profile before attributing differences to pool
@@ -170,6 +211,9 @@ Use `--image` on the generator to select a locally tagged Gatel image and
 this override. The other servers still have their usual configurations.
 
 ## Upstream connection budget controls
+
+See [the 32/64/128 connection comparison](proxy-2026-12-26.md) for the workload,
+per-phase timings and the cost of changing the default.
 
 The [local comparison](performance-2026-12-26.md) includes matched named
 upstreams. Both profiles use the same binary and backend. Only the maximum

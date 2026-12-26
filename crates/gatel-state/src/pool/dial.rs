@@ -153,7 +153,11 @@ impl ConnectionPool {
         // One timer owns the entire operation, including HTTP handshakes and
         // Unix sockets. Per-stage timers below may fail earlier, but can never
         // grant another connect budget after an earlier stage used it up.
-        connect_with_budget(timeouts.connect, self.dial_inner(endpoint, slot, timeouts)).await
+        // Keep DNS, TLS and both handshake futures out of the checkout future.
+        // Only a new connection needs this allocation. A reused connection
+        // otherwise pays for the largest possible dial on every request.
+        let dial = Box::pin(self.dial_inner(endpoint, slot, timeouts));
+        connect_with_budget(timeouts.connect, dial).await
     }
 
     async fn dial_inner(

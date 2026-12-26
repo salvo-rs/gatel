@@ -441,6 +441,7 @@ def generate_report(
         "## Method",
         "",
         "- `wrk` from a container of its own, so it contends with every target alike",
+        f"- Compose files: `{os.environ.get('COMPOSE_FILE', 'compose.yml')}`",
         f"- {args.rounds} round(s) of {args.duration}s each, after a {args.warmup}s warmup",
         f"- {args.threads} threads, {args.connections} connections",
         "- Client tcp_rmem (bytes): " + (

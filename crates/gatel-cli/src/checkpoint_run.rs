@@ -26,7 +26,8 @@ pub(crate) fn run(
     dry_run: bool,
 ) -> ExitCode {
     let result = (|| {
-        let app = app?;
+        let mut app = app?;
+        let workers = crate::connection_workers::start(&mut app)?;
         let directory = options
             .checkpoint_journal
             .ok_or("checkpoint directory is missing")?;
@@ -35,9 +36,9 @@ pub(crate) fn run(
             .ok_or("checkpoint instance is missing")?;
         let session = CheckpointSession::open(app, &directory, &instance).map_err(str::to_owned)?;
         let admin = admin.prepare()?;
-        Ok::<_, String>((session, admin))
+        Ok::<_, String>((session, admin, workers))
     })();
-    let (mut session, admin) = match result {
+    let (mut session, admin, _workers) = match result {
         Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("gatel: {error}");

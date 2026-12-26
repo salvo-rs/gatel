@@ -32,6 +32,7 @@ struct AcceptTask {
 
 /// Owns the accept loops and keeps them in step with the current generation.
 pub struct Server {
+    connection_workers: Vec<tokio::runtime::Handle>,
     blocking: gatel_plugin_runtime::blocking::Executor,
     closed: std::sync::atomic::AtomicBool,
     plugin_retirements: Arc<crate::plugin_retirement::Retirements>,
@@ -61,6 +62,7 @@ impl Server {
         blocking: gatel_plugin_runtime::blocking::Executor,
     ) -> Self {
         Self {
+            connection_workers: Vec::new(),
             blocking,
             closed: std::sync::atomic::AtomicBool::new(false),
             plugin_retirements: Arc::new(crate::plugin_retirement::Retirements::default()),
@@ -71,6 +73,14 @@ impl Server {
             admission: crate::connection_admission::Admission::new(),
             connection_retirements: Arc::new(crate::connection_drain::Retirements::default()),
         }
+    }
+
+    /// Route new connections round-robin to dedicated I/O runtimes.
+    /// Configure before sharing the server or starting listeners. An empty
+    /// list keeps connections on the listener runtime. The caller owns the
+    /// runtimes and must keep them running through server shutdown.
+    pub fn set_connection_workers(&mut self, workers: Vec<tokio::runtime::Handle>) {
+        self.connection_workers = workers;
     }
 
     pub fn plugin_retirements(&self) -> &Arc<crate::plugin_retirement::Retirements> {
@@ -129,6 +139,7 @@ impl Server {
                 admission,
                 stopped,
                 retirements,
+                self.connection_workers.clone(),
             ));
             tasks.insert(address, AcceptTask { stop, handle });
             tracing::info!(target: "gatel::listener", event = "listener_started", %address);
@@ -200,7 +211,9 @@ async fn accept_loop(
     admission: Arc<crate::connection_admission::Admission>,
     mut stop: watch::Receiver<bool>,
     retirements: Arc<crate::connection_drain::Retirements>,
+    workers: Vec<tokio::runtime::Handle>,
 ) {
+    let mut workers = workers.iter().cycle();
     let mut connections = tokio::task::JoinSet::new();
     loop {
         let accepted = tokio::select! {
@@ -255,7 +268,22 @@ async fn accept_loop(
         let _ = stream.set_nodelay(true);
         let stopped = stop.clone();
         let budgets = admission.budgets.clone();
-        connections.spawn(async move {
+        let worker = workers.next();
+        let transfer = worker.is_some();
+        let task = async move {
+            // A socket keeps its original reactor when a task moves. Register
+            // it with the chosen worker before any handshake or request I/O.
+            let stream = if transfer {
+                match stream.into_std().and_then(tokio::net::TcpStream::from_std) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        tracing::warn!(target: "gatel::listener", event = "socket_transfer_failed", %peer, %error);
+                        return;
+                    }
+                }
+            } else {
+                stream
+            };
             // Owned by the task, including retirement and an upgraded tunnel.
             let _slot = slot;
             let serving = serve_connection(
@@ -274,7 +302,12 @@ async fn accept_loop(
                     let _ = tokio::time::timeout_at(deadline, serving).await;
                 },
             }
-        });
+        };
+        if let Some(worker) = worker {
+            connections.spawn_on(task, worker);
+        } else {
+            connections.spawn(task);
+        }
     }
 
     // Include TLS/PROXY handshakes and upgrade handoffs, not only HTTP futures.

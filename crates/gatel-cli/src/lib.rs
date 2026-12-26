@@ -6,6 +6,7 @@ mod admin;
 #[cfg(feature = "admin-api")]
 mod checkpoint_run;
 mod cli_output;
+mod connection_workers;
 mod explain;
 mod passwd;
 mod precompress;
@@ -418,13 +419,24 @@ fn run_app_inner(
     #[cfg(feature = "admin-api")] admin: Option<admin::cli::Options>,
     #[cfg(feature = "admin-api")] bootstrap: Option<admin::bootstrap::Options>,
 ) -> ExitCode {
-    let app = match app {
-        Ok(app) => Arc::new(app),
+    let mut app = match app {
+        Ok(app) => app,
         Err(error) => {
             eprintln!("gatel: {error}");
             return ExitCode::from(RUNTIME_FAILURE);
         }
     };
+    // Keep the worker owners in this synchronous scope. The server holds
+    // only handles, so dropping the application cannot tear down a runtime
+    // from within an async task.
+    let _workers = match connection_workers::start(&mut app) {
+        Ok(workers) => workers,
+        Err(error) => {
+            eprintln!("gatel: {error}");
+            return ExitCode::from(RUNTIME_FAILURE);
+        }
+    };
+    let app = Arc::new(app);
     #[cfg(feature = "admin-api")]
     let mut bootstrap = match bootstrap.map(|options| options.load(&app.registry)).transpose() {
         Ok(loaded) => loaded.flatten(),

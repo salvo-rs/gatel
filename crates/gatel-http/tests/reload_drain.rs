@@ -190,3 +190,60 @@ async fn a_tunnel_deadline_survives_another_reload_disabling_the_policy() {
         gateway.stop().await;
     }).await.unwrap();
 }
+
+#[test]
+fn dedicated_io_workers_share_upstreams_and_drain_on_reload_and_shutdown() {
+    use std::sync::Arc;
+    use tokio::runtime::Builder;
+
+    // Keep the runtime owners outside the async scope, like the CLI.
+    let workers = [0, 1].map(|_| {
+        Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    });
+    let main = Builder::new_current_thread().enable_all().build().unwrap();
+    main.block_on(async {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let mut gateway = Gateway::new("connection-workers");
+            Arc::get_mut(&mut gateway.server)
+                .unwrap()
+                .set_connection_workers(workers.iter().map(|w| w.handle().clone()).collect());
+            let port = free_port();
+            let backend = backend("worker").await;
+            gateway
+                .apply(&format!(
+                    "global {{ http \"127.0.0.1:{port}\" }}\nsite \"*\" {{ route \"/*\" {{ proxy \"{backend}\" }} }}\n"
+                ))
+                .await;
+            let address = gateway.address();
+            let mut drivers = Vec::new();
+            let mut clients = Vec::new();
+            for _ in 0..4 {
+                let stream = TcpStream::connect(address).await.unwrap();
+                let (mut client, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
+                drivers.push(tokio::spawn(driver));
+                let response = client.send_request(request()).await.unwrap();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body, "worker xff=127.0.0.1");
+                clients.push(client);
+            }
+            // Idle keep-alive tasks must actually live on both workers.
+            // The same requests could also succeed if dispatch were ignored.
+            for worker in &workers {
+                assert!(worker.metrics().num_alive_tasks() >= 2);
+            }
+            gateway.apply(&config(port, "reload-drain \"1s\"", "updated")).await;
+            for driver in drivers {
+                driver.await.unwrap().unwrap();
+            }
+            assert!(get(address, "/").await.ends_with("updated"));
+            gateway.stop().await;
+            assert!(TcpStream::connect(address).await.is_err());
+        })
+        .await
+        .expect("worker connections must drain");
+    });
+}

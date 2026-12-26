@@ -308,6 +308,15 @@ async fn a_backend_that_stops_mid_body_does_not_hold_the_request_open() {
     // backend could send one byte and then hold a connection, a pool slot and
     // an in-flight count until `overall` — which is minutes, because it has to
     // cover a download that is legitimately long.
+    stalled_response("body-idle", "500ms", "60s").await;
+}
+
+#[tokio::test]
+async fn overall_deadline_wakes_a_stalled_body_before_the_idle_timer() {
+    stalled_response("body-overall", "60s", "800ms").await;
+}
+
+async fn stalled_response(name: &'static str, idle: &str, overall: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stalls = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -327,7 +336,7 @@ async fn a_backend_that_stops_mid_body_does_not_hold_the_request_open() {
         }
     });
 
-    let gateway = Gateway::new("body-idle");
+    let gateway = Gateway::new(name);
     let port = free_port();
     let outcome = gateway
         .apply(&format!(
@@ -335,7 +344,7 @@ async fn a_backend_that_stops_mid_body_does_not_hold_the_request_open() {
 global {{ http "127.0.0.1:{port}" }}
 upstream "api" {{
     endpoint "{stalls}"
-    timeouts connect="1s" response-head="5s" body-idle="500ms" overall="60s"
+    timeouts connect="200ms" queue="100ms" response-head="400ms" body-idle="{idle}" overall="{overall}"
 }}
 site "*" {{ route "/*" {{ proxy upstream="api" }} }}
 "#
@@ -347,27 +356,19 @@ site "*" {{ route "/*" {{ proxy upstream="api" }} }}
     );
 
     let started = std::time::Instant::now();
-    let response = support::get(gateway.address(), "/slow").await;
+    let response = tokio::time::timeout(Duration::from_secs(3), support::get(gateway.address(), "/slow"))
+        .await
+        .expect("the earlier of body-idle and overall should wake the stream");
     let elapsed = started.elapsed();
 
     // The head was already sent, so there is no status left to change: the
     // body is simply cut short.
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    let body = response
-        .split_once(
-            "
-
-",
-        )
-        .map(|(_, body)| body)
-        .unwrap_or("");
+    let (_, body) = response.split_once("\r\n\r\n").expect("complete response head");
+    assert_eq!(body, "X", "{response:?}");
     assert!(
-        body.len() < 10,
-        "the body should have been cut short, not completed: {body:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "the body-idle gap was not applied: {elapsed:?}"
+        elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(2),
+        "{name} did not enforce the earlier deadline: {elapsed:?}"
     );
     gateway.stop().await;
 }

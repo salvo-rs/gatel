@@ -194,10 +194,16 @@ Pending 达到期限会结束传输，包括升级后的阻塞写入。隧道原
 
 ### 上游短时突发与复用
 
-H1 默认每个端点最多 32 条连接，空闲保留上限从 8 调为 32。突发请求集中结束后，
-下一批可以复用整批连接。不会预建连接，也不会增加并发许可。H2 配置默认仍保留最多
-8 条空闲连接。调低 `max-per-endpoint` 时，未指定的空闲上限自动收窄到该值。
+HTTP/1.1 的每个请求在读完上游响应体前独占一条连接。每端点的并发连接上限和
+空闲保留上限默认均为 128，按需建连。HTTP/2 仍为 32 条物理连接、8 条空闲连接。
+调低 `max-per-endpoint` 时，未指定的空闲上限自动收窄到该值。
 显式 `max-idle-per-endpoint` 优先，设为 0 可禁用空闲复用。
+
+从默认 32/32 升级时，每个 HTTP/1.1 端点最多可能多占用 96 个套接字。
+如果后端依赖旧的并发保护，显式配置 `pool max-per-endpoint=32 max-idle-per-endpoint=32`。
+只设置并发上限的配置也要核对空闲保留预算。调整后比较
+`gatel_upstream_queue_time_seconds` 和 `gatel_upstream_head_time_seconds`，
+排队缩短时也要确认后端响应延迟和错误率是否上升。
 
 按端点数核算网关和后端的文件描述符预算。大量低频端点可显式设回 8。
 对比同一池内 `gatel_upstream_pool_opened` 和 `gatel_upstream_pool_reused` 的增量，

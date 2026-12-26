@@ -142,7 +142,8 @@ pub(crate) const ALLOWED: &[(&str, &[&str])] = &[
             "zeroize",
         ],
     ),
-    ("gatel", &["gatel-engine", "gatel-cli"]),
+    // Only the Linux musl binary selects the process allocator.
+    ("gatel", &["gatel-engine", "gatel-cli", "mimalloc"]),
     (
         "gatel-maintenance",
         &[

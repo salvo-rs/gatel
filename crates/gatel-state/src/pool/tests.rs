@@ -66,6 +66,17 @@ pub(super) fn set(address: SocketAddr, config: gatel_plan::Pool) -> (EndpointSet
     (EndpointSet::new(&upstream), pool)
 }
 
+#[test]
+fn reused_checkout_does_not_embed_the_dial_state_machine() {
+    let (endpoints, pool) = set("127.0.0.1:8080".parse().unwrap(), Default::default());
+    let timeouts = Timeouts::default();
+    let checkout = pool.checkout_observed(&endpoints.all()[0], &timeouts, None);
+    let bytes = std::mem::size_of_val(&checkout);
+    // Leave headroom for compiler and target variation. Inlining the TLS
+    // handshake previously pushed the proxy future above 17 KiB on x86_64.
+    assert!(bytes < 8 * 1024, "checkout future grew to {bytes} bytes");
+}
+
 fn request() -> http::Request<Body> {
     use http_body_util::{BodyExt, Empty};
     http::Request::builder()

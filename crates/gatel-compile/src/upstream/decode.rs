@@ -137,6 +137,7 @@ pub fn decode_upstream_body(
     // H2 multiplexes streams and retains its smaller idle default.
     let mut base_pool = Pool::default();
     if protocol == UpstreamProtocol::Http2 {
+        base_pool.max_per_endpoint = 32;
         base_pool.max_idle_per_endpoint = 8;
     }
     let pool = match node.child("pool") {

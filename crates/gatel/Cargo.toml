@@ -17,6 +17,9 @@ path = "src/main.rs"
 gatel-engine.workspace = true
 gatel-cli.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
 [features]
 default = []
 admin-api = ["gatel-cli/admin-api"]

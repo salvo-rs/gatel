@@ -12,6 +12,11 @@ not cancelled or extended by another reload. See CLI.md and reload_drain.rs.
 The optional loopback control-plane HTTP listener/handler and its security /
 transaction boundaries are documented in [ADMIN.md](ADMIN.md).
 
+The Linux musl executable selects mimalloc in its binary entry point.
+The library and engine leave the process allocator to the embedding application.
+The [proxy benchmarks](../benchmarks/http-servers/proxy-2026-12-26.md)
+compare allocators with the same release settings and upstream limits.
+
 The HTTP listener uses Salvo Router, Handler, FlowCtrl and typed Depot.
 The Cargo workspaces pin the same Salvo revision for route compilation.
 Each exact site uses HostFilter, and route predicates stay on the original
@@ -983,7 +988,11 @@ bucket still has outstanding usage, the least recently used client gives up
 its slot. Requests that spend or are denied a token both count as recent use.
 
 For upstream pools, `max-per-endpoint` limits physical connections for both
-HTTP/1 and HTTP/2. HTTP/2 also has two independent local reservation bounds:
+HTTP/1 and HTTP/2. HTTP/1 defaults to 128 physical and 128 idle connections
+per endpoint. HTTP/2 defaults to 32 physical and 8 idle connections. The pool
+opens connections on demand and clamps the default idle limit to the physical
+limit. Set both limits explicitly when upgrading a backend sized for 32 sockets.
+HTTP/2 also has two independent local reservation bounds:
 `max-h2-streams-per-connection` and `max-h2-streams-per-endpoint`, both defaulting
 to 128 and rejecting zero. Both enter the policy hash, including inline proxy
 identity. An endpoint's stream bound spans all its physical connections. Each
