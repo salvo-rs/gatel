@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-bundle-std"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-compression",
  "bytes",
@@ -473,14 +473,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-cgi-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "http",
 ]
 
 [[package]]
 name = "gatel-compile"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gatel-model",
  "gatel-plugin-api",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-kdl"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gatel-model",
  "kdl",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-macros"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-model"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "zeroize",
@@ -536,14 +536,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-observe"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "time",
 ]
 
 [[package]]
 name = "gatel-password"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "argon2",
  "bcrypt",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-plan"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gatel-compile",
  "gatel-model",
@@ -561,14 +561,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-plugin-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gatel-model",
 ]
 
 [[package]]
 name = "gatel-plugin-runtime"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gatel-model",
  "gatel-observe",
@@ -1149,19 +1149,22 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "salvo-serde-util"
-version = "2.0.0-rc.3"
-source = "git+https://github.com/salvo-rs/salvo.git?rev=d7420f7e3b52e82ff9da3f73f1edab45aa43ec28#d7420f7e3b52e82ff9da3f73f1edab45aa43ec28"
+version = "2.0.0-rc.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba9e5eebe31e6a5e276e8d1dbce4c622348d48dae3e30842c569f80438d49607"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn",
+ "toml_edit",
 ]
 
 [[package]]
 name = "salvo_core"
-version = "2.0.0-rc.3"
-source = "git+https://github.com/salvo-rs/salvo.git?rev=d7420f7e3b52e82ff9da3f73f1edab45aa43ec28#d7420f7e3b52e82ff9da3f73f1edab45aa43ec28"
+version = "2.0.0-rc.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cd3f17e5b4866959ccb18f2f846e81e93675e98b609410241e17e845625e3e"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1193,8 +1196,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_macros"
-version = "2.0.0-rc.3"
-source = "git+https://github.com/salvo-rs/salvo.git?rev=d7420f7e3b52e82ff9da3f73f1edab45aa43ec28#d7420f7e3b52e82ff9da3f73f1edab45aa43ec28"
+version = "2.0.0-rc.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfc764e6fb4714362f9367816eaefbbb98e1cf0f366cb6d80d9fd1ae16f5c94c"
 dependencies = [
  "proc-macro2",
  "quote",

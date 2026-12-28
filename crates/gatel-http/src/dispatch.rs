@@ -218,7 +218,8 @@ pub fn request_host(request: &Request) -> String {
 }
 
 fn validated_host(request: &Request) -> Result<String, &'static str> {
-    Ok(crate::proxy::validate_request_authority(request)?
+    let authority = crate::proxy::validate_request_authority(request.uri(), request.headers())?;
+    Ok(authority
         .map(|a| {
             a.host()
                 .trim_start_matches('[')

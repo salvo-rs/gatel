@@ -198,7 +198,7 @@ impl CacheHandler {
     }
 
     /// Replay a stored response.
-    fn serve(&self, entry: &store::Entry, response: &mut Response) {
+    fn serve(&self, entry: &store::Entry, request: &Request, response: &mut Response) {
         response.status_code(StatusCode::from_u16(entry.status).unwrap_or(StatusCode::OK));
         *response.headers_mut() = entry.headers.clone();
         // How long it has been sitting here, plus however long it had already
@@ -213,7 +213,7 @@ impl CacheHandler {
             response,
             &format!("hit; ttl={}", entry.ttl.as_secs().saturating_sub(age)),
         );
-        response.body(ResBody::Once(entry.body.clone()));
+        response.body(cached_body(request, entry.body.clone()));
     }
 
     fn lookup(
@@ -299,7 +299,7 @@ impl Handler for CacheHandler {
         if let Some((entry, decision)) = self.lookup(&key, request.headers(), &policy) {
             // The terminal is never reached, which is the point.
             crate::generated(depot);
-            self.serve(&entry, response);
+            self.serve(&entry, request, response);
             if decision == conditional::Decision::NotModified {
                 response.status_code(StatusCode::NOT_MODIFIED);
                 *response.body_mut() = ResBody::None;
@@ -445,7 +445,17 @@ impl Handler for CacheHandler {
                 "fwd=miss; detail=fill-rejected"
             },
         );
-        *response.body_mut() = ResBody::Once(collected);
+        *response.body_mut() = cached_body(request, collected);
+    }
+}
+
+fn cached_body(request: &Request, bytes: bytes::Bytes) -> ResBody {
+    // Salvo infers Content-Length from buffered HEAD bodies. A metadata-only
+    // response can have an unknown GET length, even when we collected no bytes.
+    if request.method() == http::Method::HEAD && bytes.is_empty() {
+        ResBody::None
+    } else {
+        ResBody::Once(bytes)
     }
 }
 

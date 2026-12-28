@@ -44,16 +44,17 @@ const CLIENT_FORWARDING: [&str; 6] = [
 /// Rejects multiple `Host` header fields, userinfo (`@`), malformed `Host`
 /// values, and requests whose URI authority disagrees with `Host`.
 pub(crate) fn validate_request_authority(
-    request: &Request,
+    uri: &http::Uri,
+    headers: &http::HeaderMap,
 ) -> Result<Option<http::uri::Authority>, &'static str> {
-    let mut hosts = request.headers().get_all(http::header::HOST).iter();
+    let mut hosts = headers.get_all(http::header::HOST).iter();
     let host_raw = match (hosts.next(), hosts.next()) {
         (None, _) => None,
         (Some(_), Some(_)) => return Err("multiple Host headers"),
         (Some(raw), None) => Some(raw.to_str().map_err(|_| "invalid Host header")?.trim()),
     };
 
-    if let Some(uri_auth) = request.uri().authority() {
+    if let Some(uri_auth) = uri.authority() {
         if uri_auth.as_str().contains('@') {
             return Err("userinfo is not allowed in authority");
         }
@@ -79,7 +80,9 @@ pub(crate) fn validate_request_authority(
 
 /// Extract the validated authority (`host[:port]` or `[ipv6][:port]`) the client asked for.
 pub(super) fn client_authority(request: &Request) -> Option<http::uri::Authority> {
-    validate_request_authority(request).ok().flatten()
+    validate_request_authority(request.uri(), request.headers())
+        .ok()
+        .flatten()
 }
 
 fn fallback_authority(spec: &gatel_plan::Upstream, endpoint: &Endpoint) -> String {

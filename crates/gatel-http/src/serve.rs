@@ -423,21 +423,29 @@ async fn serve_connection(
             let http1 = request.version() == hyper::Version::HTTP_11;
             let mut active = request_activity.request();
             active.permit = budgets.requests.reserve(1);
-            let rejected = active.permit.is_none();
-            if rejected {
+            let rejection = if active.permit.is_none() {
                 proxy.listener.requests_rejected.increment();
+                Some(http::StatusCode::SERVICE_UNAVAILABLE)
+            } else if request.uri().authority().is_some()
+                && crate::proxy::validate_request_authority(request.uri(), request.headers()).is_err()
+            {
+                // Salvo normalizes Host to the explicit authority before routing.
+                // Check the original fields while both are still available.
+                proxy.listener.unmatched_requests.increment();
+                Some(http::StatusCode::BAD_REQUEST)
             } else {
                 request.extensions_mut().insert(proxy.clone());
                 if let Some(site) = &site {
                     request.extensions_mut().insert(site.clone());
                 }
-            }
+                None
+            };
             let handler = handler.clone();
             let delivery = registration.clone();
             async move {
-                let response = if rejected {
+                let response = if let Some(status) = rejection {
                     let mut response = http::Response::new(Default::default());
-                    *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+                    *response.status_mut() = status;
                     if request.version() != http::Version::HTTP_2 {
                         response
                             .headers_mut()
