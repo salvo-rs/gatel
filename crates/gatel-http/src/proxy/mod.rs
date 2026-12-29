@@ -37,7 +37,7 @@ use bytes::{Bytes, BytesMut};
 use gatel_state::selector::select_available;
 use gatel_state::{CheckoutError, RequestKey, UpstreamRuntime};
 use http_body_util::BodyExt;
-pub(crate) use outbound::validate_request_authority;
+pub(crate) use outbound::{ValidatedAuthority, validate_request_authority};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 

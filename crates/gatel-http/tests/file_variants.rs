@@ -29,7 +29,10 @@ async fn mixed_case_extensions_keep_media_type_and_dynamic_encoding_eligibility(
         "data.JsOn",
         "note.TXT",
         "image.SVG",
-        "unknown.XYZ",
+        "config.YAML",
+        "config.TOML",
+        "audio.FLAC",
+        "unknown.NO_SUCH_EXT",
     ] {
         std::fs::write(root.join(name), "fixture ".repeat(200)).unwrap();
     }
@@ -90,7 +93,17 @@ async fn mixed_case_extensions_keep_media_type_and_dynamic_encoding_eligibility(
         .await
         .expect("gzip GET did not finish");
     }
-    let unknown = get(gateway.address(), "/unknown.XYZ").await;
+    let flac = get(gateway.address(), "/audio.FLAC").await;
+    assert_eq!(field(&flac, "content-type"), "audio/flac");
+    for extra in ["/config.YAML", "/config.TOML"] {
+        let res = get(gateway.address(), extra).await;
+        let ct = field(&res, "content-type");
+        assert_ne!(ct, "application/octet-stream", "{extra}");
+        if ct.starts_with("text/") {
+            assert!(ct.ends_with("; charset=utf-8"), "{extra}: {ct}");
+        }
+    }
+    let unknown = get(gateway.address(), "/unknown.NO_SUCH_EXT").await;
     assert_eq!(field(&unknown, "content-type"), "application/octet-stream");
 }
 

@@ -4,10 +4,27 @@ use std::time::Duration;
 
 use gatel_plugin_runtime::blocking::{Error, Executor};
 
+#[cfg(test)]
+tokio::task_local! {
+    static RUN_COUNT: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
+#[cfg(test)]
+pub(crate) async fn counted<F: std::future::Future>(future: F) -> (F::Output, usize) {
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tracked = counter.clone();
+    let output = RUN_COUNT.scope(tracked, future).await;
+    (output, counter.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub(crate) async fn run<T: Send + 'static>(
     executor: &Executor,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
+    #[cfg(test)]
+    let _ = RUN_COUNT.try_with(|count| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
     executor
         .run_file(Duration::from_millis(100), job)
         .await

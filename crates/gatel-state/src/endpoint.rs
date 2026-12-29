@@ -6,7 +6,7 @@
 //! shares the upstream.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,7 @@ pub struct Endpoint {
     consecutive_fail: AtomicU32,
     /// Passive failures inside the current window.
     passive_fails: AtomicU32,
+    currently_ejected: AtomicBool,
     window_started: Mutex<Option<Instant>>,
     ejected_until: Mutex<Option<Instant>>,
     /// Smoothed weighted round robin's current credit.
@@ -103,6 +104,7 @@ impl Endpoint {
             consecutive_ok: AtomicU32::new(0),
             consecutive_fail: AtomicU32::new(0),
             passive_fails: AtomicU32::new(0),
+            currently_ejected: AtomicBool::new(false),
             window_started: Mutex::new(None),
             ejected_until: Mutex::new(None),
             current_weight: AtomicI64::new(0),
@@ -181,6 +183,9 @@ impl Endpoint {
     }
 
     fn is_ejected(&self, now: Instant) -> bool {
+        if !self.currently_ejected.load(Ordering::Acquire) {
+            return false;
+        }
         let mut ejected = self.ejected_until.lock().unwrap_or_else(|p| p.into_inner());
         match *ejected {
             Some(until) if until > now => true,
@@ -188,10 +193,14 @@ impl Endpoint {
                 // The cooldown expired. Give it another chance rather than
                 // waiting for a probe that may not be configured.
                 *ejected = None;
+                self.currently_ejected.store(false, Ordering::Release);
                 self.passive_fails.store(0, Ordering::Relaxed);
                 false
             }
-            None => false,
+            None => {
+                self.currently_ejected.store(false, Ordering::Release);
+                false
+            }
         }
     }
 
@@ -298,7 +307,11 @@ impl EndpointSet {
                 endpoint.set_health(Health::Healthy);
                 // A backend that passes its probe has recovered, whatever live
                 // traffic said a moment ago.
-                *endpoint.ejected_until.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                {
+                    let mut ejected = endpoint.ejected_until.lock().unwrap_or_else(|p| p.into_inner());
+                    *ejected = None;
+                    endpoint.currently_ejected.store(false, Ordering::Release);
+                }
                 endpoint.passive_fails.store(0, Ordering::Relaxed);
             }
         } else {
@@ -342,6 +355,7 @@ impl EndpointSet {
             let mut ejected = endpoint.ejected_until.lock().unwrap_or_else(|p| p.into_inner());
             if ejected.is_none() {
                 *ejected = Some(now + policy.cooldown);
+                endpoint.currently_ejected.store(true, Ordering::Release);
                 return true;
             }
         }
@@ -503,10 +517,12 @@ mod tests {
             set.report_traffic("127.0.0.1:1", true),
             "the second failure ejects"
         );
+        assert!(set.all()[0].currently_ejected.load(Ordering::Acquire));
         assert_eq!(set.eligible().len(), 1);
 
         std::thread::sleep(Duration::from_millis(45));
         assert_eq!(set.eligible().len(), 2, "the cooldown expired");
+        assert!(!set.all()[0].currently_ejected.load(Ordering::Acquire));
     }
 
     #[test]
@@ -530,10 +546,12 @@ mod tests {
     fn a_passing_probe_cancels_a_passive_ejection() {
         let set = EndpointSet::new(&upstream(true, Some(passive(1, Duration::from_secs(60)))));
         assert!(set.report_traffic("127.0.0.1:1", true));
+        assert!(set.all()[0].currently_ejected.load(Ordering::Acquire));
         assert_eq!(set.eligible().len(), 1);
 
         set.report_probe("127.0.0.1:1", true);
         set.report_probe("127.0.0.1:1", true);
+        assert!(!set.all()[0].currently_ejected.load(Ordering::Acquire));
         assert_eq!(
             set.eligible().len(),
             2,

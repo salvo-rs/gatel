@@ -188,21 +188,11 @@ fn read_inline(file: &mut std::fs::File, start: u64, length: u64) -> std::io::Re
     }
 }
 
-pub(crate) fn unconditional_identity(request: &Request) -> bool {
+pub(crate) fn has_preconditions(request: &Request) -> bool {
     use http::header::*;
-    request.method() == http::Method::GET
-        && ![
-            RANGE,
-            IF_RANGE,
-            IF_MATCH,
-            IF_NONE_MATCH,
-            IF_MODIFIED_SINCE,
-            IF_UNMODIFIED_SINCE,
-        ]
+    [IF_MATCH, IF_NONE_MATCH, IF_MODIFIED_SINCE, IF_UNMODIFIED_SINCE]
         .iter()
         .any(|name| request.headers().contains_key(name))
-        && (!request.headers().contains_key(ACCEPT_ENCODING)
-            || header_of(request, ACCEPT_ENCODING).is_some_and(|v| v.eq_ignore_ascii_case("identity")))
 }
 
 fn header_of(request: &Request, name: http::header::HeaderName) -> Option<&str> {

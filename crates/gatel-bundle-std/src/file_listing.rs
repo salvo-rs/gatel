@@ -10,11 +10,21 @@ const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) async fn write(
     response: &mut Response,
     depot: &mut Depot,
+    blocking: &gatel_plugin_runtime::blocking::Executor,
     root: &Path,
     directory: &Path,
     request_path: &str,
 ) {
-    match render(root, directory, request_path, MAX_ENTRIES, MAX_HTML_BYTES).await {
+    match render(
+        blocking,
+        root,
+        directory,
+        request_path,
+        MAX_ENTRIES,
+        MAX_HTML_BYTES,
+    )
+    .await
+    {
         Ok(body) => {
             response.status_code(StatusCode::OK);
             response.headers_mut().insert(
@@ -39,23 +49,42 @@ pub(crate) async fn write(
 }
 
 async fn render(
+    blocking: &gatel_plugin_runtime::blocking::Executor,
     root: &Path,
     directory: &Path,
     request_path: &str,
     max_entries: usize,
     max_bytes: usize,
 ) -> Result<String, StatusCode> {
-    let mut entries = tokio::fs::read_dir(directory)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let root = root.to_path_buf();
+    let directory = directory.to_path_buf();
+    let request_path = request_path.to_owned();
+    crate::file_jobs::run(blocking, move || {
+        render_sync(&root, &directory, &request_path, max_entries, max_bytes)
+    })
+    .await
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    })?
+}
+
+fn render_sync(
+    root: &Path,
+    directory: &Path,
+    request_path: &str,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<String, StatusCode> {
+    let entries = std::fs::read_dir(directory).map_err(|_| StatusCode::NOT_FOUND)?;
     let mut rows = Vec::new();
     let mut bytes = 0usize;
     let mut scanned = 0usize;
-    while let Some(entry) = entries
-        .next_entry()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    {
+    for entry in entries {
+        let entry = entry.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         scanned += 1;
         if scanned > max_entries {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -67,13 +96,13 @@ async fn render(
         if !crate::file_path::public_component(&name) {
             continue;
         }
-        let Ok(resolved) = tokio::fs::canonicalize(entry.path()).await else {
+        let Ok(resolved) = std::fs::canonicalize(entry.path()) else {
             continue;
         };
         if !crate::file_path::public_target(root, &entry.path(), &resolved) {
             continue;
         }
-        let Ok(metadata) = tokio::fs::metadata(&resolved).await else {
+        let Ok(metadata) = std::fs::metadata(&resolved) else {
             continue;
         };
         if !metadata.is_file() && !metadata.is_dir() {
@@ -157,16 +186,30 @@ mod tests {
             .await
             .unwrap();
         let root = tokio::fs::canonicalize(&directory).await.unwrap();
+        let executor = gatel_plugin_runtime::blocking::Executor::process_default();
         assert_eq!(
-            render(&root, &root, "/", 1, 4096).await,
+            render(&executor, &root, &root, "/", 1, 4096).await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
         assert_eq!(
-            render(&root, &root, "/", 2, 10).await,
+            render(&executor, &root, &root, "/", 2, 10).await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
-        let body = render(&root, &root, "/", 2, 4096).await.unwrap();
+        let (result, jobs) = crate::file_jobs::counted(render(&executor, &root, &root, "/", 2, 4096)).await;
+        let body = result.unwrap();
         assert!(body.contains("./a.txt") && !body.contains(".hidden"));
+        assert_eq!(jobs, 1, "directory enumeration must run in one bounded file job");
+
+        let saturated = gatel_plugin_runtime::blocking::Budget::with_file_jobs(
+            gatel_plugin_runtime::blocking::Limits::default(),
+            1,
+        )
+        .unwrap();
+        saturated.close();
+        assert_eq!(
+            render(&saturated.executor(), &root, &root, "/", 10, 4096).await,
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        );
     }
 
     #[cfg(unix)]
@@ -189,7 +232,8 @@ mod tests {
         std::os::unix::fs::symlink(directory.join("secret"), root.join("external")).unwrap();
         std::os::unix::fs::symlink(root.join("absent"), root.join("broken")).unwrap();
         std::os::unix::fs::symlink(root.join("safe"), root.join("internal")).unwrap();
-        let body = render(&root, &root, "/", 10, 4096).await.unwrap();
+        let executor = gatel_plugin_runtime::blocking::Executor::process_default();
+        let body = render(&executor, &root, &root, "/", 10, 4096).await.unwrap();
         assert!(body.contains("./internal") && body.contains("./safe"));
         assert!(!body.contains("external") && !body.contains("broken"));
     }

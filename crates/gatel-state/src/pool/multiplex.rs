@@ -91,6 +91,11 @@ impl Multiplex {
             entry.used = true;
             let connection = entry.connection.clone();
             state.streams += 1;
+            let wake_next = slot.waiting.load(Ordering::Acquire) > 1 && state.can_make_progress();
+            drop(state);
+            if wake_next {
+                slot.signals.changed.notify_one();
+            }
             return Next::Lease(Stream {
                 slot: slot.clone(),
                 connection,
@@ -104,6 +109,11 @@ impl Multiplex {
         }
         if state.connections.len() + (state.connecting as usize) < state.config.max_per_endpoint as usize {
             state.connecting += 1;
+            let wake_next = slot.waiting.load(Ordering::Acquire) > 1 && state.can_make_progress();
+            drop(state);
+            if wake_next {
+                slot.signals.changed.notify_one();
+            }
             Next::Dial(Dial {
                 slot: slot.clone(),
                 armed: true,
@@ -152,6 +162,35 @@ impl Multiplex {
 }
 
 impl State {
+    fn can_make_progress(&self) -> bool {
+        if self.closed {
+            return true;
+        }
+        if self.streams >= self.config.max_h2_streams_per_endpoint {
+            return false;
+        }
+        let per_connection = self.config.max_h2_streams_per_connection as usize;
+        let mut any_polling = false;
+        for entry in &self.connections {
+            if entry.connection.retired.load(Ordering::Acquire) || entry.connection.sender.is_closed() {
+                continue;
+            }
+            match entry.connection.sender.stream_limit() {
+                super::dial::StreamLimit::Known(limit)
+                    if (entry.streams as usize) < per_connection.min(limit) =>
+                {
+                    return true;
+                }
+                super::dial::StreamLimit::Polling => {
+                    any_polling = true;
+                }
+                super::dial::StreamLimit::Known(_) => {}
+            }
+        }
+        !any_polling
+            && self.connections.len() + (self.connecting as usize) < self.config.max_per_endpoint as usize
+    }
+
     fn prune(&mut self, slot: &EndpointPool, trim_idle: bool) {
         let now = Instant::now();
         let no_waiters = slot.waiting.load(Ordering::Acquire) == 0;
@@ -219,19 +258,24 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let mut state = self.slot.h2.0.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = state
-            .connections
-            .iter_mut()
-            .find(|entry| Arc::ptr_eq(&entry.connection, &self.connection))
-            .expect("an active stream keeps its physical connection registered");
-        entry.streams -= 1;
-        if entry.streams == 0 {
-            entry.idle_since = Instant::now();
+        let wake_one = {
+            let mut state = self.slot.h2.0.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = state
+                .connections
+                .iter_mut()
+                .find(|entry| Arc::ptr_eq(&entry.connection, &self.connection))
+                .expect("an active stream keeps its physical connection registered");
+            entry.streams -= 1;
+            if entry.streams == 0 {
+                entry.idle_since = Instant::now();
+            }
+            state.streams -= 1;
+            state.prune(&self.slot, true);
+            self.slot.waiting.load(Ordering::Acquire) > 0 && state.can_make_progress()
+        };
+        if wake_one {
+            self.slot.signals.changed.notify_one();
         }
-        state.streams -= 1;
-        state.prune(&self.slot, true);
-        self.slot.signals.changed.notify_waiters();
     }
 }
 
@@ -351,8 +395,18 @@ impl ConnectionPool {
 
 impl Multiplex {
     pub fn finish_wait(&self, slot: &EndpointPool) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).prune(slot, true);
-        slot.signals.changed.notify_waiters();
+        let (closed, wake_one) = {
+            let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            state.prune(slot, true);
+            let closed = state.closed;
+            let wake_one = !closed && slot.waiting.load(Ordering::Acquire) > 0 && state.can_make_progress();
+            (closed, wake_one)
+        };
+        if closed {
+            slot.signals.changed.notify_waiters();
+        } else if wake_one {
+            slot.signals.changed.notify_one();
+        }
     }
 }
 

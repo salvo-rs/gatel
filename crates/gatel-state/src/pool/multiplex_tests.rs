@@ -810,3 +810,102 @@ async fn cancelling_a_waiter_preserves_zero_settings_connection_until_the_last_w
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn single_stream_release_wakes_one_waiter_and_survives_cancellations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    struct CountingWaker(Arc<AtomicUsize>);
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut origin = Origin::new(128).await;
+        let (endpoint, pool) = pool(
+            &origin,
+            Pool {
+                max_per_endpoint: 1,
+                max_h2_streams_per_connection: 1,
+                max_h2_streams_per_endpoint: 1,
+                max_waiters: 64,
+                ..Default::default()
+            },
+        );
+        let (active, response) = headers(&pool, &endpoint, "/active").await;
+        let event = origin.next("/active").await;
+
+        let timeouts = Timeouts::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let mut waiters = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let mut fut = Box::pin(pool.checkout(&endpoint, &timeouts));
+            let waker = Waker::from(Arc::new(CountingWaker(wakes.clone())));
+            let mut cx = Context::from_waker(&waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            waiters.push(fut);
+        }
+        assert_eq!(pool.stats()[0].waiting, 16);
+        wakes.store(0, Ordering::Relaxed);
+
+        // Releasing one stream must wake only one queued waiter, not all 16.
+        event.release.send(()).unwrap();
+        response.into_body().collect().await.unwrap();
+        drop(active);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        // Cancelling the woken head waiter must pass the baton without waking
+        // the whole queue (at most Notified::drop + finish_wait).
+        let cancelled = waiters.remove(0);
+        drop(cancelled);
+        assert!((2..=3).contains(&wakes.load(Ordering::Relaxed)));
+
+        let next = waiters.remove(0).await.unwrap();
+        assert_eq!(pool.stats()[0].streams_in_use, 1);
+        drop(waiters);
+        drop(next);
+        assert_eq!(pool.stats()[0].waiting, 0);
+        assert_eq!(pool.stats()[0].streams_in_use, 0);
+
+        // Multi-slot concurrent churn with mixed cancellations must complete
+        // every surviving waiter without lost wakeups.
+        pool.adopt(
+            Pool {
+                max_per_endpoint: 1,
+                max_h2_streams_per_connection: 3,
+                max_h2_streams_per_endpoint: 3,
+                max_waiters: 128,
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..48_usize {
+            let pool = pool.clone();
+            let endpoint = endpoint.clone();
+            tasks.spawn(async move {
+                if index % 4 == 0 {
+                    let _ = tokio::time::timeout(
+                        Duration::from_micros(50),
+                        pool.checkout(&endpoint, &Timeouts::default()),
+                    )
+                    .await;
+                    return;
+                }
+                let lease = pool.checkout(&endpoint, &Timeouts::default()).await.unwrap();
+                tokio::task::yield_now().await;
+                drop(lease);
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            joined.unwrap();
+        }
+        assert_eq!(pool.stats()[0].waiting, 0);
+        assert_eq!(pool.stats()[0].streams_in_use, 0);
+    })
+    .await
+    .unwrap();
+}

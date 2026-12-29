@@ -65,7 +65,7 @@ gatel-bundle-std = { version = "0.3.1", path = "crates/gatel-bundle-std", defaul
 async-trait = "0.1"
 async-compression = { version = "0.4.51", features = ["tokio", "gzip", "brotli", "zstd", "zlib"] }
 bcrypt = { version = "0.17", default-features = false, features = ["std"] }
-certon = { version = "0.7.0", default-features = false, features = ["ring"] }
+certon = { version = "0.8.0", default-features = false, features = ["ring"] }
 blake3 = "1.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
@@ -74,6 +74,7 @@ clap_mangen = "0.3"
 futures-util = "0.3"
 http = "1.6"
 httpdate = "1.0.3"
+mime-infer = { version = "6.0.1", default-features = false }
 url = "2.5.9"
 http-body = "1"
 http-body-util = "0.1"

@@ -253,24 +253,28 @@ mod tests {
         let mut second_names = first.sans.clone();
         second_names[39] = "zzz.different.example.com".into();
         let second = resource(second_names);
-        // certon bounds names_key by truncation, not a collision-resistant hash.
-        assert_eq!(first.names_key(), second.names_key());
+        // certon 0.8 disambiguates truncated keys with a digest suffix, while
+        // AtomicCertStore still requires lossless keys within MAX_STORAGE_NAME_BYTES.
+        assert_ne!(first.names_key(), second.names_key());
+        assert!(first.names_key().contains("_trunc_v2_"));
         assert!(store.save("fixture", &first).await.is_err());
         assert!(store.save("fixture", &second).await.is_err());
+        assert!(store.load("fixture", &first.names_key()).await.is_err());
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
         // A record written by an earlier backend must not bypass the guard.
+        let legacy_key = &first.sans.join(",")[..MAX_STORAGE_NAME_BYTES];
         let bytes = serde_json::to_vec(&serde_json::json!({
             "version": 1, "resource": first,
             "chain": std::str::from_utf8(&first.certificate_pem).unwrap(),
             "key": std::str::from_utf8(&first.private_key_pem).unwrap(),
         }))
         .unwrap();
-        let path = store.path(&first.names_key()).unwrap();
+        let path = store.path(legacy_key).unwrap();
         super::super::identity_file::publish(&path, &bytes).unwrap();
-        assert!(store.load("fixture", &first.names_key()).await.is_err());
-        assert!(store.has("fixture", &first.names_key()).await.is_err());
-        store.remove("fixture", &first.names_key()).await.unwrap();
-        assert!(!store.has("fixture", &first.names_key()).await.unwrap());
+        assert!(store.load("fixture", legacy_key).await.is_err());
+        assert!(store.has("fixture", legacy_key).await.is_err());
+        store.remove("fixture", legacy_key).await.unwrap();
+        assert!(!store.has("fixture", legacy_key).await.unwrap());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }

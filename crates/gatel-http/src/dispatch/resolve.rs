@@ -1,7 +1,8 @@
 //! Normal requests use Salvo's selection. Canonical lookups use the same
 //! compiled filters and preserve captures without changing the wire URI.
-use super::*;
 use salvo_core::routing::PathParams;
+
+use super::*;
 
 type Selection<'a> = Result<(&'a PreparedSite, &'a PreparedRoute), NoMatch<'a>>;
 
@@ -51,12 +52,22 @@ impl Dispatcher {
     /// The site and route that claim a request, or why none did.
     /// This reference lookup probes configured filesystem predicates synchronously.
     pub fn resolve<'a>(&'a self, request: &Request) -> Selection<'a> {
-        let host = request_host(request);
+        let parsed;
+        let host = if let Some(cached) = request.extensions().get::<crate::proxy::ValidatedAuthority>() {
+            cached.host_str().unwrap_or_default()
+        } else {
+            parsed = crate::proxy::validate_request_authority(request.uri(), request.headers())
+                .ok()
+                .flatten();
+            parsed
+                .as_ref()
+                .map_or("", |a| a.host().trim_start_matches('[').trim_end_matches(']'))
+        };
         let path = gatel_plan::routing_path(request.uri().path()).ok_or(NoMatch::InvalidPath)?;
-        let site = self.checked_site(request, &host, None)?;
+        let site = self.checked_site(request, host, None)?;
         let ip = self.client_ip(request);
         let mut routes = site.routes.iter();
-        while let Some((route, _)) = self.next_candidate(&mut routes, request, ip, &host, &path) {
+        while let Some((route, _)) = self.next_candidate(&mut routes, request, ip, host, &path) {
             if route
                 .filesystem
                 .as_ref()

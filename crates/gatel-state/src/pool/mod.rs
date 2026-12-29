@@ -347,7 +347,7 @@ impl ConnectionPool {
         let slot = self.slot(endpoint);
         let config = slot.admission.policy().config;
 
-        let waiting = slot.waiting.fetch_add(1, Ordering::Relaxed) + 1;
+        let waiting = slot.waiting.fetch_add(1, Ordering::AcqRel) + 1;
         let mut waiting_guard = WaitingGuard {
             slot: Arc::clone(&slot),
             multiplex_waited: false,
@@ -547,7 +547,7 @@ impl Drop for WaitingGuard<'_> {
                 .queue_time
                 .record(end.duration_since(self.started).saturating_sub(self.dial_time));
         }
-        self.slot.waiting.fetch_sub(1, Ordering::Relaxed);
+        self.slot.waiting.fetch_sub(1, Ordering::AcqRel);
         if self.multiplex_waited {
             self.slot.h2.finish_wait(&self.slot);
         }

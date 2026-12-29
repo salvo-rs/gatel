@@ -202,6 +202,8 @@ pub(crate) const ALLOWED: &[(&str, &[&str])] = &[
             "gatel-password",
             // Pure bounded HTTP-date parsing for cache age and Expires.
             "httpdate",
+            // Static extension-to-MIME table for file serving; no I/O.
+            "mime-infer",
             // Relative response URI resolution and same-origin checks; no I/O.
             "url",
             "bytes",
