@@ -72,12 +72,20 @@ pub fn observe(response: &mut Response, measure: Measure) {
             measure.finish(status, chunks.iter().map(|chunk| chunk.len() as u64).sum());
             *response.body_mut() = ResBody::Chunks(chunks);
         }
+        streaming if http_body::Body::is_end_stream(&streaming) => {
+            measure.finish(status, 0);
+            *response.body_mut() = streaming;
+        }
         streaming => {
+            let route = Arc::clone(&measure.route);
             *response.body_mut() = ResBody::Boxed(Box::pin(MeasuredBody {
                 inner: streaming,
+                route,
                 measure: Some(measure),
                 status,
                 sent: 0,
+                completed: false,
+                failed: false,
             }));
         }
     }
@@ -87,19 +95,26 @@ pin_project_lite::pin_project! {
     struct MeasuredBody {
         #[pin]
         inner: ResBody,
+        route: Arc<RouteMetrics>,
         measure: Option<Measure>,
         status: u16,
         sent: u64,
+        completed: bool,
+        failed: bool,
     }
 
     impl PinnedDrop for MeasuredBody {
         fn drop(this: Pin<&mut Self>) {
             let this = this.project();
-            // A body dropped before its end is a request the client abandoned.
-            // Not recording it here would leave the in-flight gauge climbing
-            // for the life of the process.
+            // A body dropped before its end is a request the client abandoned
+            // (or a stream that terminated with an error). Not recording it
+            // here would leave the in-flight gauge climbing for the life of
+            // the process.
             if let Some(measure) = this.measure.take() {
                 measure.finish(*this.status, *this.sent);
+            }
+            if !*this.completed {
+                this.route.abandoned_responses.increment();
             }
         }
     }
@@ -119,15 +134,28 @@ impl http_body::Body for MeasuredBody {
                 if let Some(data) = frame.data_ref() {
                     *this.sent += data.len() as u64;
                 }
+                // A consumer can stop after the final data or trailers frame
+                // once `is_end_stream()` reports true without polling once more
+                // for `None`.
+                if !*this.failed && this.inner.is_end_stream() {
+                    *this.completed = true;
+                    if let Some(measure) = this.measure.take() {
+                        measure.finish(*this.status, *this.sent);
+                    }
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(error))) => {
+                *this.failed = true;
                 if let Some(measure) = this.measure.take() {
                     measure.finish(*this.status, *this.sent);
                 }
                 Poll::Ready(Some(Err(Box::new(error) as salvo_core::BoxedError)))
             }
             Poll::Ready(None) => {
+                if !*this.failed {
+                    *this.completed = true;
+                }
                 if let Some(measure) = this.measure.take() {
                     measure.finish(*this.status, *this.sent);
                 }
@@ -148,6 +176,8 @@ impl http_body::Body for MeasuredBody {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use gatel_observe::Class;
     use http_body::Body as _;
     use salvo_core::http::StatusCode;
@@ -178,6 +208,24 @@ mod tests {
         }
     }
 
+    struct Frames(VecDeque<Result<http_body::Frame<Bytes>, salvo_core::BoxedError>>);
+
+    impl http_body::Body for Frames {
+        type Data = Bytes;
+        type Error = salvo_core::BoxedError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.0.pop_front())
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+
     fn streaming(payload: &'static [u8], status: u16) -> Response {
         response(
             ResBody::Boxed(Box::pin(Streaming(Some(Bytes::from_static(payload))))),
@@ -199,6 +247,7 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(route.in_flight.get(), 0);
         assert_eq!(route.cancelled_before_head.get(), 1);
+        assert_eq!(route.abandoned_responses.get(), 0);
         assert_eq!(route.requests(Class::Success), 0);
     }
 
@@ -209,6 +258,7 @@ mod tests {
         observe(&mut response, Measure::start(Arc::clone(&route)));
         assert_eq!(route.requests(Class::Success), 1);
         assert_eq!(route.cancelled_before_head.get(), 0);
+        assert_eq!(route.abandoned_responses.get(), 0);
         assert_eq!(route.response_bytes.get(), 5);
         assert_eq!(route.in_flight.get(), 0);
     }
@@ -219,6 +269,7 @@ mod tests {
         let mut response = response(ResBody::None, 404);
         observe(&mut response, Measure::start(Arc::clone(&route)));
         assert_eq!(route.requests(Class::ClientError), 1);
+        assert_eq!(route.abandoned_responses.get(), 0);
         assert_eq!(route.response_bytes.get(), 0);
     }
 
@@ -234,10 +285,66 @@ mod tests {
         while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
             frame.unwrap();
         }
+        drop(body);
         assert_eq!(route.requests(Class::Success), 1);
         assert_eq!(route.cancelled_before_head.get(), 0);
+        assert_eq!(route.abandoned_responses.get(), 0);
         assert_eq!(route.response_bytes.get(), 3);
         assert_eq!(route.in_flight.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn stopping_at_end_stream_without_extra_none_poll_is_completed_not_abandoned() {
+        let route = Arc::new(RouteMetrics::default());
+        let frames = VecDeque::from([Ok(http_body::Frame::data(Bytes::from_static(b"done")))]);
+        let mut response = response(ResBody::Boxed(Box::pin(Frames(frames))), 200);
+        observe(&mut response, Measure::start(Arc::clone(&route)));
+        assert_eq!(route.in_flight.get(), 1);
+
+        let mut body = std::mem::take(response.body_mut());
+        let first = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.data_ref().unwrap().as_ref(), b"done");
+        assert!(body.is_end_stream());
+        drop(body);
+
+        assert_eq!(route.in_flight.get(), 0);
+        assert_eq!(route.requests(Class::Success), 1);
+        assert_eq!(route.response_bytes.get(), 4);
+        assert_eq!(route.abandoned_responses.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_error_before_end_of_stream_counts_as_abandoned() {
+        let route = Arc::new(RouteMetrics::default());
+        let frames = VecDeque::from([
+            Ok(http_body::Frame::data(Bytes::from_static(b"part"))),
+            Err(std::io::Error::other("upstream reset").into()),
+        ]);
+        let mut response = response(ResBody::Boxed(Box::pin(Frames(frames))), 200);
+        observe(&mut response, Measure::start(Arc::clone(&route)));
+
+        let mut body = std::mem::take(response.body_mut());
+        assert!(
+            std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        drop(body);
+
+        assert_eq!(route.in_flight.get(), 0);
+        assert_eq!(route.requests(Class::Success), 1);
+        assert_eq!(route.response_bytes.get(), 4);
+        assert_eq!(route.abandoned_responses.get(), 1);
     }
 
     #[test]
@@ -251,6 +358,7 @@ mod tests {
         assert_eq!(route.in_flight.get(), 0, "a dropped body is a finished request");
         assert_eq!(route.requests(Class::Success), 1);
         assert_eq!(route.cancelled_before_head.get(), 0);
+        assert_eq!(route.abandoned_responses.get(), 1);
         assert_eq!(route.response_bytes.get(), 0, "nothing reached the client");
     }
 }

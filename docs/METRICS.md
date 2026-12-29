@@ -148,7 +148,9 @@ Server::sync 时更新，缩容不取消旧请求。h2-streams 是每条新入�
 与上游池独立。请求许可覆盖处理链和响应体生产，升级后的隧道继续占用连接许可。
 达到请求上限会在路由前返回 503，包括同一服务器上的指标路由。按监听器查看
 `gatel_requests_rejected_total`。请求在响应头前被取消时，路由计数
-`gatel_requests_cancelled_before_head_total` 增加，在途数回落。
+`gatel_requests_cancelled_before_head_total` 增加，在途数回落；响应头已生成后，
+若流式响应体在到达流末尾（`is_end_stream` 或最终 `None`）前因客户端断开或正文流错误而提前结束，
+路由计数 `gatel_abandoned_responses_total{site,route}` 增加。
 
 仅 replay 策略下符合缓冲条件的正文按声明长度预留，直到最后一份 Bytes 释放。
 预留不足会在读取和连接后端之前返回 503，H1 关闭连接。未知长度和超出策略缓冲上限的

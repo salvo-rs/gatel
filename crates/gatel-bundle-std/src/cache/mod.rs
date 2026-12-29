@@ -21,10 +21,11 @@
 //! without valid validators still go to the origin without this optimization. There is
 //! no stale-on-error fallback or automatic retry of an invalid 304.
 //!
-//! It does not coalesce. Ten simultaneous requests for one uncached page are
-//! ten requests to the origin — nginx has `proxy_cache_lock` for this, and a
-//! cache that stampedes on a cold start is worth knowing about before it
-//! happens rather than after.
+//! It does not coalesce unless `coalesce=#true` is configured. When enabled, up
+//! to 64 concurrent cold-miss followers per resource wait up to
+//! `min(request_remaining_budget, coalesce-timeout)` for an elected leader to
+//! publish, falling through to the origin on timeout, cancellation, refusal or
+//! `Vary` mismatch.
 //!
 //! Expired entries are reclaimed when something reads them or when the budget
 //! forces an eviction, not by a sweeper. So a cache full of things nobody asks
@@ -43,6 +44,7 @@
 mod age;
 #[cfg(test)]
 mod cancellation;
+mod coalesce;
 mod conditional;
 mod control;
 mod fill;
@@ -80,6 +82,12 @@ struct Fields {
     /// asked it to.
     #[gatel(prop)]
     default_ttl: Option<Duration>,
+    /// Opt-in cold-miss request coalescing (singleflight).
+    #[gatel(prop, default = false)]
+    coalesce: bool,
+    /// Maximum time a coalesced follower waits for the leader to publish.
+    #[gatel(prop, default = Duration::from_secs(5))]
+    coalesce_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -87,6 +95,8 @@ pub struct Config {
     max_size: u64,
     max_entry: u64,
     default_ttl: Option<Duration>,
+    coalesce: bool,
+    coalesce_timeout: Duration,
 }
 
 impl DirectiveConfig for Config {
@@ -97,6 +107,8 @@ impl DirectiveConfig for Config {
             Some(ttl) => hasher.update_duration(ttl),
             None => hasher.update_none(),
         };
+        hasher.update_bool(self.coalesce);
+        hasher.update_duration(self.coalesce_timeout);
     }
 
     fn state_compatibility(&self) -> Option<gatel_model::Fingerprint> {
@@ -122,13 +134,20 @@ impl DirectiveConfig for Config {
             store,
             max_entry: self.max_entry,
             default_ttl: self.default_ttl,
+            coalesce: self.coalesce,
+            coalesce_timeout: self.coalesce_timeout,
         }))
     }
 
     fn describe(&self) -> String {
-        match self.default_ttl {
+        let base = match self.default_ttl {
             Some(ttl) => format!("cache up to {} bytes, {ttl:?} by default", self.max_size),
             None => format!("cache up to {} bytes", self.max_size),
+        };
+        if self.coalesce {
+            format!("{base}, coalescing up to {:?}", self.coalesce_timeout)
+        } else {
+            base
         }
     }
 }
@@ -142,7 +161,7 @@ impl Directive for Cache {
         // store.
         static META: DirectiveMeta = DirectiveMeta::middleware("cache", Phase::Request, Scopes::BOTH)
             .with_effects(&[gatel_plugin_runtime::Effect::CacheLookup])
-            .with_version("17");
+            .with_version("18");
         &META
     }
 
@@ -167,10 +186,20 @@ impl Directive for Cache {
             );
             return None;
         }
+        if fields.coalesce_timeout.is_zero() {
+            diagnostics.error(
+                Code::InvalidValue,
+                node.origin.clone(),
+                "`coalesce-timeout` must be more than nothing; omit `coalesce` to turn coalescing off",
+            );
+            return None;
+        }
         Some(Arc::new(Config {
             max_size: fields.max_size.bytes(),
             max_entry: fields.max_entry.bytes(),
             default_ttl: fields.default_ttl,
+            coalesce: fields.coalesce,
+            coalesce_timeout: fields.coalesce_timeout,
         }))
     }
 }
@@ -179,6 +208,8 @@ struct CacheHandler {
     store: Arc<Store>,
     max_entry: u64,
     default_ttl: Option<Duration>,
+    coalesce: bool,
+    coalesce_timeout: Duration,
 }
 
 impl CacheHandler {
@@ -198,7 +229,14 @@ impl CacheHandler {
     }
 
     /// Replay a stored response.
-    fn serve(&self, entry: &store::Entry, request: &Request, response: &mut Response) {
+    fn serve(
+        &self,
+        entry: &store::Entry,
+        request: &Request,
+        response: &mut Response,
+        from_get_for_head: bool,
+        collapsed: bool,
+    ) {
         response.status_code(StatusCode::from_u16(entry.status).unwrap_or(StatusCode::OK));
         *response.headers_mut() = entry.headers.clone();
         // How long it has been sitting here, plus however long it had already
@@ -209,11 +247,47 @@ impl CacheHandler {
         if let Ok(value) = http::HeaderValue::from_str(&age.to_string()) {
             response.headers_mut().insert(http::header::AGE, value);
         }
-        status_header(
-            response,
-            &format!("hit; ttl={}", entry.ttl.as_secs().saturating_sub(age)),
-        );
-        response.body(cached_body(request, entry.body.clone()));
+        let ttl = entry.ttl.as_secs().saturating_sub(age);
+        if collapsed {
+            status_header(response, &format!("hit; ttl={ttl}; collapsed"));
+        } else {
+            status_header(response, &format!("hit; ttl={ttl}"));
+        }
+        if from_get_for_head {
+            if !response.headers().contains_key(http::header::CONTENT_LENGTH)
+                && !matches!(entry.status, 100..=199 | 204 | 304)
+                && let Ok(len) = http::HeaderValue::from_str(&entry.body.len().to_string())
+            {
+                response.headers_mut().insert(http::header::CONTENT_LENGTH, len);
+            }
+            response.body(ResBody::None);
+        } else {
+            response.body(cached_body(request, entry.body.clone()));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_hit(
+        &self,
+        entry: &store::Entry,
+        decision: conditional::Decision,
+        from_get_for_head: bool,
+        collapsed: bool,
+        request: &Request,
+        depot: &mut Depot,
+        response: &mut Response,
+        ctrl: &mut FlowCtrl,
+    ) {
+        // The terminal is never reached, which is the point.
+        crate::generated(depot);
+        self.serve(entry, request, response, from_get_for_head, collapsed);
+        if decision == conditional::Decision::NotModified {
+            response.status_code(StatusCode::NOT_MODIFIED);
+            *response.body_mut() = ResBody::None;
+            response.headers_mut().remove(http::header::CONTENT_LENGTH);
+            response.headers_mut().remove(http::header::CONTENT_RANGE);
+        }
+        ctrl.skip_rest();
     }
 
     fn lookup(
@@ -235,6 +309,25 @@ impl CacheHandler {
             decision != conditional::Decision::Forward
         })?;
         Some((entry, decision))
+    }
+
+    fn coalesced_lookup(
+        &self,
+        key: &store::Key,
+        request: &Request,
+        policy: &policy::RequestPolicy,
+    ) -> Option<(store::Entry, conditional::Decision, bool)> {
+        if let Some((entry, decision)) = self.lookup(key, request.headers(), policy) {
+            return Some((entry, decision, false));
+        }
+        if request.method() == http::Method::HEAD {
+            let mut get_key = key.clone();
+            get_key.method = "GET".to_owned();
+            if let Some((entry, decision)) = self.lookup(&get_key, request.headers(), policy) {
+                return Some((entry, decision, true));
+            }
+        }
+        None
     }
 }
 
@@ -297,16 +390,7 @@ impl Handler for CacheHandler {
             None
         };
         if let Some((entry, decision)) = self.lookup(&key, request.headers(), &policy) {
-            // The terminal is never reached, which is the point.
-            crate::generated(depot);
-            self.serve(&entry, request, response);
-            if decision == conditional::Decision::NotModified {
-                response.status_code(StatusCode::NOT_MODIFIED);
-                *response.body_mut() = ResBody::None;
-                response.headers_mut().remove(http::header::CONTENT_LENGTH);
-                response.headers_mut().remove(http::header::CONTENT_RANGE);
-            }
-            ctrl.skip_rest();
+            self.finish_hit(&entry, decision, false, false, request, depot, response, ctrl);
             return;
         }
 
@@ -314,6 +398,46 @@ impl Handler for CacheHandler {
             cache_only_miss(request, depot, response, ctrl);
             return;
         }
+
+        let mut leader_guard = None;
+        if self.coalesce
+            && stale.is_none()
+            && policy.may_serve
+            && !matches!(
+                conditional::Condition::parse(request.headers()),
+                conditional::Condition::Forward
+            )
+        {
+            let shard = self.store.index(&key);
+            let flight = coalesce::FlightKey::of(&key);
+            let is_get = request.method() == http::Method::GET;
+            match self.store.coalesce.acquire(shard, flight, is_get) {
+                coalesce::Role::Leader(guard) => {
+                    if self.store.may_have(&key)
+                        && let Some((entry, decision, from_get)) =
+                            self.coalesced_lookup(&key, request, &policy)
+                    {
+                        drop(guard);
+                        self.finish_hit(&entry, decision, from_get, true, request, depot, response, ctrl);
+                        return;
+                    }
+                    leader_guard = Some(guard);
+                }
+                coalesce::Role::Follower(follower) => {
+                    let budget = crate::remaining_budget(depot)
+                        .map_or(self.coalesce_timeout, |rem| rem.min(self.coalesce_timeout));
+                    if follower.wait(budget).await
+                        && let Some((entry, decision, from_get)) =
+                            self.coalesced_lookup(&key, request, &policy)
+                    {
+                        self.finish_hit(&entry, decision, from_get, true, request, depot, response, ctrl);
+                        return;
+                    }
+                }
+                coalesce::Role::Bypass => {}
+            }
+        }
+
         let (revision, stale) = match stale {
             Some((revision, candidate)) => (revision, Some(candidate)),
             None => (self.store.revision(&key), None),
@@ -432,6 +556,8 @@ impl Handler for CacheHandler {
             },
             validating,
         );
+        // Release followers as soon as the entry is visible in `Store`.
+        drop(leader_guard);
 
         status_header(
             response,
@@ -505,6 +631,25 @@ mod tests {
         let (config, diagnostics) = decode(Node::new("cache", origin()));
         assert!(config.is_some(), "{diagnostics}");
         assert!(config.unwrap().describe().contains("cache up to"));
+    }
+
+    #[test]
+    fn coalesce_options_participate_in_state_compatibility_and_reject_zero_timeout() {
+        let default = decode(Node::new("cache", origin())).0.unwrap();
+        let coalesced = decode(
+            Node::new("cache", origin())
+                .with_prop("coalesce", Value::bool(true, origin()))
+                .with_prop("coalesce-timeout", Value::string("2s", origin())),
+        )
+        .0
+        .unwrap();
+        assert_ne!(default.state_compatibility(), coalesced.state_compatibility());
+        assert!(coalesced.describe().contains("coalescing up to 2s"));
+
+        let zero = Node::new("cache", origin())
+            .with_prop("coalesce", Value::bool(true, origin()))
+            .with_prop("coalesce-timeout", Value::string("0s", origin()));
+        assert!(decode(zero).0.is_none());
     }
 
     #[test]

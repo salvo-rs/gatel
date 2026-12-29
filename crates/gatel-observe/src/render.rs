@@ -9,8 +9,11 @@ use std::fmt::Write as _;
 
 use crate::Telemetry;
 use crate::instrument::{BOUNDS, Histogram};
-use crate::metrics::{Attempt, Class, Condition, Metrics, Reload};
+use crate::metrics::{Class, Metrics, Reload};
 use crate::series::Labels;
+
+#[path = "render_upstreams.rs"]
+mod render_upstreams;
 
 /// The content type a scrape expects.
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -25,7 +28,7 @@ pub fn prometheus(telemetry: &Telemetry) -> String {
     telemetry.workers.append(&mut out);
     listeners(metrics, &mut out);
     routes(metrics, &mut out);
-    upstreams(metrics, &mut out);
+    render_upstreams::render(metrics, &mut out);
     sinks(telemetry, &mut out);
     out
 }
@@ -419,6 +422,23 @@ fn routes(metrics: &Metrics, out: &mut String) {
 
     family(
         out,
+        "gatel_abandoned_responses_total",
+        "Responses whose body stream ended in error or was dropped before end-of-stream.",
+        "counter",
+    );
+    for (labels, route) in &series {
+        point(
+            out,
+            "gatel_abandoned_responses_total",
+            SITE_ROUTE,
+            labels,
+            &[],
+            route.abandoned_responses.get(),
+        );
+    }
+
+    family(
+        out,
         "gatel_response_bytes_total",
         "Response body bytes written to clients.",
         "counter",
@@ -447,264 +467,6 @@ fn routes(metrics: &Metrics, out: &mut String) {
             SITE_ROUTE,
             labels,
             &route.duration,
-        );
-    }
-}
-
-fn upstreams(metrics: &Metrics, out: &mut String) {
-    let series = metrics.upstreams.snapshot();
-
-    family(
-        out,
-        "gatel_upstream_attempts_total",
-        "Attempts against a backend, by how each ended. A retried request counts more than once.",
-        "counter",
-    );
-    for (labels, upstream) in &series {
-        for outcome in Attempt::ALL {
-            point(
-                out,
-                "gatel_upstream_attempts_total",
-                UPSTREAM,
-                labels,
-                &[("outcome", outcome.as_str())],
-                upstream.attempts(outcome),
-            );
-        }
-    }
-
-    family(
-        out,
-        "gatel_upstream_endpoints",
-        "Endpoints, by condition, as of the last probe round.",
-        "gauge",
-    );
-    for (labels, upstream) in &series {
-        for condition in Condition::ALL {
-            point(
-                out,
-                "gatel_upstream_endpoints",
-                UPSTREAM,
-                labels,
-                &[("condition", condition.as_str())],
-                upstream.endpoints(condition),
-            );
-        }
-    }
-
-    family(
-        out,
-        "gatel_upstream_pool_connections",
-        "Physical pooled backend connections, by whether one is carrying requests.",
-        "gauge",
-    );
-    for (labels, upstream) in &series {
-        let name = "gatel_upstream_pool_connections";
-        point(
-            out,
-            name,
-            UPSTREAM,
-            labels,
-            &[("state", "idle")],
-            upstream.pool_idle.get(),
-        );
-        point(
-            out,
-            name,
-            UPSTREAM,
-            labels,
-            &[("state", "in_use")],
-            upstream.pool_in_use.get(),
-        );
-    }
-
-    family(
-        out,
-        "gatel_upstream_pool_streams_in_use",
-        "Reserved HTTP/2 backend streams, including requests awaiting a response.",
-        "gauge",
-    );
-    for (labels, upstream) in &series {
-        point(
-            out,
-            "gatel_upstream_pool_streams_in_use",
-            UPSTREAM,
-            labels,
-            &[],
-            upstream.pool_streams_in_use.get(),
-        );
-    }
-
-    family(
-        out,
-        "gatel_upstream_pool_waiting",
-        "Checkouts awaiting capacity or H2 connection setup at census.",
-        "gauge",
-    );
-    for (labels, upstream) in &series {
-        point(
-            out,
-            "gatel_upstream_pool_waiting",
-            UPSTREAM,
-            labels,
-            &[],
-            upstream.pool_waiting.get(),
-        );
-    }
-    family(
-        out,
-        "gatel_upstream_pool_opened",
-        "Connections opened by the current pool at census.",
-        "gauge",
-    );
-    for (labels, upstream) in &series {
-        point(
-            out,
-            "gatel_upstream_pool_opened",
-            UPSTREAM,
-            labels,
-            &[],
-            upstream.pool_opened.get(),
-        );
-    }
-    family(
-        out,
-        "gatel_upstream_pool_reused",
-        "Reuses by the current pool at census.",
-        "gauge",
-    );
-    for (labels, upstream) in &series {
-        point(
-            out,
-            "gatel_upstream_pool_reused",
-            UPSTREAM,
-            labels,
-            &[],
-            upstream.pool_reused.get(),
-        );
-    }
-    family(
-        out,
-        "gatel_upstream_pool_discarded",
-        "Discards by the current pool at census.",
-        "gauge",
-    );
-    for (labels, upstream) in &series {
-        point(
-            out,
-            "gatel_upstream_pool_discarded",
-            UPSTREAM,
-            labels,
-            &[],
-            upstream.pool_discarded.get(),
-        );
-    }
-    family(
-        out,
-        "gatel_upstream_queue_full_total",
-        "Checkouts refused at waiter capacity.",
-        "counter",
-    );
-    for (labels, upstream) in &series {
-        point(
-            out,
-            "gatel_upstream_queue_full_total",
-            UPSTREAM,
-            labels,
-            &[],
-            upstream.queue_full.get(),
-        );
-    }
-    family(
-        out,
-        "gatel_upstream_queue_timeout_total",
-        "Checkouts reaching their queue deadline.",
-        "counter",
-    );
-    for (labels, upstream) in &series {
-        point(
-            out,
-            "gatel_upstream_queue_timeout_total",
-            UPSTREAM,
-            labels,
-            &[],
-            upstream.queue_timeout.get(),
-        );
-    }
-    family(
-        out,
-        "gatel_upstream_retries_total",
-        "Additional attempts started with retry budget.",
-        "counter",
-    );
-    for (labels, upstream) in &series {
-        point(
-            out,
-            "gatel_upstream_retries_total",
-            UPSTREAM,
-            labels,
-            &[],
-            upstream.retries.get(),
-        );
-    }
-    family(
-        out,
-        "gatel_upstream_queue_time_seconds",
-        "Time spent in capacity admission excluding H2 dials.",
-        "histogram",
-    );
-    for (labels, upstream) in &series {
-        histogram(
-            out,
-            "gatel_upstream_queue_time_seconds",
-            UPSTREAM,
-            labels,
-            &upstream.queue_time,
-        );
-    }
-    family(
-        out,
-        "gatel_upstream_lease_time_seconds",
-        "Time from checkout to proxy lease drop.",
-        "histogram",
-    );
-    for (labels, upstream) in &series {
-        histogram(
-            out,
-            "gatel_upstream_lease_time_seconds",
-            UPSTREAM,
-            labels,
-            &upstream.lease_time,
-        );
-    }
-    family(
-        out,
-        "gatel_upstream_head_time_seconds",
-        "Time from send to receipt of response headers.",
-        "histogram",
-    );
-    for (labels, upstream) in &series {
-        histogram(
-            out,
-            "gatel_upstream_head_time_seconds",
-            UPSTREAM,
-            labels,
-            &upstream.head_time,
-        );
-    }
-    family(
-        out,
-        "gatel_upstream_duration_seconds",
-        "Time from dialling a backend to its response head.",
-        "histogram",
-    );
-    for (labels, upstream) in &series {
-        histogram(
-            out,
-            "gatel_upstream_duration_seconds",
-            UPSTREAM,
-            labels,
-            &upstream.duration,
         );
     }
 }

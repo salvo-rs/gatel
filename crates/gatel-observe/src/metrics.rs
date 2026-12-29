@@ -223,6 +223,7 @@ pub struct Route {
     pub response_bytes: Counter,
     pub in_flight: Gauge,
     pub cancelled_before_head: Counter,
+    pub abandoned_responses: Counter,
 }
 
 impl Route {

@@ -51,6 +51,8 @@ async fn validate(store: &Arc<Store>, path: &str, conditional: bool, status: Opt
         store: store.clone(),
         max_entry: 1024,
         default_ttl: None,
+        coalesce: false,
+        coalesce_timeout: Duration::from_secs(5),
     });
     let mut request = Request::default();
     *request.uri_mut() = format!("http://example.com/{path}").parse().unwrap();
@@ -171,6 +173,8 @@ async fn aborting_body_collection_releases_body_and_retires_only_observed_copy()
                 store: store.clone(),
                 max_entry: 1024,
                 default_ttl: None,
+                coalesce: false,
+                coalesce_timeout: Duration::from_secs(5),
             });
             let mut request = Request::default();
             *request.uri_mut() = "http://example.com/".parse().unwrap();

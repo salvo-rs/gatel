@@ -187,6 +187,7 @@ impl Contents {
 #[derive(Debug)]
 pub struct Store {
     pub(super) fills: Arc<super::fill::Budget>,
+    pub(super) coalesce: super::coalesce::Coalescer,
     /// Every copy of a resource, by base key and then by `Vary` signature.
     ///
     /// Two levels because `Vary` is a property of the *response*: the headers
@@ -194,10 +195,10 @@ pub struct Store {
     /// resource has been seen once.
     contents: [Mutex<Contents>; 16],
     hash: RandomState,
-    // Only publishers can increase the global charge or lock two shards.
-    // Readers, expiry and invalidation always take exactly one shard.
+    // Serializes cross-shard eviction on the slow path (`publish -> shard`).
+    // Fits reserve bytes via atomic CAS under a single shard lock.
     publish: Mutex<()>,
-    /// Stored payload/header bytes, updated under the contents lock.
+    /// Stored payload/header bytes, bounded by `max_bytes`.
     bytes: AtomicU64,
     max_bytes: u64,
     clock: AtomicU64,
@@ -210,11 +211,27 @@ impl Store {
     fn shard(&self, scheme: &str, host: &str, target: &str) -> usize {
         self.hash.hash_one((scheme, host, target)) as usize % self.contents.len()
     }
-    fn index(&self, key: &Key) -> usize {
+
+    pub(super) fn index(&self, key: &Key) -> usize {
         self.shard(&key.scheme, &key.host, &key.target)
     }
+
     fn lock(&self, index: usize) -> std::sync::MutexGuard<'_, Contents> {
         self.contents[index].lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Lightweight presence check without touching hit/miss counters.
+    pub(super) fn may_have(&self, key: &Key) -> bool {
+        let contents = self.lock(self.index(key));
+        if contents.held.contains_key(key) {
+            return true;
+        }
+        if key.method == "HEAD" {
+            let mut get_key = key.clone();
+            get_key.method = "GET".to_owned();
+            return contents.held.contains_key(&get_key);
+        }
+        false
     }
 
     pub(super) fn observe(&self, key: &Key, headers: &http::HeaderMap) -> Option<Observed> {
@@ -250,7 +267,7 @@ impl Store {
             return;
         };
         let old = copies.remove(index);
-        self.bytes.fetch_sub(old.weight, Ordering::Relaxed);
+        self.bytes.fetch_sub(old.weight, Ordering::AcqRel);
         if copies.is_empty() {
             contents.held.remove(&observed.key);
             contents.vary.remove(&observed.key);
@@ -262,6 +279,7 @@ impl Store {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             fills: Arc::new(super::fill::Budget::new(max_bytes)),
+            coalesce: super::coalesce::Coalescer::default(),
             contents: Default::default(),
             hash: RandomState::new(),
             publish: Mutex::new(()),
@@ -289,7 +307,7 @@ impl Store {
             .position(|copy| copy.signature == signature && !copy.entry.is_fresh())?;
         let held = copies.remove(index);
         let fill = self.fills.reserve(held.entry.body.len() as u64);
-        self.bytes.fetch_sub(held.weight, Ordering::Relaxed);
+        self.bytes.fetch_sub(held.weight, Ordering::AcqRel);
         if copies.is_empty() {
             contents.held.remove(key);
             contents.vary.remove(key);
@@ -346,7 +364,7 @@ impl Store {
             false
         });
         if freed > 0 {
-            self.bytes.fetch_sub(freed, Ordering::Relaxed);
+            self.bytes.fetch_sub(freed, Ordering::AcqRel);
         }
 
         let now = self.clock.fetch_add(1, Ordering::Relaxed);
@@ -393,7 +411,8 @@ impl Store {
 
     /// Invalidate all method and variant copies, including in-flight fills.
     pub fn invalidate(&self, key: &Key) {
-        let mut contents = self.lock(self.index(key));
+        let index = self.index(key);
+        let mut contents = self.lock(index);
         let resource = Resource::of(key);
         contents.pending.remove(&resource);
         let mut freed = 0;
@@ -410,7 +429,12 @@ impl Store {
             }
         });
         contents.vary.retain(|candidate, _| !resource.matches(candidate));
-        self.bytes.fetch_sub(freed, Ordering::Relaxed);
+        if freed > 0 {
+            self.bytes.fetch_sub(freed, Ordering::AcqRel);
+        }
+        drop(contents);
+        self.coalesce
+            .invalidate(index, &key.scheme, &key.host, &key.target);
     }
 
     #[cfg(test)]
@@ -423,6 +447,104 @@ impl Store {
         entry: Entry,
     ) -> bool {
         self.put_guarded(&revision, key, signature, vary, entry, false)
+    }
+
+    fn can_publish(
+        contents: &Contents,
+        revision: &Revision<'_>,
+        key: &Key,
+        signature: &str,
+        vary: &[String],
+        only_if_absent: bool,
+    ) -> bool {
+        if !revision.resource.matches(key)
+            || !contents
+                .pending
+                .get_key_value(&revision.resource)
+                .is_some_and(|(active, _)| Arc::ptr_eq(active, &revision.resource))
+        {
+            return false;
+        }
+        !(only_if_absent
+            && (contents.vary.get(key).is_some_and(|old| old != vary)
+                || contents
+                    .held
+                    .get(key)
+                    .is_some_and(|copies| copies.iter().any(|copy| copy.signature == signature))))
+    }
+
+    fn superseded_weight(contents: &Contents, key: &Key, signature: &str, changed: bool) -> u64 {
+        contents.held.get(key).map_or(0, |copies| {
+            copies
+                .iter()
+                .filter(|copy| changed || copy.signature == signature)
+                .map(|copy| copy.weight)
+                .sum()
+        })
+    }
+
+    fn remove_superseded(contents: &mut Contents, key: &Key, signature: &str, changed: bool) -> u64 {
+        let mut freed = 0;
+        let Contents { held, lru, .. } = contents;
+        if let Some(copies) = held.get_mut(key) {
+            copies.retain(|copy| {
+                if !changed && copy.signature != signature {
+                    return true;
+                }
+                freed += copy.weight;
+                lru.remove(&copy.used);
+                false
+            });
+        }
+        freed
+    }
+
+    fn try_reserve_bytes(&self, need: u64) -> bool {
+        if need == 0 {
+            return true;
+        }
+        let mut current = self.bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(need) else {
+                return false;
+            };
+            if next > self.max_bytes {
+                return false;
+            }
+            match self
+                .bytes
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn insert_held(
+        &self,
+        contents: &mut Contents,
+        key: Key,
+        signature: String,
+        vary: Vec<String>,
+        entry: Entry,
+        weight: u64,
+    ) {
+        contents.vary.insert(key.clone(), vary);
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        let key = contents
+            .held
+            .get_key_value(&key)
+            .map(|(existing, _)| Arc::clone(existing))
+            .unwrap_or_else(|| Arc::new(key));
+        contents.lru.insert(now, Arc::clone(&key));
+        contents.held.entry(key).or_default().push(Held {
+            identity: Arc::new(()),
+            entry,
+            weight,
+            signature,
+            used: now,
+        });
     }
 
     pub(super) fn put_guarded(
@@ -441,138 +563,53 @@ impl Store {
             return false;
         }
 
-        let _publisher = self.publish.lock().unwrap_or_else(|p| p.into_inner());
+        // Fast path: lock only the target shard and adjust `self.bytes` via
+        // atomic fetch_sub / CAS when no cross-shard eviction is needed.
         let index = self.index(&key);
         let mut contents = self.lock(index);
-        if !revision.resource.matches(&key)
-            || !contents
-                .pending
-                .get_key_value(&revision.resource)
-                .is_some_and(|(active, _)| Arc::ptr_eq(active, &revision.resource))
-        {
+        if !Self::can_publish(&contents, revision, &key, &signature, &vary, only_if_absent) {
             return false;
         }
-        if only_if_absent
-            && (contents.vary.get(&key).is_some_and(|old| old != &vary)
-                || contents
-                    .held
-                    .get(&key)
-                    .is_some_and(|copies| copies.iter().any(|copy| copy.signature == signature)))
-        {
-            return false;
-        }
-        // Credit replaced variants before reserving the incoming copy.
         let changed = contents.vary.get(&key).is_some_and(|old| old != &vary);
-        let Contents { held, lru, .. } = &mut *contents;
-        if let Some(copies) = held.get_mut(&key) {
-            copies.retain(|copy| {
-                if !changed && copy.signature != signature {
-                    return true;
-                }
-                self.bytes.fetch_sub(copy.weight, Ordering::Relaxed);
-                lru.remove(&copy.used);
-                false
-            });
+        let freed = Self::superseded_weight(&contents, &key, &signature, changed);
+        if weight <= freed {
+            let delta = freed - weight;
+            if delta > 0 {
+                self.bytes.fetch_sub(delta, Ordering::AcqRel);
+            }
+            Self::remove_superseded(&mut contents, &key, &signature, changed);
+            self.insert_held(&mut contents, key, signature, vary, entry, weight);
+            return true;
         }
-        self.make_room(index, &mut contents, weight);
-        contents.vary.insert(key.clone(), vary);
-        let now = self.clock.fetch_add(1, Ordering::Relaxed);
-        let key = contents
-            .held
-            .get_key_value(&key)
-            .map(|(key, _)| key.clone())
-            .unwrap_or_else(|| Arc::new(key));
-        contents.lru.insert(now, key.clone());
-        contents.held.entry(key).or_default().push(Held {
-            identity: Arc::new(()),
-            entry,
-            weight,
-            signature,
-            used: now,
-        });
-        self.bytes.fetch_add(weight, Ordering::Relaxed);
+        if self.try_reserve_bytes(weight - freed) {
+            Self::remove_superseded(&mut contents, &key, &signature, changed);
+            self.insert_held(&mut contents, key, signature, vary, entry, weight);
+            return true;
+        }
+        // Slow path: drop the shard lock before acquiring `publish` so lock
+        // ordering (`publish -> shard`) is never inverted.
+        drop(contents);
+
+        let _publisher = self.publish.lock().unwrap_or_else(|p| p.into_inner());
+        let mut contents = self.lock(index);
+        if !Self::can_publish(&contents, revision, &key, &signature, &vary, only_if_absent) {
+            return false;
+        }
+        let changed = contents.vary.get(&key).is_some_and(|old| old != &vary);
+        let freed = Self::remove_superseded(&mut contents, &key, &signature, changed);
+        if freed > 0 {
+            self.bytes.fetch_sub(freed, Ordering::AcqRel);
+        }
+        for _ in 0..2 {
+            self.make_room(index, &mut contents, weight);
+            if self.try_reserve_bytes(weight) {
+                self.insert_held(&mut contents, key, signature, vary, entry, weight);
+                return true;
+            }
+        }
+        self.make_room_pinned(index, &mut contents, weight);
+        self.insert_held(&mut contents, key, signature, vary, entry, weight);
         true
-    }
-
-    // Merge the heads of the per-shard LRU indexes. Hits can only advance
-    // these positions while publication is serialized. Recheck a stale head
-    // before evicting. The usual path holds at most two shards at once.
-    fn make_room(&self, own: usize, contents: &mut Contents, incoming: u64) {
-        use std::cmp::Reverse;
-        use std::collections::BinaryHeap;
-        let fits = || self.bytes.load(Ordering::Relaxed) <= self.max_bytes - incoming;
-        if fits() {
-            return;
-        }
-        let mut heads = BinaryHeap::with_capacity(self.contents.len());
-        let head = |shard: &Contents| shard.lru.keys().next().copied();
-        for i in 0..self.contents.len() {
-            let first = if i == own {
-                head(contents)
-            } else {
-                head(&self.lock(i))
-            };
-            if let Some(tick) = first {
-                heads.push(Reverse((tick, i)));
-            }
-        }
-        let mut stale = 0;
-        while !fits() {
-            // A small, constantly accessed cache may move every sampled head.
-            // Guarantee progress after two stale passes by pinning the heads
-            // just long enough to evict one copy. No other writer can nest locks.
-            if stale >= self.contents.len() * 2 {
-                let mut pinned: Vec<_> = (0..self.contents.len())
-                    .filter(|&i| i != own)
-                    .map(|i| self.lock(i))
-                    .collect();
-                let oldest = pinned
-                    .iter_mut()
-                    .map(|s| &mut **s)
-                    .chain(std::iter::once(&mut *contents))
-                    .filter_map(|shard| head(shard).map(|tick| (tick, shard)))
-                    .min_by_key(|(tick, _)| *tick);
-                if let Some((tick, shard)) = oldest
-                    && !fits()
-                {
-                    self.evict(shard, tick);
-                }
-                stale = 0;
-                continue;
-            }
-            let Some(Reverse((tick, i))) = heads.pop() else {
-                break;
-            };
-            let mut other;
-            let shard = if i == own {
-                &mut *contents
-            } else {
-                other = self.lock(i);
-                &mut *other
-            };
-            if head(shard) == Some(tick) && !fits() {
-                self.evict(shard, tick);
-                stale = 0;
-            } else {
-                stale += 1;
-            }
-            if let Some(next) = head(shard) {
-                heads.push(Reverse((next, i)));
-            }
-        }
-    }
-
-    fn evict(&self, shard: &mut Contents, tick: u64) {
-        let key = shard.lru.remove(&tick).unwrap();
-        let copies = shard.held.get_mut(&key).unwrap();
-        let position = copies.iter().position(|copy| copy.used == tick).unwrap();
-        let old = copies.swap_remove(position);
-        self.bytes.fetch_sub(old.weight, Ordering::Relaxed);
-        self.evictions.fetch_add(1, Ordering::Relaxed);
-        if copies.is_empty() {
-            shard.held.remove(&key);
-            shard.vary.remove(key.as_ref());
-        }
     }
 
     pub fn held_bytes(&self) -> u64 {
@@ -596,10 +633,6 @@ impl Store {
     }
 }
 
-#[cfg(test)]
-#[path = "eviction_tests.rs"]
-mod eviction_tests;
-
 /// The signature a request has for a given `Vary` list.
 ///
 /// A header the request does not send is recorded as absent rather than
@@ -622,533 +655,11 @@ pub fn signature(headers: &http::HeaderMap, vary: &[String]) -> String {
     hasher.finish().to_string()
 }
 
+#[path = "eviction.rs"]
+mod eviction;
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entry(body: &str, ttl: Duration) -> Entry {
-        Entry {
-            status: 200,
-            headers: http::HeaderMap::new(),
-            body: Bytes::from(body.to_string()),
-            stored: Instant::now(),
-            ttl,
-            age_on_arrival: Duration::ZERO,
-        }
-    }
-
-    fn key(target: &str) -> Key {
-        Key::new(&http::Method::GET, "http", "example.com", target)
-    }
-
-    const MINUTE: Duration = Duration::from_secs(60);
-
-    #[test]
-    fn retirement_discards_only_observed_identity_and_cancels_old_fills() {
-        let store = Store::new(4096);
-        let headers = http::HeaderMap::new();
-        store.put(key("/a"), String::new(), vec![], entry("old", MINUTE));
-        let observed = store.observe(&key("/a"), &headers);
-        // Access changes LRU state, not representation identity.
-        assert!(store.get(&key("/a"), "").is_some());
-        let revision = store.revision(&key("/a"));
-        drop(store.retire_on_drop(observed));
-        assert_eq!(store.len(), 0);
-        assert_eq!(store.remembered_resources(), 0);
-        assert_eq!(store.bytes.load(Ordering::Relaxed), 0);
-        assert!(!store.put_if_current(revision, key("/a"), String::new(), vec![], entry("late", MINUTE)));
-
-        store.put(key("/a"), String::new(), vec![], entry("old", MINUTE));
-        let observed = store.observe(&key("/a"), &headers);
-        store.put(key("/a"), String::new(), vec![], entry("replacement", MINUTE));
-        let revision = store.revision(&key("/a"));
-        let bytes = store.bytes.load(Ordering::Relaxed);
-        drop(store.retire_on_drop(observed));
-        assert_eq!(store.get(&key("/a"), "").unwrap().body, "replacement");
-        assert_eq!(store.bytes.load(Ordering::Relaxed), bytes);
-        assert!(Arc::ptr_eq(
-            &store.revision(&key("/a")).resource,
-            &revision.resource
-        ));
-
-        let vary = vec!["accept-language".to_owned()];
-        let mut english = http::HeaderMap::new();
-        english.insert("accept-language", "en".parse().unwrap());
-        let mut french = http::HeaderMap::new();
-        french.insert("accept-language", "fr".parse().unwrap());
-        for (headers, body) in [(&english, "English"), (&french, "French")] {
-            store.put(
-                key("/vary"),
-                signature(headers, &vary),
-                vary.clone(),
-                entry(body, MINUTE),
-            );
-        }
-        let observed = store.observe(&key("/vary"), &english);
-        drop(store.retire_on_drop(observed));
-        assert!(store.get_matching(&key("/vary"), &english, |_| true).is_none());
-        assert_eq!(
-            store.get_matching(&key("/vary"), &french, |_| true).unwrap().body,
-            "French"
-        );
-        assert_eq!(store.vary_for(&key("/vary")), Some(vary));
-    }
-
-    #[test]
-    fn taken_stale_candidate_cannot_overwrite_a_concurrent_replacement_or_invalidation() {
-        let store = Store::new(4096);
-        store.put(
-            key("/a"),
-            String::new(),
-            Vec::new(),
-            entry("stale", Duration::ZERO),
-        );
-        let (revision, _, _fill) = store.take_stale(&key("/a"), &http::HeaderMap::new()).unwrap();
-        assert_eq!(store.held_bytes(), 0);
-        store.put(key("/a"), String::new(), Vec::new(), entry("new", MINUTE));
-        assert!(!store.put_guarded(
-            &revision,
-            key("/a"),
-            String::new(),
-            Vec::new(),
-            entry("old304", MINUTE),
-            true
-        ));
-        assert_eq!(store.get(&key("/a"), "").unwrap().body, "new");
-        store.invalidate(&key("/a"));
-        assert!(!store.put_guarded(
-            &revision,
-            key("/a"),
-            String::new(),
-            Vec::new(),
-            entry("old304", MINUTE),
-            true
-        ));
-    }
-
-    #[test]
-    fn empty_responses_and_large_metadata_cannot_escape_the_budget() {
-        let store = Store::new(1024);
-        for index in 0..1000 {
-            store.put(
-                key(&format!("/empty/{index}")),
-                String::new(),
-                Vec::new(),
-                entry("", MINUTE),
-            );
-            assert!(store.held_bytes() <= 1024);
-            assert!(store.len() <= 4);
-            assert_eq!(store.remembered_resources(), store.len());
-        }
-        assert!(store.evictions.load(Ordering::Relaxed) > 0);
-        let before = store.held_bytes();
-        for (target, signature, vary) in [
-            (format!("/{}", "x".repeat(2048)), String::new(), Vec::new()),
-            ("/sig".to_owned(), "s".repeat(2048), Vec::new()),
-            ("/vary".to_owned(), String::new(), vec!["x".repeat(2048)]),
-        ] {
-            assert!(!store.put_if_current(
-                store.revision(&key(&target)),
-                key(&target),
-                signature,
-                vary,
-                entry("", MINUTE)
-            ));
-            assert_eq!(
-                store.held_bytes(),
-                before,
-                "refused entries must not evict existing data"
-            );
-        }
-    }
-
-    #[test]
-    fn http_and_https_entries_and_invalidation_are_isolated() {
-        let store = Store::new(1024);
-        let http = Key::new(&http::Method::GET, "http", "example.com", "/");
-        let https = Key::new(&http::Method::GET, "https", "example.com", "/");
-        store.put(http.clone(), String::new(), Vec::new(), entry("plain", MINUTE));
-        store.put(https.clone(), String::new(), Vec::new(), entry("secure", MINUTE));
-        assert_eq!(store.get(&http, "").unwrap().body, "plain");
-        assert_eq!(store.get(&https, "").unwrap().body, "secure");
-        store.invalidate(&http);
-        assert!(store.get(&http, "").is_none());
-        assert_eq!(store.get(&https, "").unwrap().body, "secure");
-    }
-
-    #[test]
-    fn invalidation_only_cancels_fills_for_the_effective_uri() {
-        let store = Store::new(16_384);
-        let old = store.revision(&key("/a"));
-        let other = store.revision(&key("/b"));
-        let head = Key::new(&http::Method::HEAD, "http", "example.com", "/a");
-        let old_head = store.revision(&head);
-        store.invalidate(&key("/a"));
-        let new = store.revision(&key("/a"));
-        let sibling = store.revision(&head);
-        drop(old_head);
-        drop(sibling);
-        assert!(!store.put_if_current(old, key("/a"), String::new(), vec![], entry("old", MINUTE)));
-        assert!(store.put_if_current(other, key("/b"), String::new(), vec![], entry("other", MINUTE)));
-        assert!(store.put_if_current(new, key("/a"), String::new(), vec![], entry("fresh", MINUTE)));
-        assert!((0..store.contents.len()).all(|i| store.lock(i).pending.is_empty()));
-    }
-
-    #[test]
-    fn a_mixed_batch_only_rejects_the_invalidated_quarter() {
-        let store = Store::new(1_000_000);
-        let pending: Vec<_> = (0..128)
-            .map(|index| {
-                let key = key(&format!("/{index}"));
-                (store.revision(&key), key)
-            })
-            .collect();
-        for (_, key) in pending.iter().step_by(4) {
-            store.invalidate(key);
-        }
-        for (index, (revision, key)) in pending.into_iter().enumerate() {
-            assert_eq!(
-                store.put_if_current(revision, key, String::new(), vec![], entry("body", MINUTE)),
-                index % 4 != 0
-            );
-        }
-        assert_eq!(store.len(), 96);
-        assert!((0..store.contents.len()).all(|i| store.lock(i).pending.is_empty()));
-    }
-
-    #[test]
-    fn cancelled_fills_and_unseen_invalidations_leave_no_uri_records() {
-        let store = Store::new(1024);
-        for index in 0..10_000 {
-            let uri = key(&format!("/{index}"));
-            drop(store.revision(&uri));
-            store.invalidate(&uri);
-        }
-        assert!((0..store.contents.len()).all(|i| store.lock(i).pending.is_empty()));
-    }
-
-    #[test]
-    fn invalidation_removes_all_methods_and_prevents_old_fills_without_tombstones() {
-        let store = Store::new(1024);
-        let before = store.revision(&key("/a"));
-        store.put(key("/a"), String::new(), Vec::new(), entry("get", MINUTE));
-        let head = Key::new(&http::Method::HEAD, "http", "example.com", "/a");
-        store.put(head.clone(), String::new(), Vec::new(), entry("head", MINUTE));
-        store.put(key("/b"), String::new(), Vec::new(), entry("other", MINUTE));
-        store.invalidate(&key("/a"));
-        assert!(store.get(&key("/a"), "").is_none());
-        assert!(store.get(&head, "").is_none());
-        assert_eq!(
-            store.held_bytes(),
-            entry("other", MINUTE).weight(&key("/b"), "", &[])
-        );
-        assert_eq!(store.remembered_resources(), 1);
-        assert!(!store.put_if_current(
-            before,
-            key("/a"),
-            String::new(),
-            Vec::new(),
-            entry("stale", MINUTE)
-        ));
-        let empty_revision = store.revision(&key("/not-yet-stored"));
-        store.invalidate(&key("/not-yet-stored"));
-        assert!(!store.put_if_current(
-            empty_revision,
-            key("/not-yet-stored"),
-            String::new(),
-            Vec::new(),
-            entry("stale", MINUTE)
-        ));
-        assert!(store.put_if_current(
-            store.revision(&key("/a")),
-            key("/a"),
-            String::new(),
-            Vec::new(),
-            entry("new", MINUTE)
-        ));
-    }
-
-    #[test]
-    fn vary_keys_include_all_raw_values_and_changed_dimensions_replace_old_copies() {
-        let vary = vec!["x-variant".to_owned()];
-        let mut first = http::HeaderMap::new();
-        first.append("x-variant", http::HeaderValue::from_static("common"));
-        first.append("x-variant", http::HeaderValue::from_static("one"));
-        let mut second = first.clone();
-        second.remove("x-variant");
-        second.append("x-variant", http::HeaderValue::from_static("common"));
-        second.append("x-variant", http::HeaderValue::from_static("two"));
-        assert_ne!(signature(&first, &vary), signature(&second, &vary));
-        second.insert("x-variant", http::HeaderValue::from_bytes(b"\xff").unwrap());
-        assert_ne!(
-            signature(&second, &vary),
-            signature(&http::HeaderMap::new(), &vary)
-        );
-        let store = Store::new(1024);
-        store.put(
-            key("/a"),
-            signature(&first, &vary),
-            vary,
-            entry("private", MINUTE),
-        );
-        store.put(key("/a"), String::new(), Vec::new(), entry("public", MINUTE));
-        assert_eq!(store.len(), 1);
-        assert_eq!(
-            store.held_bytes(),
-            entry("public", MINUTE).weight(&key("/a"), "", &[])
-        );
-        assert_eq!(
-            store.get_matching(&key("/a"), &first, |_| true).unwrap().body,
-            "public"
-        );
-    }
-
-    #[test]
-    fn concurrent_vary_replacement_and_lookup_keep_metadata_and_body_together() {
-        let store = std::sync::Arc::new(Store::new(1024));
-        let reader = store.clone();
-        let task = std::thread::spawn(move || {
-            for _ in 0..2000 {
-                if let Some(found) = reader.get_matching(&key("/race"), &http::HeaderMap::new(), |_| true) {
-                    assert_eq!(found.body, "public");
-                }
-            }
-        });
-        for _ in 0..1000 {
-            let vary = vec!["x-variant".to_owned()];
-            let mut headers = http::HeaderMap::new();
-            headers.insert("x-variant", http::HeaderValue::from_static("secret"));
-            store.put(
-                key("/race"),
-                signature(&headers, &vary),
-                vary,
-                entry("private", MINUTE),
-            );
-            store.put(key("/race"), String::new(), Vec::new(), entry("public", MINUTE));
-        }
-        task.join().unwrap();
-        assert_eq!(store.remembered_resources(), 1);
-        assert_eq!(store.len(), 1);
-        assert_eq!(
-            store.held_bytes(),
-            entry("public", MINUTE).weight(&key("/race"), "", &[])
-        );
-    }
-
-    #[test]
-    fn age_includes_upstream_and_rejected_candidates_are_misses() {
-        let mut old = entry("old", MINUTE);
-        old.age_on_arrival = Duration::from_secs(60);
-        assert!(!old.is_fresh());
-        old.age_on_arrival = Duration::MAX;
-        assert!(!old.is_fresh());
-        let store = Store::new(1024);
-        store.put(key("/a"), String::new(), Vec::new(), entry("hello", MINUTE));
-        assert!(
-            store
-                .get_matching(&key("/a"), &http::HeaderMap::new(), |_| false)
-                .is_none()
-        );
-        assert_eq!(store.hits.load(Ordering::Relaxed), 0);
-        assert_eq!(store.misses.load(Ordering::Relaxed), 1);
-        assert!(store.get(&key("/a"), "").is_some());
-    }
-
-    #[test]
-    fn what_was_put_comes_back() {
-        let store = Store::new(1024);
-        store.put(key("/a"), String::new(), Vec::new(), entry("hello", MINUTE));
-        assert_eq!(store.get(&key("/a"), "").unwrap().body, "hello");
-        assert_eq!(store.hits.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn a_stale_entry_is_dropped_rather_than_served() {
-        let store = Store::new(1024);
-        store.put(key("/a"), String::new(), Vec::new(), entry("old", Duration::ZERO));
-        assert!(store.get(&key("/a"), "").is_none());
-        assert_eq!(store.held_bytes(), 0, "and its bytes are given back");
-        assert!(store.is_empty());
-    }
-
-    #[test]
-    fn two_hosts_are_two_entries() {
-        let store = Store::new(1024);
-        store.put(
-            Key::new(&http::Method::GET, "http", "one.example", "/"),
-            String::new(),
-            Vec::new(),
-            entry("one", MINUTE),
-        );
-        store.put(
-            Key::new(&http::Method::GET, "http", "two.example", "/"),
-            String::new(),
-            Vec::new(),
-            entry("two", MINUTE),
-        );
-        assert_eq!(
-            store
-                .get(&Key::new(&http::Method::GET, "http", "TWO.EXAMPLE", "/"), "")
-                .unwrap()
-                .body,
-            "two",
-            "and a host matches whatever case it was written in"
-        );
-    }
-
-    #[test]
-    fn two_signatures_of_one_resource_are_two_copies() {
-        // What `Vary` is for: a gzip copy and a plain copy of one page, each
-        // served to the client that asked for it.
-        let store = Store::new(1024);
-        let vary = vec!["accept-encoding".to_string()];
-        store.put(
-            key("/a"),
-            "gzip".into(),
-            vary.clone(),
-            entry("compressed", MINUTE),
-        );
-        store.put(key("/a"), "none".into(), vary.clone(), entry("plain", MINUTE));
-
-        assert_eq!(store.get(&key("/a"), "gzip").unwrap().body, "compressed");
-        assert_eq!(store.get(&key("/a"), "none").unwrap().body, "plain");
-        assert!(store.get(&key("/a"), "br").is_none());
-        assert_eq!(store.vary_for(&key("/a")), Some(vary));
-    }
-
-    #[test]
-    fn storing_the_same_copy_twice_replaces_it_rather_than_growing() {
-        let store = Store::new(1024);
-        store.put(key("/a"), String::new(), Vec::new(), entry("first", MINUTE));
-        let after_one = store.held_bytes();
-        store.put(key("/a"), String::new(), Vec::new(), entry("secnd", MINUTE));
-
-        assert_eq!(store.get(&key("/a"), "").unwrap().body, "secnd");
-        assert_eq!(store.held_bytes(), after_one, "one copy, not two");
-        assert_eq!(store.len(), 1);
-    }
-
-    #[test]
-    fn the_budget_is_in_bytes_and_is_kept() {
-        let store = Store::new(1024);
-        for index in 0..20 {
-            store.put(
-                key(&format!("/{index}")),
-                String::new(),
-                Vec::new(),
-                entry("0123456789", MINUTE),
-            );
-        }
-        assert!(
-            store.held_bytes() <= 1024,
-            "held {} against a budget of 1024",
-            store.held_bytes()
-        );
-        assert!(store.evictions.load(Ordering::Relaxed) > 0);
-    }
-
-    #[test]
-    fn what_is_used_survives_what_is_not() {
-        let budget = 4 * entry("0123456789", MINUTE).weight(&key("/filler0"), "", &[]);
-        let store = Store::new(budget);
-        store.put(
-            key("/keep"),
-            String::new(),
-            Vec::new(),
-            entry("0123456789", MINUTE),
-        );
-        store.put(
-            key("/drop"),
-            String::new(),
-            Vec::new(),
-            entry("0123456789", MINUTE),
-        );
-        // Touching one makes the other the least recently used.
-        assert!(store.get(&key("/keep"), "").is_some());
-
-        // The budget holds four of these, so filling it to five forces
-        // exactly one eviction — which is what makes this a test of *which*
-        // one rather than of how many.
-        for index in 0..3 {
-            store.put(
-                key(&format!("/filler{index}")),
-                String::new(),
-                Vec::new(),
-                entry("0123456789", MINUTE),
-            );
-        }
-        assert!(
-            store.get(&key("/keep"), "").is_some(),
-            "the one that was being used should have survived"
-        );
-        assert!(
-            store.get(&key("/drop"), "").is_none(),
-            "and the one that was not should be the one that went"
-        );
-    }
-
-    #[test]
-    fn something_larger_than_the_whole_budget_is_refused() {
-        // Making room for it would empty the cache for one response.
-        let store = Store::new(16);
-        store.put(
-            key("/big"),
-            String::new(),
-            Vec::new(),
-            entry(&"x".repeat(100), MINUTE),
-        );
-        assert!(store.is_empty());
-        assert_eq!(store.held_bytes(), 0);
-    }
-
-    #[test]
-    fn a_header_that_is_absent_does_not_collide_with_one_that_is_present() {
-        let vary = vec!["accept-encoding".to_string()];
-        let mut with = http::HeaderMap::new();
-        with.insert("accept-encoding", http::HeaderValue::from_static("gzip"));
-        assert_ne!(signature(&with, &vary), signature(&http::HeaderMap::new(), &vary));
-    }
-}
-
+#[path = "eviction_tests.rs"]
+mod eviction_tests;
 #[cfg(test)]
-mod leak_tests {
-    use super::*;
-
-    fn entry(ttl: Duration) -> Entry {
-        Entry {
-            status: 200,
-            headers: http::HeaderMap::new(),
-            body: Bytes::from_static(b"x"),
-            stored: Instant::now(),
-            ttl,
-            age_on_arrival: Duration::ZERO,
-        }
-    }
-
-    #[test]
-    fn nothing_is_remembered_about_a_resource_that_is_gone() {
-        // The `Vary` map is keyed by resource and written on every store. If
-        // it is not cleared when the last copy goes, a gateway serving pages
-        // that expire accumulates one entry per URL it has ever seen, for as
-        // long as the process runs — a leak that no byte budget bounds,
-        // because the budget only counts bodies.
-        let store = Store::new(1024);
-        for index in 0..200 {
-            let key = Key::new(&http::Method::GET, "http", "example.com", &format!("/{index}"));
-            store.put(
-                key.clone(),
-                String::new(),
-                vec!["accept-encoding".to_string()],
-                entry(Duration::ZERO),
-            );
-            // Reading it is what discovers it is stale and drops it.
-            assert!(store.get(&key, "").is_none());
-        }
-        assert!(store.is_empty(), "no bodies are held");
-        assert_eq!(
-            store.remembered_resources(),
-            0,
-            "and nothing is remembered about them either"
-        );
-    }
-}
+#[path = "store_tests.rs"]
+mod store_tests;
