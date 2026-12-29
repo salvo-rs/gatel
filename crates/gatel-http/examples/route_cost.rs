@@ -1,17 +1,21 @@
 //! In-process Salvo costs. Run with cargo run -p gatel-http --release --example route_cost.
 #![forbid(unsafe_code)]
 
+use std::alloc::System;
+use std::fmt::Write;
+use std::hint::black_box;
+use std::sync::Arc;
+use std::time::Instant;
+
 use gatel_http::{Dispatcher, PreparedRoute, PreparedSite};
 use gatel_model::{Hasher, Snapshot, SourceId, SourceRev, SourceSnapshot};
 use gatel_plan::{Registry, compile, normalize};
 use gatel_plugin_runtime::{ExecutionIdentity, RequestContext, RequestMatch};
-use salvo_core::{
-    Depot, FlowCtrl, Handler, Service, async_trait,
-    http::{ReqBody, Request, Response, StatusCode, uri::Scheme},
-    routing::PathState,
-};
+use salvo_core::http::uri::Scheme;
+use salvo_core::http::{ReqBody, Request, Response, StatusCode};
+use salvo_core::routing::PathState;
+use salvo_core::{Depot, FlowCtrl, Handler, Service, async_trait};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
-use std::{alloc::System, fmt::Write, hint::black_box, sync::Arc, time::Instant};
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;

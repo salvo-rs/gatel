@@ -382,7 +382,16 @@ async fn hostname_target_reuses_keep_alive_connections_and_recovers_after_peer_c
                 let (kind, begin) = record(&mut stream).await;
                 assert_eq!(kind, 1);
                 assert_eq!(begin[2], 1, "FCGI_KEEP_CONN must be set");
-                while !record(&mut stream).await.1.is_empty() {}
+                let mut params = Vec::new();
+                loop {
+                    let (kind, data) = record(&mut stream).await;
+                    assert_eq!(kind, 4);
+                    if data.is_empty() {
+                        break;
+                    }
+                    params.extend(data);
+                }
+                let env = decode_params(&params);
                 let mut stdin = Vec::new();
                 loop {
                     let (kind, chunk) = record(&mut stream).await;
@@ -392,7 +401,12 @@ async fn hostname_target_reuses_keep_alive_connections_and_recovers_after_peer_c
                     }
                     stdin.extend(chunk);
                 }
-                let reply = format!("turn={turn}:{}", String::from_utf8_lossy(&stdin));
+                let token = if stdin.is_empty() {
+                    env["QUERY_STRING"].clone()
+                } else {
+                    String::from_utf8_lossy(&stdin).into_owned()
+                };
+                let reply = format!("turn={turn}:{token}");
                 send(
                     &mut stream,
                     6,
@@ -429,19 +443,30 @@ site "*" {{ route "/*" {{ fastcgi "localhost:{backend_port}" root="." script="in
         "{outcome:?}"
     );
 
-    for (expected_turn, payload) in [(0, "a"), (1, ""), (2, "bc"), (0, "after-close")] {
-        let raw = if payload.is_empty() {
-            "GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n".to_string()
+    for (expected_turn, method, query, payload) in [
+        (0, "POST", "", "a"),
+        (1, "GET", "second", ""),
+        (2, "POST", "", "bc"),
+        (0, "GET", "after-close", ""),
+    ] {
+        let target = if query.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/?{query}")
+        };
+        let raw = if method == "GET" {
+            format!("GET {target} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
         } else {
             format!(
-                "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                "POST {target} HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                 payload.len()
             )
         };
+        let token = if payload.is_empty() { query } else { payload };
         let response = request(gateway.address(), &raw).await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(
-            response.ends_with(&format!("turn={expected_turn}:{payload}")),
+            response.ends_with(&format!("turn={expected_turn}:{token}")),
             "{response}"
         );
         if expected_turn == 2 {
@@ -454,5 +479,206 @@ site "*" {{ route "/*" {{ fastcgi "localhost:{backend_port}" root="." script="in
     }
     assert_eq!(accepts.load(Ordering::SeqCst), 2);
     peer.await.unwrap();
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn non_idempotent_post_is_never_replayed_after_backend_reads_request_and_closes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let post_executions = Arc::new(AtomicUsize::new(0));
+    let accepted = accepts.clone();
+    let executed = post_executions.clone();
+
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        accepted.fetch_add(1, Ordering::SeqCst);
+
+        // Request 1 (GET /health): completes cleanly and stays open for keep-alive reuse.
+        let (kind, begin) = record(&mut stream).await;
+        assert_eq!(kind, 1);
+        assert_eq!(begin[2], 1, "FCGI_KEEP_CONN must be set");
+        while !record(&mut stream).await.1.is_empty() {}
+        assert!(record(&mut stream).await.1.is_empty());
+        send(
+            &mut stream,
+            6,
+            b"Content-Type: text/plain\r\nContent-Length: 2\r\n\r\nok",
+        )
+        .await;
+        send(&mut stream, 6, b"").await;
+        send(&mut stream, 3, &[0; 8]).await;
+
+        // Request 2 (POST /orders) on the reused connection: backend reads the full
+        // state-changing request, mutates state once, and drops the connection
+        // before writing any response byte.
+        let (kind, _) = record(&mut stream).await;
+        assert_eq!(kind, 1);
+        let mut params = Vec::new();
+        loop {
+            let (kind, data) = record(&mut stream).await;
+            assert_eq!(kind, 4);
+            if data.is_empty() {
+                break;
+            }
+            params.extend(data);
+        }
+        let env = decode_params(&params);
+        assert_eq!(env["REQUEST_METHOD"], "POST");
+        let mut stdin = Vec::new();
+        loop {
+            let (kind, chunk) = record(&mut stream).await;
+            assert_eq!(kind, 5);
+            if chunk.is_empty() {
+                break;
+            }
+            stdin.extend(chunk);
+        }
+        assert_eq!(stdin, b"item=1");
+        executed.fetch_add(1, Ordering::SeqCst);
+        drop(stream);
+
+        // Guard listener briefly so any forbidden retry attempt would be caught.
+        if let Ok(Ok((mut replay_stream, _))) =
+            tokio::time::timeout(std::time::Duration::from_millis(150), listener.accept()).await
+        {
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let _ = record(&mut replay_stream).await;
+            executed.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mut gateway = Gateway::new("fastcgi-post-no-replay");
+    gateway.registry = gatel_plan::Registry::builder()
+        .bundle(gatel_bundle_std::bundle())
+        .bundle(gatel_fastcgi::bundle())
+        .build()
+        .unwrap();
+    std::fs::write(gateway.directory.join("index.php"), "<?php").unwrap();
+    let port = free_port();
+    gateway
+        .apply(&format!(
+            r#"global {{ http "127.0.0.1:{port}"; }}
+site "*" {{ route "/*" {{ fastcgi "localhost:{backend_port}" root="." script="index.php"; }} }}"#
+        ))
+        .await;
+
+    let first = request(
+        gateway.address(),
+        "GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+
+    let second = request(
+        gateway.address(),
+        "POST /orders HTTP/1.1\r\nHost: test\r\nContent-Length: 6\r\nConnection: close\r\n\r\nitem=1",
+    )
+    .await;
+    assert!(second.starts_with("HTTP/1.1 502"), "{second}");
+
+    peer.await.unwrap();
+    assert_eq!(
+        post_executions.load(Ordering::SeqCst),
+        1,
+        "non-idempotent POST must never execute twice when backend closes before response"
+    );
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "Gatel must not dial a retry connection after transmitting POST bytes"
+    );
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn idempotent_get_retries_once_when_reused_connection_closes_after_request_write() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let get_attempts = Arc::new(AtomicUsize::new(0));
+    let accepted = accepts.clone();
+    let attempts = get_attempts.clone();
+
+    let peer = tokio::spawn(async move {
+        // Connection 1: serve warmup GET, then read second GET and close without responding.
+        let (mut stream, _) = listener.accept().await.unwrap();
+        accepted.fetch_add(1, Ordering::SeqCst);
+
+        assert_eq!(record(&mut stream).await.0, 1);
+        while !record(&mut stream).await.1.is_empty() {}
+        assert!(record(&mut stream).await.1.is_empty());
+        send(
+            &mut stream,
+            6,
+            b"Content-Type: text/plain\r\nContent-Length: 4\r\n\r\nwarm",
+        )
+        .await;
+        send(&mut stream, 6, b"").await;
+        send(&mut stream, 3, &[0; 8]).await;
+
+        assert_eq!(record(&mut stream).await.0, 1);
+        while !record(&mut stream).await.1.is_empty() {}
+        assert!(record(&mut stream).await.1.is_empty());
+        attempts.fetch_add(1, Ordering::SeqCst);
+        drop(stream);
+
+        // Connection 2: serve the transparent retry of the idempotent GET.
+        let (mut retry_stream, _) = listener.accept().await.unwrap();
+        accepted.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(record(&mut retry_stream).await.0, 1);
+        while !record(&mut retry_stream).await.1.is_empty() {}
+        assert!(record(&mut retry_stream).await.1.is_empty());
+        attempts.fetch_add(1, Ordering::SeqCst);
+        send(
+            &mut retry_stream,
+            6,
+            b"Content-Type: text/plain\r\nContent-Length: 9\r\n\r\nrecovered",
+        )
+        .await;
+        send(&mut retry_stream, 6, b"").await;
+        send(&mut retry_stream, 3, &[0; 8]).await;
+    });
+
+    let mut gateway = Gateway::new("fastcgi-get-stale-retry");
+    gateway.registry = gatel_plan::Registry::builder()
+        .bundle(gatel_bundle_std::bundle())
+        .bundle(gatel_fastcgi::bundle())
+        .build()
+        .unwrap();
+    std::fs::write(gateway.directory.join("index.php"), "<?php").unwrap();
+    let port = free_port();
+    gateway
+        .apply(&format!(
+            r#"global {{ http "127.0.0.1:{port}"; }}
+site "*" {{ route "/*" {{ fastcgi "localhost:{backend_port}" root="." script="index.php"; }} }}"#
+        ))
+        .await;
+
+    let warm = request(
+        gateway.address(),
+        "GET /warm HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(warm.starts_with("HTTP/1.1 200"), "{warm}");
+
+    let retried = request(
+        gateway.address(),
+        "GET /items HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(retried.starts_with("HTTP/1.1 200"), "{retried}");
+    assert!(retried.ends_with("recovered"), "{retried}");
+
+    peer.await.unwrap();
+    assert_eq!(get_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
     gateway.stop().await;
 }

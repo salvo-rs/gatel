@@ -8,10 +8,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gatel_engine::App;
 use gatel_plan::Outcome;
 use notify::{RecursiveMode, Watcher};
-
-use gatel_engine::App;
 
 mod directories;
 

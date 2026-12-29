@@ -1,7 +1,8 @@
 //! Normal requests use Salvo's selection. Canonical lookups use the same
 //! compiled filters and preserve captures without changing the wire URI.
-use super::*;
 use salvo_core::routing::PathParams;
+
+use super::*;
 
 type Selection<'a> = Result<(&'a PreparedSite, &'a PreparedRoute), NoMatch<'a>>;
 

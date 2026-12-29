@@ -468,7 +468,8 @@ async fn keep_alive_reuses_clean_transports_and_discards_dirty_ones() {
     );
     peer.await.unwrap();
 
-    // Distinguish pre-response peer EOF from mid-record truncation.
+    // Distinguish untransmitted pre-response EOF, transmitted pre-response EOF,
+    // and mid-record truncation.
     let (closed_client, closed_backend) = tokio::io::duplex(64);
     drop(closed_backend);
     let mut out = Collected::default();
@@ -484,6 +485,28 @@ async fn keep_alive_reuses_clean_transports_and_discards_dirty_ones() {
     .await
     .unwrap_err();
     assert!(pre.before_response);
+    assert!(!pre.transmitted_request);
+
+    let (transmitted_client, mut transmitted_backend) = tokio::io::duplex(64);
+    tokio::spawn(async move {
+        let mut begin = [0u8; 16];
+        transmitted_backend.read_exact(&mut begin).await.unwrap();
+        drop(transmitted_backend);
+    });
+    let mut out = Collected::default();
+    let stale = exchange::run_keep_alive(
+        transmitted_client,
+        &b""[..],
+        &environment(0),
+        0,
+        false,
+        &mut out,
+        Limits::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(stale.before_response);
+    assert!(stale.transmitted_request);
 
     let (partial_client, mut partial_backend) = tokio::io::duplex(64);
     tokio::spawn(async move {

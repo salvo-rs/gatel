@@ -72,7 +72,9 @@ pub enum ExchangeError {
     Timeout,
     Unavailable,
     Failed,
-    /// A reused idle transport closed before sending any response byte.
+    /// A reused idle transport failed before any request or response byte was transferred.
+    Untransmitted,
+    /// A reused idle transport closed after request bytes were written and before any response byte arrived.
     StaleTransport,
 }
 impl ExchangeError {
@@ -80,7 +82,7 @@ impl ExchangeError {
         match self {
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Failed | Self::StaleTransport => StatusCode::BAD_GATEWAY,
+            Self::Failed | Self::Untransmitted | Self::StaleTransport => StatusCode::BAD_GATEWAY,
         }
     }
 }
@@ -131,7 +133,7 @@ impl DirectiveConfig for Config {
     fn hash_into(&self, hash: &mut Hasher) {
         // Shared adapter behavior is part of every protocol's plan identity,
         // including third-party protocols using this configuration wrapper.
-        hash.update_str("gatel-cgi-http-config-v9");
+        hash.update_str("gatel-cgi-http-config-v10");
         hash.update_bool(self.process_limit.is_some());
         hash.update_u64(self.process_limit.unwrap_or_default() as u64);
         for value in [

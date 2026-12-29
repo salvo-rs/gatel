@@ -3,15 +3,14 @@
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
+use gatel_engine::{App, AppSourceWriter, CheckpointSession};
 use gatel_model::{Fingerprint, Hasher, SourceId};
 use gatel_plan::{Outcome, SourceWriteError};
+use gatel_wal::CheckpointWriter;
 use http::{Request, Response, StatusCode, header};
 use http_body::Body;
 use http_body_util::{BodyExt, Full};
 use subtle::ConstantTimeEq;
-
-use gatel_engine::{App, AppSourceWriter, CheckpointSession};
-use gatel_wal::CheckpointWriter;
 pub mod server;
 
 mod status;

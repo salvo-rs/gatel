@@ -100,6 +100,8 @@ fn hostname_and_socket_targets_are_validated_at_decode_time() {
     }
     for invalid in [
         "",
+        ".:9000",
+        "..:9000",
         "php-fpm",
         "php-fpm:0",
         "127.0.0.1:0",
@@ -111,6 +113,8 @@ fn hostname_and_socket_targets_are_validated_at_decode_time() {
         "-php.local:9000",
         "php-.local:9000",
         "php..local:9000",
+        "php-fpm..:9000",
+        "php-fpm.local..:9000",
     ] {
         assert!(!check(invalid), "expected `{invalid}` to be rejected");
     }

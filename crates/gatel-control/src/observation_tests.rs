@@ -1,7 +1,9 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use gatel_engine::App;
 use gatel_model::{SourceId, SourceRev};
 use gatel_plan::Outcome;
-use std::{path::PathBuf, sync::Arc};
 mod phase;
 
 #[tokio::test]

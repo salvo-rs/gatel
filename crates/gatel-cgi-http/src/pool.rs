@@ -86,8 +86,8 @@ pub(crate) fn is_clean_idle<S: AsyncRead + Unpin + ?Sized>(stream: &mut S) -> bo
 }
 
 /// Read a small (`<= 64 KiB`) framed request body once before attempting an
-/// idle keep-alive socket so a simultaneous peer-close race before any response
-/// byte can reconnect cleanly without losing the upload.
+/// idle keep-alive socket so an untransmitted write or idempotent stale-socket
+/// close before any response byte can reconnect cleanly without losing the upload.
 pub(crate) async fn prefetch_small_input(
     mut input: Box<dyn AsyncRead + Unpin + Send>,
     length: u64,

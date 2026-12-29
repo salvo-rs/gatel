@@ -89,6 +89,8 @@ pub struct ExchangeFailure {
     pub error: Error,
     /// True only when an I/O failure occurred before any response byte arrived.
     pub before_response: bool,
+    /// True when at least one request byte was written to the transport.
+    pub transmitted_request: bool,
 }
 
 /// Transport is consumed and closed on completion, timeout or future drop.
@@ -168,12 +170,15 @@ where
     R: AsyncRead + Unpin + Send,
     O: Output,
 {
-    let fail = |error: Error, saw_response: bool| ExchangeFailure {
-        before_response: !saw_response && matches!(error, Error::Io(_)),
+    let saw_response = AtomicBool::new(false);
+    let transmitted_request = AtomicBool::new(false);
+    let fail = |error: Error| ExchangeFailure {
+        before_response: !saw_response.load(Ordering::Acquire) && matches!(error, Error::Io(_)),
+        transmitted_request: transmitted_request.load(Ordering::Acquire),
         error,
     };
     if request_length > limits.max_request {
-        return Err(fail(Error::RequestLength, false));
+        return Err(fail(Error::RequestLength));
     }
     let length = environment
         .iter()
@@ -182,13 +187,23 @@ where
         .and_then(|(_, value)| std::str::from_utf8(value).ok())
         .and_then(|value| value.parse::<u64>().ok());
     if length != Some(request_length) {
-        return Err(fail(Error::RequestLength, false));
+        return Err(fail(Error::RequestLength));
     }
-    let parameters = fcgi::params(environment).map_err(|e| fail(Error::from(e), false))?;
-    let saw_response = AtomicBool::new(false);
+    let parameters = fcgi::params(environment).map_err(|e| fail(Error::from(e)))?;
     let (reader, writer) = tokio::io::split(stream);
     let operation = async {
-        let sending = send(writer, input, parameters, request_length, limits.idle, keep_alive);
+        let tracked = TrackedWriter {
+            inner: writer,
+            transmitted: &transmitted_request,
+        };
+        let sending = send(
+            tracked,
+            input,
+            parameters,
+            request_length,
+            limits.idle,
+            keep_alive,
+        );
         let receiving = receive(reader, output, head_request, limits, &saw_response);
         tokio::pin!(sending, receiving);
         tokio::select! {
@@ -205,9 +220,9 @@ where
                 })
             }
             result = &mut sending => {
-                let writer = result?;
+                let tracked = result?;
                 let (reader, report) = receiving.await?;
-                let mut stream = reader.unsplit(writer);
+                let mut stream = reader.unsplit(tracked.inner);
                 let reusable = (keep_alive && is_clean_idle(&mut stream)).then_some(stream);
                 Ok::<_, Error>(ReusableOutcome { report, reusable })
             }
@@ -215,8 +230,51 @@ where
     };
     match tokio::time::timeout(limits.overall, operation).await {
         Ok(Ok(outcome)) => Ok(outcome),
-        Ok(Err(error)) => Err(fail(error, saw_response.load(Ordering::Acquire))),
-        Err(_) => Err(fail(Error::Timeout, true)),
+        Ok(Err(error)) => Err(fail(error)),
+        Err(_) => Err(fail(Error::Timeout)),
+    }
+}
+
+struct TrackedWriter<'a, W> {
+    inner: W,
+    transmitted: &'a AtomicBool,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for TrackedWriter<'_, W> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.transmitted.store(true, Ordering::Release);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.transmitted.store(true, Ordering::Release);
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 }
 

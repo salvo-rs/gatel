@@ -64,6 +64,8 @@ impl Protocol for FastCgi {
             .map_err(|failure| {
                 if matches!(failure.error, exchange::Error::Timeout) {
                     ExchangeError::Timeout
+                } else if failure.before_response && !failure.transmitted_request {
+                    ExchangeError::Untransmitted
                 } else if failure.before_response {
                     ExchangeError::StaleTransport
                 } else {

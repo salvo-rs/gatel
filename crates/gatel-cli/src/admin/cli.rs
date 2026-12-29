@@ -3,9 +3,10 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gatel_engine::App;
+
 use super::AdminApi;
 use super::server::AdminServer;
-use gatel_engine::App;
 
 #[derive(clap::Args, Default)]
 pub(crate) struct Options {

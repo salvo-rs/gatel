@@ -144,13 +144,13 @@ fn target(value: &str, root: &Path) -> Result<Target, String> {
     }
     check_host(host)?;
     Ok(Target::Name {
-        host: host.trim_end_matches('.').to_ascii_lowercase(),
+        host: host.to_ascii_lowercase(),
         port,
     })
 }
 
 fn check_host(host: &str) -> Result<(), String> {
-    let trimmed = host.trim_end_matches('.');
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
     if trimmed.is_empty() || trimmed.len() > 253 {
         return Err("CGI backend host name is empty or too long".into());
     }
@@ -270,10 +270,6 @@ impl Backend for NetworkBackend {
                         request.idle_timeout,
                     )
                     .await?;
-                    // Create a single-attempt probing Sink wrapper? No: output is moved,
-                    // wait — StaleTransport is ONLY returned when 0 response bytes arrived,
-                    // so Sink was never touched; to pass Sink on retry we only construct
-                    // ExchangeRequest without consuming output until run_reusable!
                     return run_pooled_with_retry(
                         &target,
                         &protocol,
@@ -340,6 +336,18 @@ impl Backend for NetworkBackend {
     }
 }
 
+fn is_idempotent_method(environment: &gatel_cgi_protocol::environment::Environment) -> bool {
+    environment
+        .iter()
+        .find(|(name, _)| *name == "REQUEST_METHOD")
+        .is_some_and(|(_, value)| {
+            matches!(
+                value,
+                b"GET" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"TRACE"
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_pooled_with_retry(
     target: &Target,
@@ -357,6 +365,7 @@ async fn run_pooled_with_retry(
     output: Sink,
 ) -> Result<(), ExchangeError> {
     let retry_output = output.clone_for_stale_retry();
+    let idempotent = is_idempotent_method(&environment);
     match protocol
         .run_reusable(
             ExchangeRequest {
@@ -379,7 +388,11 @@ async fn run_pooled_with_retry(
             }
             Ok(())
         }
-        Err(ExchangeError::StaleTransport) if retry_output.is_untouched() => {
+        Err(error)
+            if retry_output.is_untouched()
+                && (matches!(error, ExchangeError::Untransmitted)
+                    || (idempotent && matches!(error, ExchangeError::StaleTransport))) =>
+        {
             let fresh = dial_target(target, deadline, rotation).await?;
             let maybe_clean = protocol
                 .run_reusable(
@@ -402,5 +415,64 @@ async fn run_pooled_with_retry(
             Ok(())
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_preserves_single_trailing_dot_and_rejects_multiple_trailing_dots() {
+        let root = Path::new(".");
+        assert_eq!(
+            target("PHP-FPM.APP.SVC.CLUSTER.LOCAL.:9000", root).unwrap(),
+            Target::Name {
+                host: "php-fpm.app.svc.cluster.local.".to_string(),
+                port: 9000,
+            }
+        );
+        assert_eq!(
+            target("localhost.:9000", root).unwrap(),
+            Target::Name {
+                host: "localhost.".to_string(),
+                port: 9000,
+            }
+        );
+        assert_eq!(
+            target("php-fpm:9000", root).unwrap(),
+            Target::Name {
+                host: "php-fpm".to_string(),
+                port: 9000,
+            }
+        );
+        for invalid in [
+            ".:9000",
+            "..:9000",
+            "php-fpm..:9000",
+            "php-fpm.app.svc.cluster.local..:9000",
+        ] {
+            assert!(target(invalid, root).is_err(), "expected `{invalid}` to fail");
+        }
+    }
+
+    #[test]
+    fn rfc9110_idempotent_methods_are_exact_uppercase_matches() {
+        for (method, expected) in [
+            ("GET", true),
+            ("HEAD", true),
+            ("PUT", true),
+            ("DELETE", true),
+            ("OPTIONS", true),
+            ("TRACE", true),
+            ("POST", false),
+            ("PATCH", false),
+            ("CONNECT", false),
+            ("get", false),
+        ] {
+            let mut env = gatel_cgi_protocol::environment::Environment::new(1024);
+            env.insert("REQUEST_METHOD", method.as_bytes()).unwrap();
+            assert_eq!(is_idempotent_method(&env), expected, "{method}");
+        }
     }
 }
