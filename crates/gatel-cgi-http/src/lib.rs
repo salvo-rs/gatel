@@ -3,8 +3,10 @@
 mod backend;
 mod input;
 mod mapping;
+mod pool;
 mod terminal;
 pub use backend::{Backend, BackendConfig, BackendFactory, Invocation};
 pub use terminal::{
-    ExchangeError, ExchangeRequest, Protocol, Running, Sink, Transport, backend_directive, directive,
+    ExchangeError, ExchangeRequest, Protocol, ReusableRunning, Running, Sink, Transport, backend_directive,
+    directive,
 };

@@ -1,4 +1,4 @@
-use gatel_cgi_http::{ExchangeError, ExchangeRequest, Protocol, Running, Sink};
+use gatel_cgi_http::{ExchangeError, ExchangeRequest, Protocol, ReusableRunning, Running, Sink};
 use gatel_cgi_protocol::head::Head;
 use gatel_plugin_runtime::{Bundle, DirectiveMeta};
 
@@ -10,6 +10,9 @@ impl Protocol for FastCgi {
     fn meta(&self) -> &'static DirectiveMeta {
         static META: DirectiveMeta = DirectiveMeta::terminal("fastcgi");
         &META
+    }
+    fn keep_alive(&self) -> bool {
+        true
     }
     fn run(&self, request: ExchangeRequest, mut output: Sink) -> Running {
         Box::pin(async move {
@@ -33,6 +36,36 @@ impl Protocol for FastCgi {
             .map_err(|error| {
                 if matches!(error, exchange::Error::Timeout) {
                     ExchangeError::Timeout
+                } else {
+                    ExchangeError::Failed
+                }
+            })
+        })
+    }
+    fn run_reusable(&self, request: ExchangeRequest, mut output: Sink) -> ReusableRunning {
+        Box::pin(async move {
+            let limits = exchange::Limits {
+                overall: request.timeout,
+                idle: request.idle_timeout,
+                max_request: request.max_request,
+                ..exchange::Limits::default()
+            };
+            exchange::run_keep_alive(
+                request.stream,
+                request.input,
+                &request.environment,
+                request.length,
+                request.head_request,
+                &mut output,
+                limits,
+            )
+            .await
+            .map(|outcome| outcome.reusable)
+            .map_err(|failure| {
+                if matches!(failure.error, exchange::Error::Timeout) {
+                    ExchangeError::Timeout
+                } else if failure.before_response {
+                    ExchangeError::StaleTransport
                 } else {
                     ExchangeError::Failed
                 }

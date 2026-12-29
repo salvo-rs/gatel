@@ -5,18 +5,18 @@
 //! also the reference for spellings whose segment boundaries differ.
 
 mod filesystem;
+mod forwarded;
 mod resolve;
 mod router;
-pub use filesystem::FilePredicate;
-use gatel_plugin_runtime::RequestMatch;
-use router::Target;
-
 use std::net::IpAddr;
 use std::sync::Arc;
 
+pub use filesystem::FilePredicate;
 use gatel_model::ResourceId;
 use gatel_observe::metrics::{Listener as ListenerMetrics, Route as RouteMetrics};
 use gatel_plan::{HeaderLookup, HostMatch, MatchContext, Matcher, MethodMatch, PathMatch};
+use gatel_plugin_runtime::RequestMatch;
+use router::Target;
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -165,6 +165,16 @@ impl Dispatcher {
     pub fn client_ip(&self, request: &Request) -> Option<IpAddr> {
         let peer = peer_ip(request)?;
         if !is_trusted(peer, &self.trusted_proxies) {
+            return Some(peer);
+        }
+        if !request.headers().contains_key("x-forwarded-for") {
+            if request.headers().contains_key("forwarded") {
+                return Some(forwarded::client_ip(
+                    request.headers(),
+                    peer,
+                    &self.trusted_proxies,
+                ));
+            }
             return Some(peer);
         }
         let mut last_trusted = peer;

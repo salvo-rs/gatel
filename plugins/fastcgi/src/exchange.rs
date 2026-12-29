@@ -1,12 +1,15 @@
 //! Concurrent stdin upload and stdout/stderr receive over one owned transport.
 use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use gatel_cgi_protocol::environment::Environment;
 use gatel_cgi_protocol::fastcgi as fcgi;
 use gatel_cgi_protocol::head::{BodyLength, Decoder, Head};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 #[derive(Debug)]
 pub enum Error {
@@ -75,6 +78,19 @@ pub struct Report {
     pub stderr_bytes: u64,
 }
 
+#[derive(Debug)]
+pub struct ReusableOutcome<S> {
+    pub report: Report,
+    pub reusable: Option<S>,
+}
+
+#[derive(Debug)]
+pub struct ExchangeFailure {
+    pub error: Error,
+    /// True only when an I/O failure occurred before any response byte arrived.
+    pub before_response: bool,
+}
+
 /// Transport is consumed and closed on completion, timeout or future drop.
 /// Each invocation is one responder request; no KEEP_CONN or multiplexing.
 pub async fn run<S, R, O>(
@@ -91,8 +107,73 @@ where
     R: AsyncRead + Unpin + Send,
     O: Output,
 {
+    run_inner(
+        stream,
+        input,
+        environment,
+        request_length,
+        head_request,
+        output,
+        limits,
+        false,
+    )
+    .await
+    .map(|outcome| outcome.report)
+    .map_err(|failure| failure.error)
+}
+
+/// Execute one responder exchange with `FCGI_KEEP_CONN`, returning the stream
+/// only when stdin upload completed, `FCGI_END_REQUEST` succeeded, and no
+/// trailing bytes or peer EOF are pending in the read buffer.
+pub async fn run_keep_alive<S, R, O>(
+    stream: S,
+    input: R,
+    environment: &Environment,
+    request_length: u64,
+    head_request: bool,
+    output: &mut O,
+    limits: Limits,
+) -> Result<ReusableOutcome<S>, ExchangeFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + Unpin + Send,
+    O: Output,
+{
+    run_inner(
+        stream,
+        input,
+        environment,
+        request_length,
+        head_request,
+        output,
+        limits,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_inner<S, R, O>(
+    stream: S,
+    input: R,
+    environment: &Environment,
+    request_length: u64,
+    head_request: bool,
+    output: &mut O,
+    limits: Limits,
+    keep_alive: bool,
+) -> Result<ReusableOutcome<S>, ExchangeFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + Unpin + Send,
+    O: Output,
+{
+    let fail = |error: Error, saw_response: bool| ExchangeFailure {
+        before_response: !saw_response && matches!(error, Error::Io(_)),
+        error,
+    };
     if request_length > limits.max_request {
-        return Err(Error::RequestLength);
+        return Err(fail(Error::RequestLength, false));
     }
     let length = environment
         .iter()
@@ -101,28 +182,49 @@ where
         .and_then(|(_, value)| std::str::from_utf8(value).ok())
         .and_then(|value| value.parse::<u64>().ok());
     if length != Some(request_length) {
-        return Err(Error::RequestLength);
+        return Err(fail(Error::RequestLength, false));
     }
-    let parameters = fcgi::params(environment)?;
+    let parameters = fcgi::params(environment).map_err(|e| fail(Error::from(e), false))?;
+    let saw_response = AtomicBool::new(false);
     let (reader, writer) = tokio::io::split(stream);
     let operation = async {
-        let sending = send(writer, input, parameters, request_length, limits.idle);
-        let receiving = receive(reader, output, head_request, limits);
+        let sending = send(writer, input, parameters, request_length, limits.idle, keep_alive);
+        let receiving = receive(reader, output, head_request, limits, &saw_response);
         tokio::pin!(sending, receiving);
         tokio::select! {
             // A complete early response cancels a stalled upload. No detached
             // writer remains holding the socket or waiting on the client body.
+            // Because stdin was not cleanly terminated, the transport is dirty
+            // and is discarded rather than returned to an idle pool.
             biased;
-            result = &mut receiving => result,
+            result = &mut receiving => {
+                let (_reader, report) = result?;
+                Ok::<_, Error>(ReusableOutcome {
+                    report,
+                    reusable: None,
+                })
+            }
             result = &mut sending => {
-                result?;
-                receiving.await
+                let writer = result?;
+                let (reader, report) = receiving.await?;
+                let mut stream = reader.unsplit(writer);
+                let reusable = (keep_alive && is_clean_idle(&mut stream)).then_some(stream);
+                Ok::<_, Error>(ReusableOutcome { report, reusable })
             }
         }
     };
-    tokio::time::timeout(limits.overall, operation)
-        .await
-        .map_err(|_| Error::Timeout)?
+    match tokio::time::timeout(limits.overall, operation).await {
+        Ok(Ok(outcome)) => Ok(outcome),
+        Ok(Err(error)) => Err(fail(error, saw_response.load(Ordering::Acquire))),
+        Err(_) => Err(fail(Error::Timeout, true)),
+    }
+}
+
+fn is_clean_idle<S: AsyncRead + Unpin>(stream: &mut S) -> bool {
+    let mut probe = [0u8; 1];
+    let mut buf = ReadBuf::new(&mut probe);
+    let mut cx = Context::from_waker(Waker::noop());
+    matches!(Pin::new(stream).poll_read(&mut cx, &mut buf), Poll::Pending)
 }
 
 async fn bounded<T>(idle: Duration, future: impl Future<Output = io::Result<T>>) -> Result<T, Error> {
@@ -138,8 +240,14 @@ async fn send<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     parameters: Vec<u8>,
     length: u64,
     idle: Duration,
-) -> Result<(), Error> {
-    bounded(idle, writer.write_all(&fcgi::begin())).await?;
+    keep_alive: bool,
+) -> Result<W, Error> {
+    let begin = if keep_alive {
+        fcgi::begin_keep_alive()
+    } else {
+        fcgi::begin()
+    };
+    bounded(idle, writer.write_all(&begin)).await?;
     bounded(idle, writer.write_all(&parameters)).await?;
     let mut remaining = length;
     let mut chunk = [0; 8192];
@@ -162,7 +270,7 @@ async fn send<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     }
     bounded(idle, writer.write_all(&fcgi::record(fcgi::STDIN, &[])?)).await?;
     bounded(idle, writer.flush()).await?;
-    Ok(())
+    Ok(writer)
 }
 
 async fn receive<R: AsyncRead + Unpin, O: Output>(
@@ -170,7 +278,8 @@ async fn receive<R: AsyncRead + Unpin, O: Output>(
     output: &mut O,
     head_request: bool,
     limits: Limits,
-) -> Result<Report, Error> {
+    saw_response: &AtomicBool,
+) -> Result<(R, Report), Error> {
     let mut responder = fcgi::Responder::new(limits.max_stderr);
     let mut decoder = Decoder::new(limits.max_head);
     let mut length = None;
@@ -184,9 +293,17 @@ async fn receive<R: AsyncRead + Unpin, O: Output>(
         // A backend may wait for all stdin before writing its first record.
         // Upload I/O is bounded separately; do not mistake a progressing slow
         // upload for backend idleness. The overall deadline still applies.
-        let wait = if first_record { limits.overall } else { limits.idle };
-        bounded(wait, reader.read_exact(&mut wire[..8])).await?;
-        first_record = false;
+        if first_record {
+            let first = bounded(limits.overall, reader.read(&mut wire[..1])).await?;
+            if first == 0 {
+                return Err(Error::Io(io::Error::from(io::ErrorKind::UnexpectedEof)));
+            }
+            saw_response.store(true, Ordering::Release);
+            bounded(limits.idle, reader.read_exact(&mut wire[1..8])).await?;
+            first_record = false;
+        } else {
+            bounded(limits.idle, reader.read_exact(&mut wire[..8])).await?;
+        }
         // Validate the prefix before reading an advertised payload.
         fcgi::decode(&wire[..8])?;
         let content = u16::from_be_bytes([wire[4], wire[5]]) as usize;
@@ -235,7 +352,7 @@ async fn receive<R: AsyncRead + Unpin, O: Output>(
                     bounded(limits.idle, output.body(&[byte])).await?;
                 }
                 bounded(limits.idle, output.finish()).await?;
-                return Ok(report);
+                return Ok((reader, report));
             }
         }
     }

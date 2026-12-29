@@ -186,3 +186,49 @@ site "*" {{ route "/*" {{ scgi "{address}" root="." script="app.marker" script-n
         gateway.stop().await;
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn scgi_resolves_hostname_targets() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let read = socket.read(&mut buf).await.unwrap();
+            assert!(read > 0);
+            socket
+                .write_all(b"Content-Type: text/plain\nContent-Length: 2\n\nok")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let mut gateway = Gateway::new("scgi-hostname");
+        gateway.registry = gatel_plan::Registry::builder()
+            .bundle(gatel_bundle_std::bundle())
+            .bundle(gatel_scgi::bundle())
+            .build()
+            .unwrap();
+        std::fs::write(gateway.directory.join("app.marker"), "marker").unwrap();
+        let port = free_port();
+        let outcome = gateway
+            .apply(&format!(
+                r#"global {{ http "127.0.0.1:{port}"; }}
+site "*" {{ route "/*" {{ scgi "localhost:{backend_port}" root="." script="app.marker"; }} }}"#
+            ))
+            .await;
+        assert!(
+            matches!(outcome, gatel_plan::Outcome::Started { .. }),
+            "{outcome:?}"
+        );
+        let response = get(gateway.address(), "/").await;
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.ends_with("ok"),
+            "{response}"
+        );
+        peer.await.unwrap();
+        gateway.stop().await;
+    })
+    .await
+    .unwrap();
+}

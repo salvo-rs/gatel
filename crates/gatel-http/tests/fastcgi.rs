@@ -362,3 +362,97 @@ site "*" {{ route "/*" {{ fastcgi "{address}" root="." script="index.php" server
     peer.await.unwrap();
     gateway.stop().await;
 }
+
+#[tokio::test]
+async fn hostname_target_reuses_keep_alive_connections_and_recovers_after_peer_close() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepted = accepts.clone();
+    let peer = tokio::spawn(async move {
+        // First connection serves 3 sequential keep-alive requests, then closes
+        // (simulating PHP-FPM pm.max_requests). Second connection serves the 4th.
+        for max_requests in [3_usize, 1] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            accepted.fetch_add(1, Ordering::SeqCst);
+            for turn in 0..max_requests {
+                let (kind, begin) = record(&mut stream).await;
+                assert_eq!(kind, 1);
+                assert_eq!(begin[2], 1, "FCGI_KEEP_CONN must be set");
+                while !record(&mut stream).await.1.is_empty() {}
+                let mut stdin = Vec::new();
+                loop {
+                    let (kind, chunk) = record(&mut stream).await;
+                    assert_eq!(kind, 5);
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    stdin.extend(chunk);
+                }
+                let reply = format!("turn={turn}:{}", String::from_utf8_lossy(&stdin));
+                send(
+                    &mut stream,
+                    6,
+                    format!(
+                        "Content-Type: text/plain\r\nContent-Length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+                send(&mut stream, 6, b"").await;
+                send(&mut stream, 3, &[0; 8]).await;
+            }
+            drop(stream);
+        }
+    });
+
+    let mut gateway = Gateway::new("fastcgi-hostname-keepalive");
+    gateway.registry = gatel_plan::Registry::builder()
+        .bundle(gatel_bundle_std::bundle())
+        .bundle(gatel_fastcgi::bundle())
+        .build()
+        .unwrap();
+    std::fs::write(gateway.directory.join("index.php"), "<?php").unwrap();
+    let port = free_port();
+    let outcome = gateway
+        .apply(&format!(
+            r#"global {{ http "127.0.0.1:{port}"; }}
+site "*" {{ route "/*" {{ fastcgi "localhost:{backend_port}" root="." script="index.php"; }} }}"#
+        ))
+        .await;
+    assert!(
+        matches!(outcome, gatel_plan::Outcome::Started { .. }),
+        "{outcome:?}"
+    );
+
+    for (expected_turn, payload) in [(0, "a"), (1, ""), (2, "bc"), (0, "after-close")] {
+        let raw = if payload.is_empty() {
+            "GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n".to_string()
+        } else {
+            format!(
+                "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        };
+        let response = request(gateway.address(), &raw).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response.ends_with(&format!("turn={expected_turn}:{payload}")),
+            "{response}"
+        );
+        if expected_turn == 2 {
+            assert_eq!(
+                accepts.load(Ordering::SeqCst),
+                1,
+                "first three requests must reuse one FastCGI TCP connection"
+            );
+        }
+    }
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    peer.await.unwrap();
+    gateway.stop().await;
+}

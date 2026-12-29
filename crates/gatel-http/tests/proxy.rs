@@ -173,6 +173,45 @@ site "*" {{ route "/*" {{ proxy "{upstream}" }} }}
     )
     .await;
     assert!(forwarded.contains("xff=203.0.113.9"), "{forwarded}");
+
+    // RFC 7239 Forwarded is honored from trusted proxies when X-Forwarded-For is absent.
+    let rfc7239_v4 = request(
+        gateway.address(),
+        "GET / HTTP/1.1\r\nHost: example.com\r\nForwarded: for=198.51.100.42:8443;proto=https, for=127.0.0.2\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(rfc7239_v4.contains("xff=198.51.100.42"), "{rfc7239_v4}");
+
+    let rfc7239_v6 = request(
+        gateway.address(),
+        "GET / HTTP/1.1\r\nHost: example.com\r\nForwarded: for=\"[2001:db8:cafe::17]:4711\";proto=https\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(rfc7239_v6.contains("xff=2001:db8:cafe::17"), "{rfc7239_v6}");
+
+    // When X-Forwarded-For is present, it takes precedence over Forwarded.
+    let both = request(
+        gateway.address(),
+        "GET / HTTP/1.1\r\nHost: example.com\r\nForwarded: for=198.51.100.1\r\nX-Forwarded-For: 203.0.113.55\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(both.contains("xff=203.0.113.55"), "{both}");
+
+    // Without trusted-proxy, RFC 7239 Forwarded from an untrusted peer is ignored.
+    gateway
+        .apply(&format!(
+            r#"
+global {{ http "127.0.0.1:{port}" }}
+site "*" {{ route "/*" {{ proxy "{upstream}" }} }}
+"#
+        ))
+        .await;
+    let untrusted = request(
+        gateway.address(),
+        "GET / HTTP/1.1\r\nHost: example.com\r\nForwarded: for=198.51.100.42\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(untrusted.contains("xff=127.0.0.1"), "{untrusted}");
 }
 
 #[tokio::test]

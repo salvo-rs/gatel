@@ -72,13 +72,15 @@ pub enum ExchangeError {
     Timeout,
     Unavailable,
     Failed,
+    /// A reused idle transport closed before sending any response byte.
+    StaleTransport,
 }
 impl ExchangeError {
     fn status(self) -> StatusCode {
         match self {
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Failed => StatusCode::BAD_GATEWAY,
+            Self::Failed | Self::StaleTransport => StatusCode::BAD_GATEWAY,
         }
     }
 }
@@ -94,9 +96,22 @@ pub struct ExchangeRequest {
     pub idle_timeout: Duration,
     pub max_request: u64,
 }
+pub type ReusableRunning =
+    Pin<Box<dyn std::future::Future<Output = Result<Option<Box<dyn Transport>>, ExchangeError>> + Send>>;
+
 pub trait Protocol: std::fmt::Debug + Send + Sync + 'static {
     fn meta(&self) -> &'static DirectiveMeta;
+    fn keep_alive(&self) -> bool {
+        false
+    }
     fn run(&self, request: ExchangeRequest, output: Sink) -> Running;
+    fn run_reusable(&self, request: ExchangeRequest, output: Sink) -> ReusableRunning {
+        let running = self.run(request, output);
+        Box::pin(async move {
+            running.await?;
+            Ok(None)
+        })
+    }
 }
 
 impl Config {
@@ -255,6 +270,15 @@ pub struct Sink {
     completion: Completion,
 }
 impl Sink {
+    pub(crate) fn clone_for_stale_retry(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            completion: self.completion.clone(),
+        }
+    }
+    pub(crate) fn is_untouched(&self) -> bool {
+        self.completion.load(std::sync::atomic::Ordering::Acquire) == EXPECT_HEAD
+    }
     fn begin(&self, expected: u8) -> io::Result<()> {
         // Poison first: a cancelled callback must not leave success behind.
         let phase = self.completion.swap(FAILED, std::sync::atomic::Ordering::AcqRel);
