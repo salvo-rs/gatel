@@ -102,6 +102,7 @@ impl Handler for TimeoutHandler {
         response: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
+        crate::tighten_deadline(depot, tokio::time::Instant::now() + self.after);
         let rest = ctrl.call_next(request, depot, response);
         if tokio::time::timeout(self.after, rest).await.is_ok() {
             return;

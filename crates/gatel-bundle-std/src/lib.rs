@@ -90,6 +90,27 @@ pub fn generated(depot: &mut salvo_core::Depot) {
     depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
 }
 
+#[cfg(any(feature = "core", feature = "cache"))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestDeadline(pub tokio::time::Instant);
+
+#[cfg(feature = "core")]
+pub(crate) fn tighten_deadline(depot: &mut salvo_core::Depot, candidate: tokio::time::Instant) {
+    let effective = depot
+        .get_typed::<RequestDeadline>()
+        .ok()
+        .map_or(candidate, |existing| existing.0.min(candidate));
+    depot.insert_typed(RequestDeadline(effective));
+}
+
+#[cfg(feature = "cache")]
+pub(crate) fn remaining_budget(depot: &salvo_core::Depot) -> Option<std::time::Duration> {
+    depot
+        .get_typed::<RequestDeadline>()
+        .ok()
+        .map(|deadline| deadline.0.saturating_duration_since(tokio::time::Instant::now()))
+}
+
 /// The host the client asked for, port and all, or `None` if it did not say.
 ///
 /// One function because there is one answer, and three directives were each

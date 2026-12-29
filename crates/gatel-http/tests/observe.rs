@@ -464,3 +464,278 @@ site "*" {{
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn truncated_or_abandoned_streaming_responses_increment_abandoned_responses_total() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let gateway = Gateway::new("metrics-abandoned-stream");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        let port = gateway.reserve_http_port();
+        let (head_seen_tx, head_seen_rx) = tokio::sync::oneshot::channel();
+        let (client_seen_tx, client_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+
+            // 1. Clean chunked response (`is_end_stream` reached normally).
+            let (mut ok_peer, _) = listener.accept().await.unwrap();
+            let _ = ok_peer.read(&mut buf).await;
+            ok_peer
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            drop(ok_peer);
+
+            // 2. Truncated chunked response: wait until client read the head + first
+            //    chunk, then close upstream without the terminating `0\r\n\r\n`.
+            let (mut bad_peer, _) = listener.accept().await.unwrap();
+            let _ = bad_peer.read(&mut buf).await;
+            bad_peer
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n",
+                )
+                .await
+                .unwrap();
+            bad_peer.flush().await.unwrap();
+            head_seen_rx.await.unwrap();
+            drop(bad_peer);
+
+            // 3. Client disconnects mid-stream while upstream holds the body open.
+            let (mut held_peer, _) = listener.accept().await.unwrap();
+            let _ = held_peer.read(&mut buf).await;
+            held_peer
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nstart\r\n",
+                )
+                .await
+                .unwrap();
+            held_peer.flush().await.unwrap();
+            let _ = client_seen_rx.await;
+            let _ = hold_rx.await;
+        });
+
+        gateway
+            .apply(&format!(
+                r#"
+global {{ http "127.0.0.1:{port}" }}
+site "*" id="all" {{
+    route "/stream" id="stream" {{ proxy "{backend}" }}
+    route "/metrics" {{ metrics }}
+}}
+"#
+            ))
+            .await;
+
+        let addr = gateway.address();
+        let ok = get(addr, "/stream").await;
+        assert!(ok.contains("hello"), "{ok}");
+
+        let scrape_after_ok = get(addr, "/metrics").await;
+        assert_eq!(
+            value(
+                &scrape_after_ok,
+                r#"gatel_abandoned_responses_total{site="all",route="stream"}"#
+            ),
+            Some(0.0),
+            "clean end-of-stream must not count as abandoned:\n{scrape_after_ok}"
+        );
+
+        // Request 2: read until first chunk arrives, then let upstream close mid-body.
+        let mut client2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client2
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("hello") {
+            seen.push(client2.read_u8().await.unwrap());
+        }
+        head_seen_tx.send(()).unwrap();
+        let mut tail = Vec::new();
+        let _ = client2.read_to_end(&mut tail).await;
+        drop(client2);
+
+        // Request 3: client aborts mid-stream after receiving first chunk.
+        let mut client3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client3
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        seen.clear();
+        while !String::from_utf8_lossy(&seen).contains("start") {
+            seen.push(client3.read_u8().await.unwrap());
+        }
+        client_seen_tx.send(()).unwrap();
+        socket2::SockRef::from(&client3)
+            .set_linger(Some(std::time::Duration::ZERO))
+            .unwrap();
+        drop(client3);
+
+        // Wait briefly for Hyper to observe the client socket reset and drop MeasuredBody.
+        let mut abandoned = None;
+        for _ in 0..40 {
+            let scrape = get(addr, "/metrics").await;
+            abandoned = value(
+                &scrape,
+                r#"gatel_abandoned_responses_total{site="all",route="stream"}"#,
+            );
+            if abandoned == Some(2.0) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(abandoned, Some(2.0));
+        gateway.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn w3c_traceparent_is_validated_preserved_sanitized_and_regenerated() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let gateway = Gateway::new("w3c-traceparent");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        let port = gateway.reserve_http_port();
+
+        // Echo upstream-observed `traceparent` and `tracestate` in response body.
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut peer, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = peer.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        let find = |name: &str| -> String {
+                            text.lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                                })
+                                .unwrap_or_else(|| "none".to_string())
+                        };
+                        let body = format!("tp={};ts={}", find("traceparent"), find("tracestate"));
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if peer.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        gateway
+            .apply(&format!(
+                r#"
+global {{ http "127.0.0.1:{port}" }}
+site "*" {{
+    route "/default" {{
+        request-id
+        proxy "{backend}"
+    }}
+    route "/untrusted" {{
+        request-id traceparent=#true
+        proxy "{backend}"
+    }}
+    route "/trusted" {{
+        request-id traceparent=#true trust-client=#true
+        proxy "{backend}"
+    }}
+}}
+"#
+            ))
+            .await;
+
+        let addr = gateway.address();
+        let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let zero_trace = "00-00000000000000000000000000000000-00f067aa0ba902b7-01";
+
+        // 1. Default `request-id`: valid `traceparent` passes through; malformed is stripped.
+        let pass = request(
+            addr,
+            &format!(
+                "GET /default HTTP/1.1\r\nHost: example.com\r\ntraceparent: {valid}\r\ntracestate: vendor=1\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(pass.ends_with(&format!("tp={valid};ts=vendor=1")), "{pass}");
+
+        let sanitized = request(
+            addr,
+            &format!(
+                "GET /default HTTP/1.1\r\nHost: example.com\r\ntraceparent: {zero_trace}\r\ntracestate: vendor=1\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            sanitized.ends_with("tp=none;ts=none"),
+            "malformed traceparent and orphaned tracestate must be stripped: {sanitized}"
+        );
+
+        // 2. `traceparent=#true` (`trust-client=#false`): untrusted client header is regenerated.
+        let replaced = request(
+            addr,
+            &format!(
+                "GET /untrusted HTTP/1.1\r\nHost: example.com\r\ntraceparent: {valid}\r\ntracestate: vendor=1\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        let body = replaced.split_once("\r\n\r\n").unwrap().1;
+        let generated_tp = body.strip_prefix("tp=").unwrap().split(';').next().unwrap();
+        assert_ne!(generated_tp, valid);
+        assert!(gatel_bundle_std::request_id::is_valid_traceparent(generated_tp));
+        assert!(body.ends_with(";ts=none"), "{body}");
+
+        // 3. `traceparent=#true trust-client=#true`: valid preserved, malformed regenerated.
+        let preserved = request(
+            addr,
+            &format!(
+                "GET /trusted HTTP/1.1\r\nHost: example.com\r\ntraceparent: {valid}\r\ntracestate: vendor=1\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            preserved.ends_with(&format!("tp={valid};ts=vendor=1")),
+            "{preserved}"
+        );
+
+        let regenerated = request(
+            addr,
+            &format!(
+                "GET /trusted HTTP/1.1\r\nHost: example.com\r\ntraceparent: {zero_trace}\r\ntracestate: vendor=1\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        let regen_body = regenerated.split_once("\r\n\r\n").unwrap().1;
+        let regen_tp = regen_body
+            .strip_prefix("tp=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        assert!(gatel_bundle_std::request_id::is_valid_traceparent(regen_tp));
+        assert!(regen_body.ends_with(";ts=none"), "{regen_body}");
+
+        gateway.stop().await;
+    })
+    .await
+    .unwrap();
+}
