@@ -237,3 +237,273 @@ async fn response_stream_owns_non_network_work_after_headers() {
     assert_eq!(live.load(Ordering::SeqCst), 0);
     assert_eq!(terminal.slots.available_permits(), 1);
 }
+
+#[derive(Debug)]
+struct PooledTestProtocol {
+    calls: Arc<AtomicUsize>,
+    stale_after_partial_read: bool,
+}
+
+impl Protocol for PooledTestProtocol {
+    fn meta(&self) -> &'static DirectiveMeta {
+        static META: DirectiveMeta = DirectiveMeta::terminal("pooled-test-cgi");
+        &META
+    }
+
+    fn keep_alive(&self) -> bool {
+        true
+    }
+
+    fn run(&self, _request: ExchangeRequest, _output: Sink) -> Running {
+        unreachable!("keep-alive protocol uses run_reusable")
+    }
+
+    fn run_reusable(&self, mut request: ExchangeRequest, mut output: Sink) -> ReusableRunning {
+        let turn = self.calls.fetch_add(1, Ordering::SeqCst);
+        let stale_after_partial_read = self.stale_after_partial_read;
+        Box::pin(async move {
+            use tokio::io::AsyncReadExt;
+
+            if turn == 0 {
+                output
+                    .head(Head {
+                        status: StatusCode::OK,
+                        headers: http::HeaderMap::new(),
+                        content_length: Some(0),
+                    })
+                    .await
+                    .map_err(|_| ExchangeError::Failed)?;
+                output.finish().await.map_err(|_| ExchangeError::Failed)?;
+                return Ok(Some(request.stream));
+            }
+            if !stale_after_partial_read {
+                // Early rejection after inspecting environment without waiting for stalled input.
+                output
+                    .head(Head {
+                        status: StatusCode::UNAUTHORIZED,
+                        headers: http::HeaderMap::new(),
+                        content_length: Some(6),
+                    })
+                    .await
+                    .map_err(|_| ExchangeError::Failed)?;
+                output.body(b"denied").await.map_err(|_| ExchangeError::Failed)?;
+                output.finish().await.map_err(|_| ExchangeError::Failed)?;
+                return Ok(None);
+            }
+            if turn == 1 {
+                let mut prefix = [0u8; 12];
+                request
+                    .input
+                    .read_exact(&mut prefix)
+                    .await
+                    .map_err(|_| ExchangeError::Failed)?;
+                assert_eq!(&prefix, b"0123456789ab");
+                return Err(ExchangeError::StaleTransport);
+            }
+            let mut all = Vec::new();
+            request
+                .input
+                .read_to_end(&mut all)
+                .await
+                .map_err(|_| ExchangeError::Failed)?;
+            assert_eq!(all, b"0123456789abcdefghijklmnopqrstuv");
+            output
+                .head(Head {
+                    status: StatusCode::OK,
+                    headers: http::HeaderMap::new(),
+                    content_length: Some(2),
+                })
+                .await
+                .map_err(|_| ExchangeError::Failed)?;
+            output.body(b"ok").await.map_err(|_| ExchangeError::Failed)?;
+            output.finish().await.map_err(|_| ExchangeError::Failed)?;
+            Ok(Some(request.stream))
+        })
+    }
+}
+
+#[tokio::test]
+async fn network_backend_pooled_exchange_does_not_block_early_response_on_stalled_upload() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = NetworkFactory(Arc::new(PooledTestProtocol {
+        calls: calls.clone(),
+        stale_after_partial_read: false,
+    }));
+    let target = addr.to_string();
+    let backend = factory
+        .prepare(BackendConfig {
+            concurrency: 4,
+            process_limit: None,
+            target: &target,
+            config_root: std::path::Path::new("."),
+            root: ".",
+            script: "Cargo.toml",
+            remote_root: None,
+        })
+        .unwrap();
+
+    // Warm the pool with an initial GET.
+    let mut warm_env = gatel_cgi_protocol::environment::Environment::new(1024);
+    warm_env.insert("REQUEST_METHOD", b"GET").unwrap();
+    let (warm_tx, mut warm_rx) = mpsc::channel(4);
+    let warm_done = Arc::new(std::sync::atomic::AtomicU8::new(EXPECT_HEAD));
+    backend
+        .run(
+            Invocation {
+                input: Box::new(tokio::io::empty()),
+                environment: warm_env,
+                length: 0,
+                head_request: false,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(5),
+                max_request: 1024 * 1024,
+            },
+            Sink {
+                sender: warm_tx,
+                completion: warm_done,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(warm_rx.recv().await, Some(Message::Head(_))));
+
+    // Second invocation reuses the pooled socket with a 1024-byte body whose reader stalls.
+    let (stalled_reader, _stalled_writer) = tokio::io::duplex(64);
+    let mut env = gatel_cgi_protocol::environment::Environment::new(1024);
+    env.insert("REQUEST_METHOD", b"POST").unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let done = Arc::new(std::sync::atomic::AtomicU8::new(EXPECT_HEAD));
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        backend.run(
+            Invocation {
+                input: Box::new(stalled_reader),
+                environment: env,
+                length: 1024,
+                head_request: false,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(5),
+                max_request: 1024 * 1024,
+            },
+            Sink {
+                sender: tx,
+                completion: done,
+            },
+        ),
+    )
+    .await
+    .expect("pooled invocation must not wait for stalled upload before invoking protocol")
+    .unwrap();
+
+    match rx.recv().await {
+        Some(Message::Head(head)) => assert_eq!(head.status, StatusCode::UNAUTHORIZED),
+        _ => panic!("expected early 401 head"),
+    }
+    match rx.recv().await {
+        Some(Message::Body(body)) => assert_eq!(body, Bytes::from_static(b"denied")),
+        _ => panic!("expected early body"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn network_backend_replays_captured_prefix_and_remaining_stream_on_idempotent_stale_retry() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let (_first, _) = listener.accept().await.unwrap();
+        let (_second, _) = listener.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = NetworkFactory(Arc::new(PooledTestProtocol {
+        calls: calls.clone(),
+        stale_after_partial_read: true,
+    }));
+    let target = addr.to_string();
+    let backend = factory
+        .prepare(BackendConfig {
+            concurrency: 4,
+            process_limit: None,
+            target: &target,
+            config_root: std::path::Path::new("."),
+            root: ".",
+            script: "Cargo.toml",
+            remote_root: None,
+        })
+        .unwrap();
+
+    let mut warm_env = gatel_cgi_protocol::environment::Environment::new(1024);
+    warm_env.insert("REQUEST_METHOD", b"GET").unwrap();
+    let (warm_tx, _warm_rx) = mpsc::channel(4);
+    backend
+        .run(
+            Invocation {
+                input: Box::new(tokio::io::empty()),
+                environment: warm_env,
+                length: 0,
+                head_request: false,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(5),
+                max_request: 1024 * 1024,
+            },
+            Sink {
+                sender: warm_tx,
+                completion: Arc::new(std::sync::atomic::AtomicU8::new(EXPECT_HEAD)),
+            },
+        )
+        .await
+        .unwrap();
+
+    let (body_reader, mut body_writer) = tokio::io::duplex(64);
+    let writer_task = tokio::spawn(async move {
+        body_writer.write_all(b"0123456789ab").await.unwrap();
+        tokio::task::yield_now().await;
+        body_writer.write_all(b"cdefghijklmnopqrstuv").await.unwrap();
+    });
+
+    let mut put_env = gatel_cgi_protocol::environment::Environment::new(1024);
+    put_env.insert("REQUEST_METHOD", b"PUT").unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    backend
+        .run(
+            Invocation {
+                input: Box::new(body_reader),
+                environment: put_env,
+                length: 32,
+                head_request: false,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(5),
+                max_request: 1024 * 1024,
+            },
+            Sink {
+                sender: tx,
+                completion: Arc::new(std::sync::atomic::AtomicU8::new(EXPECT_HEAD)),
+            },
+        )
+        .await
+        .unwrap();
+
+    writer_task.await.unwrap();
+    match rx.recv().await {
+        Some(Message::Head(head)) => assert_eq!(head.status, StatusCode::OK),
+        _ => panic!("expected 200 head"),
+    }
+    match rx.recv().await {
+        Some(Message::Body(body)) => assert_eq!(body, Bytes::from_static(b"ok")),
+        _ => panic!("expected body"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    accept_task.abort();
+}

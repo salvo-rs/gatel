@@ -2,14 +2,14 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
-use crate::{ExchangeError, Transport};
+use crate::Transport;
 
 const MAX_IDLE_POOL_CAP: usize = 128;
 const MAX_IDLE_AGE: Duration = Duration::from_secs(30);
@@ -85,47 +85,88 @@ pub(crate) fn is_clean_idle<S: AsyncRead + Unpin + ?Sized>(stream: &mut S) -> bo
     matches!(Pin::new(stream).poll_read(&mut cx, &mut buf), Poll::Pending)
 }
 
-/// Read a small (`<= 64 KiB`) framed request body once before attempting an
-/// idle keep-alive socket so an untransmitted write or idempotent stale-socket
-/// close before any response byte can reconnect cleanly without losing the upload.
-pub(crate) async fn prefetch_small_input(
-    mut input: Box<dyn AsyncRead + Unpin + Send>,
-    length: u64,
-    deadline: tokio::time::Instant,
-    idle_timeout: Duration,
-) -> Result<Bytes, ExchangeError> {
-    let cap = usize::try_from(length).map_err(|_| ExchangeError::Failed)?;
-    let mut buf = BytesMut::with_capacity(cap);
-    let mut chunk = [0u8; 8192];
-    let mut remaining = cap;
-    while remaining > 0 {
-        let want = remaining.min(chunk.len());
-        let read = bounded_read(deadline, idle_timeout, input.read(&mut chunk[..want])).await?;
-        if read == 0 {
-            return Err(ExchangeError::Failed);
-        }
-        buf.extend_from_slice(&chunk[..read]);
-        remaining -= read;
-    }
-    if bounded_read(deadline, idle_timeout, input.read(&mut chunk[..1])).await? != 0 {
-        return Err(ExchangeError::Failed);
-    }
-    Ok(buf.freeze())
+/// Capture up to `length + 1` request body bytes while streaming live input to
+/// a pooled keep-alive transport, so early backend responses never wait for a
+/// stalled upload and retryable stale-socket failures can replay any prefix
+/// already consumed followed by the remaining unread stream.
+struct SharedReplayInput {
+    inner: Option<Box<dyn AsyncRead + Unpin + Send>>,
+    captured: BytesMut,
+    max_capture: usize,
+    truncated: bool,
+    failed: bool,
 }
 
-async fn bounded_read<F>(
-    deadline: tokio::time::Instant,
-    idle: Duration,
-    future: F,
-) -> Result<usize, ExchangeError>
-where
-    F: std::future::Future<Output = io::Result<usize>>,
-{
-    let limit = deadline.min(tokio::time::Instant::now() + idle);
-    tokio::time::timeout_at(limit, future)
-        .await
-        .map_err(|_| ExchangeError::Timeout)?
-        .map_err(|_| ExchangeError::Failed)
+pub(crate) struct ReplayBuffer {
+    shared: Arc<Mutex<SharedReplayInput>>,
+}
+
+impl ReplayBuffer {
+    pub(crate) fn new(input: Box<dyn AsyncRead + Unpin + Send>, length: u64) -> Self {
+        debug_assert!(length <= REPLAYABLE_BODY_LIMIT);
+        let max_capture = usize::try_from(length).unwrap_or(0).saturating_add(1);
+        Self {
+            shared: Arc::new(Mutex::new(SharedReplayInput {
+                inner: Some(input),
+                captured: BytesMut::new(),
+                max_capture,
+                truncated: false,
+                failed: false,
+            })),
+        }
+    }
+
+    pub(crate) fn reader(&self) -> RecordingReader {
+        RecordingReader {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    pub(crate) fn into_retry_input(self) -> Option<Box<dyn AsyncRead + Unpin + Send>> {
+        let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.truncated || guard.failed {
+            return None;
+        }
+        let inner = guard.inner.take()?;
+        let captured = guard.captured.split().freeze();
+        Some(Box::new(AsyncReadExt::chain(io::Cursor::new(captured), inner)))
+    }
+}
+
+pub(crate) struct RecordingReader {
+    shared: Arc<Mutex<SharedReplayInput>>,
+}
+
+impl AsyncRead for RecordingReader {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        let before = buf.filled().len();
+        let Some(inner) = guard.inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let poll = Pin::new(inner).poll_read(cx, buf);
+        match &poll {
+            Poll::Ready(Ok(())) => {
+                if let Some(added) = buf.filled().get(before..)
+                    && !added.is_empty()
+                {
+                    let room = guard.max_capture.saturating_sub(guard.captured.len());
+                    let take = room.min(added.len());
+                    if take > 0 {
+                        guard.captured.extend_from_slice(&added[..take]);
+                    }
+                    if added.len() > room {
+                        guard.truncated = true;
+                    }
+                }
+            }
+            Poll::Ready(Err(_)) => {
+                guard.failed = true;
+            }
+            Poll::Pending => {}
+        }
+        poll
+    }
 }
 
 #[cfg(test)]
@@ -161,5 +202,48 @@ mod tests {
         drop(closing_peer);
         assert!(pool.take(Duration::from_secs(10)).is_none());
         assert_eq!(pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn replay_buffer_chains_captured_prefix_with_live_remainder_and_preserves_overrun_byte() {
+        let (reader, mut writer) = tokio::io::duplex(64);
+        let replay = ReplayBuffer::new(Box::new(reader), 8);
+        let mut first_attempt = replay.reader();
+
+        writer.write_all(b"abc").await.unwrap();
+        let mut partial = [0u8; 3];
+        first_attempt.read_exact(&mut partial).await.unwrap();
+        assert_eq!(&partial, b"abc");
+        drop(first_attempt);
+
+        let mut retry = replay
+            .into_retry_input()
+            .expect("partial read must be replayable");
+        writer.write_all(b"defgh").await.unwrap();
+        drop(writer);
+        let mut full = Vec::new();
+        retry.read_to_end(&mut full).await.unwrap();
+        assert_eq!(full, b"abcdefgh");
+
+        // Reading `length + 1` bytes remains replayable so protocol trailing-byte
+        // checks still observe an over-long stream; exceeding `length + 1` disables replay.
+        let replay_plus_one = ReplayBuffer::new(Box::new(io::Cursor::new(b"12345".to_vec())), 4);
+        let mut r1 = replay_plus_one.reader();
+        let mut five = [0u8; 5];
+        r1.read_exact(&mut five).await.unwrap();
+        drop(r1);
+        let mut retry_five = replay_plus_one
+            .into_retry_input()
+            .expect("length + 1 must remain replayable");
+        let mut out = Vec::new();
+        retry_five.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"12345");
+
+        let truncated = ReplayBuffer::new(Box::new(io::Cursor::new(b"123456".to_vec())), 4);
+        let mut r2 = truncated.reader();
+        let mut six = [0u8; 6];
+        r2.read_exact(&mut six).await.unwrap();
+        drop(r2);
+        assert!(truncated.into_retry_input().is_none());
     }
 }

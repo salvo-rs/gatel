@@ -9,7 +9,7 @@ use std::time::Duration;
 use gatel_plugin_runtime::DirectiveMeta;
 use tokio::io::AsyncRead;
 
-use crate::pool::{IdlePool, REPLAYABLE_BODY_LIMIT, prefetch_small_input};
+use crate::pool::{IdlePool, REPLAYABLE_BODY_LIMIT, ReplayBuffer};
 use crate::{ExchangeError, ExchangeRequest, Protocol, Running, Sink, Transport};
 
 /// Validated HTTP input, without an assumed socket or child process.
@@ -263,27 +263,8 @@ impl Backend for NetworkBackend {
 
             if let Some(reused) = pool.take(request.idle_timeout) {
                 if request.length <= REPLAYABLE_BODY_LIMIT {
-                    let body = prefetch_small_input(
-                        request.input,
-                        request.length,
-                        request.deadline,
-                        request.idle_timeout,
-                    )
-                    .await?;
                     return run_pooled_with_retry(
-                        &target,
-                        &protocol,
-                        &pool,
-                        &rotation,
-                        reused,
-                        body,
-                        request.environment,
-                        request.length,
-                        request.head_request,
-                        request.deadline,
-                        request.idle_timeout,
-                        request.max_request,
-                        output,
+                        &target, &protocol, &pool, &rotation, reused, request, output,
                     )
                     .await;
                 }
@@ -348,29 +329,32 @@ fn is_idempotent_method(environment: &gatel_cgi_protocol::environment::Environme
         })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_pooled_with_retry(
     target: &Target,
     protocol: &Arc<dyn Protocol>,
     pool: &IdlePool,
     rotation: &AtomicUsize,
     reused: Box<dyn Transport>,
-    body: bytes::Bytes,
-    environment: gatel_cgi_protocol::environment::Environment,
-    length: u64,
-    head_request: bool,
-    deadline: tokio::time::Instant,
-    idle_timeout: Duration,
-    max_request: u64,
+    request: Invocation,
     output: Sink,
 ) -> Result<(), ExchangeError> {
+    let Invocation {
+        input,
+        environment,
+        length,
+        head_request,
+        deadline,
+        idle_timeout,
+        max_request,
+    } = request;
+    let replay = ReplayBuffer::new(input, length);
     let retry_output = output.clone_for_stale_retry();
     let idempotent = is_idempotent_method(&environment);
     match protocol
         .run_reusable(
             ExchangeRequest {
                 stream: reused,
-                input: Box::new(std::io::Cursor::new(body.clone())),
+                input: Box::new(replay.reader()),
                 environment: environment.clone(),
                 length,
                 head_request,
@@ -393,12 +377,15 @@ async fn run_pooled_with_retry(
                 && (matches!(error, ExchangeError::Untransmitted)
                     || (idempotent && matches!(error, ExchangeError::StaleTransport))) =>
         {
+            let Some(retry_input) = replay.into_retry_input() else {
+                return Err(error);
+            };
             let fresh = dial_target(target, deadline, rotation).await?;
             let maybe_clean = protocol
                 .run_reusable(
                     ExchangeRequest {
                         stream: fresh,
-                        input: Box::new(std::io::Cursor::new(body)),
+                        input: retry_input,
                         environment,
                         length,
                         head_request,

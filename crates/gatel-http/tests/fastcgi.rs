@@ -682,3 +682,286 @@ site "*" {{ route "/*" {{ fastcgi "localhost:{backend_port}" root="." script="in
     assert_eq!(accepts.load(Ordering::SeqCst), 2);
     gateway.stop().await;
 }
+
+#[tokio::test]
+async fn pooled_connection_delivers_early_response_while_small_upload_is_stalled() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepted = accepts.clone();
+
+    let peer = tokio::spawn(async move {
+        // Connection 1: serve warmup GET so the connection is parked in IdlePool,
+        // then reject the second request immediately from FCGI_PARAMS while the
+        // client's small upload is still stalled.
+        let (mut stream, _) = listener.accept().await.unwrap();
+        accepted.fetch_add(1, Ordering::SeqCst);
+
+        assert_eq!(record(&mut stream).await.0, 1);
+        while !record(&mut stream).await.1.is_empty() {}
+        assert!(record(&mut stream).await.1.is_empty());
+        send(
+            &mut stream,
+            6,
+            b"Content-Type: text/plain\r\nContent-Length: 4\r\n\r\nwarm",
+        )
+        .await;
+        send(&mut stream, 6, b"").await;
+        send(&mut stream, 3, &[0; 8]).await;
+
+        assert_eq!(record(&mut stream).await.0, 1);
+        let mut params = Vec::new();
+        loop {
+            let (kind, data) = record(&mut stream).await;
+            assert_eq!(kind, 4);
+            if data.is_empty() {
+                break;
+            }
+            params.extend(data);
+        }
+        let env = decode_params(&params);
+        assert_eq!(env["CONTENT_LENGTH"], "1024");
+        send(
+            &mut stream,
+            6,
+            b"Status: 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\ndenied",
+        )
+        .await;
+        send(&mut stream, 6, b"").await;
+        send(&mut stream, 3, &[0; 8]).await;
+
+        // Dirty transport from an unfinished upload must not be reused: the next
+        // request must arrive on a fresh FastCGI connection.
+        let (mut fresh_stream, _) = listener.accept().await.unwrap();
+        accepted.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(record(&mut fresh_stream).await.0, 1);
+        while !record(&mut fresh_stream).await.1.is_empty() {}
+        assert!(record(&mut fresh_stream).await.1.is_empty());
+        send(
+            &mut fresh_stream,
+            6,
+            b"Content-Type: text/plain\r\nContent-Length: 5\r\n\r\nafter",
+        )
+        .await;
+        send(&mut fresh_stream, 6, b"").await;
+        send(&mut fresh_stream, 3, &[0; 8]).await;
+    });
+
+    let mut gateway = Gateway::new("fastcgi-pooled-early-response");
+    gateway.registry = gatel_plan::Registry::builder()
+        .bundle(gatel_bundle_std::bundle())
+        .bundle(gatel_fastcgi::bundle())
+        .build()
+        .unwrap();
+    std::fs::write(gateway.directory.join("index.php"), "<?php").unwrap();
+    let port = free_port();
+    gateway
+        .apply(&format!(
+            r#"global {{ http "127.0.0.1:{port}"; }}
+site "*" {{ route "/*" {{ fastcgi "localhost:{backend_port}" root="." script="index.php" timeout=5 idle-timeout=5; }} }}"#
+        ))
+        .await;
+
+    let warm = request(
+        gateway.address(),
+        "GET /warm HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(warm.starts_with("HTTP/1.1 200"), "{warm}");
+
+    // Send headers declaring 1024 bytes (<= 64 KiB replay limit), write only a
+    // few bytes, and hold the upload open without finishing the body.
+    let started = Instant::now();
+    let mut stalled_client = TcpStream::connect(gateway.address()).await.unwrap();
+    stalled_client
+        .write_all(
+            b"POST /protected HTTP/1.1\r\nHost: test\r\nContent-Length: 1024\r\nConnection: close\r\n\r\npart",
+        )
+        .await
+        .unwrap();
+    stalled_client.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(1), stalled_client.read(&mut chunk))
+            .await
+            .expect("early FastCGI rejection must not wait for stalled upload")
+            .unwrap();
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&raw);
+        if let Some((_, body)) = text.split_once("\r\n\r\n")
+            && body.len() >= 6
+        {
+            break;
+        }
+    }
+    let elapsed = started.elapsed();
+    let early = String::from_utf8_lossy(&raw);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "early response took {elapsed:?}: {early}"
+    );
+    assert!(early.starts_with("HTTP/1.1 401"), "{early}");
+    assert!(early.ends_with("denied"), "{early}");
+    drop(stalled_client);
+
+    let after = request(
+        gateway.address(),
+        "GET /after HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(after.starts_with("HTTP/1.1 200"), "{after}");
+    assert!(after.ends_with("after"), "{after}");
+
+    peer.await.unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn idempotent_put_replays_partial_body_plus_remaining_stream_after_stale_close() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepted = accepts.clone();
+    let (partial_seen_tx, partial_seen_rx) = tokio::sync::oneshot::channel();
+
+    let peer = tokio::spawn(async move {
+        // Connection 1: serve warmup GET, then read FCGI_PARAMS + first 12 bytes
+        // of PUT stdin before closing without any response.
+        let (mut stream, _) = listener.accept().await.unwrap();
+        accepted.fetch_add(1, Ordering::SeqCst);
+
+        assert_eq!(record(&mut stream).await.0, 1);
+        while !record(&mut stream).await.1.is_empty() {}
+        assert!(record(&mut stream).await.1.is_empty());
+        send(
+            &mut stream,
+            6,
+            b"Content-Type: text/plain\r\nContent-Length: 4\r\n\r\nwarm",
+        )
+        .await;
+        send(&mut stream, 6, b"").await;
+        send(&mut stream, 3, &[0; 8]).await;
+
+        assert_eq!(record(&mut stream).await.0, 1);
+        let mut params = Vec::new();
+        loop {
+            let (kind, data) = record(&mut stream).await;
+            assert_eq!(kind, 4);
+            if data.is_empty() {
+                break;
+            }
+            params.extend(data);
+        }
+        let env = decode_params(&params);
+        assert_eq!(env["REQUEST_METHOD"], "PUT");
+        assert_eq!(env["CONTENT_LENGTH"], "32");
+        let mut partial_stdin = Vec::new();
+        while partial_stdin.len() < 12 {
+            let (kind, chunk) = record(&mut stream).await;
+            assert_eq!(kind, 5);
+            assert!(!chunk.is_empty());
+            partial_stdin.extend(chunk);
+        }
+        assert_eq!(partial_stdin, b"0123456789ab");
+        drop(stream);
+        partial_seen_tx.send(()).unwrap();
+
+        // Connection 2: receive the transparent retry with captured prefix + live suffix.
+        let (mut retry_stream, _) = listener.accept().await.unwrap();
+        accepted.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(record(&mut retry_stream).await.0, 1);
+        let mut retry_params = Vec::new();
+        loop {
+            let (kind, data) = record(&mut retry_stream).await;
+            assert_eq!(kind, 4);
+            if data.is_empty() {
+                break;
+            }
+            retry_params.extend(data);
+        }
+        let retry_env = decode_params(&retry_params);
+        assert_eq!(retry_env["REQUEST_METHOD"], "PUT");
+        assert_eq!(retry_env["CONTENT_LENGTH"], "32");
+        let mut full_stdin = Vec::new();
+        loop {
+            let (kind, chunk) = record(&mut retry_stream).await;
+            assert_eq!(kind, 5);
+            if chunk.is_empty() {
+                break;
+            }
+            full_stdin.extend(chunk);
+        }
+        assert_eq!(full_stdin, b"0123456789abcdefghijklmnopqrstuv");
+        send(
+            &mut retry_stream,
+            6,
+            b"Content-Type: text/plain\r\nContent-Length: 9\r\n\r\nstored:32",
+        )
+        .await;
+        send(&mut retry_stream, 6, b"").await;
+        send(&mut retry_stream, 3, &[0; 8]).await;
+    });
+
+    let mut gateway = Gateway::new("fastcgi-put-partial-replay");
+    gateway.registry = gatel_plan::Registry::builder()
+        .bundle(gatel_bundle_std::bundle())
+        .bundle(gatel_fastcgi::bundle())
+        .build()
+        .unwrap();
+    std::fs::write(gateway.directory.join("index.php"), "<?php").unwrap();
+    let port = free_port();
+    gateway
+        .apply(&format!(
+            r#"global {{ http "127.0.0.1:{port}"; }}
+site "*" {{ route "/*" {{ fastcgi "localhost:{backend_port}" root="." script="index.php"; }} }}"#
+        ))
+        .await;
+
+    let warm = request(
+        gateway.address(),
+        "GET /warm HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(warm.starts_with("HTTP/1.1 200"), "{warm}");
+
+    let mut client = TcpStream::connect(gateway.address()).await.unwrap();
+    client
+        .write_all(
+            b"PUT /items/1 HTTP/1.1\r\nHost: test\r\nContent-Length: 32\r\nConnection: close\r\n\r\n0123456789ab",
+        )
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+
+    partial_seen_rx.await.unwrap();
+    client.write_all(b"cdefghijklmnopqrstuv").await.unwrap();
+    client.flush().await.unwrap();
+
+    let mut response = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("stored:32"), "{response}");
+
+    peer.await.unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    gateway.stop().await;
+}
