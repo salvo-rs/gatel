@@ -289,40 +289,131 @@ impl Handler for FileServer {
         let path = request.uri().path().to_string();
         let server = self.clone();
         let request_path = path.clone();
-        let prefetch = crate::ranges::unconditional_identity(request);
+        let is_get = request.method() == http::Method::GET;
+        let has_preconditions = crate::ranges::has_preconditions(request);
+        let has_range = request.headers().contains_key(http::header::RANGE);
+        let accept = crate::encoding_accept::Preferences::parse(request.headers());
+        #[cfg(feature = "compress")]
+        let dynamic_policy = crate::file_encoding::Policy::capture(depot, request);
+
+        #[allow(clippy::large_enum_variant)]
+        enum Resolved {
+            Target(Target),
+            BaseUnreadable(PathBuf, std::io::Error),
+            NotAcceptable,
+            VariantUnreadable(PathBuf, std::io::Error),
+            Ready {
+                source: PathBuf,
+                opened: crate::ranges::OpenedFile,
+                mime: std::borrow::Cow<'static, str>,
+                encoding: Option<&'static str>,
+                #[cfg(feature = "compress")]
+                transform: Option<crate::encode::Encoding>,
+            },
+        }
+
         let resolved = crate::file_jobs::run(&self.blocking, move || {
             let target = server.serve(&request_path);
             let Target::File { path } = target else {
-                return Err(target);
+                return Resolved::Target(target);
             };
-            let opened = crate::ranges::OpenedFile::open_sync(&path, server.blocking.clone());
-            let opened = opened.and_then(|mut file| {
-                let variants = server.precompressed_variants(&path, file.metadata());
-                if prefetch {
-                    file.prefetch()?;
+            let mut opened = match crate::ranges::OpenedFile::open_sync(&path, server.blocking.clone()) {
+                Ok(file) => file,
+                Err(error) => return Resolved::BaseUnreadable(path, error),
+            };
+            let mime = content_type(&path);
+            let variants = server.precompressed_variants(&path, opened.metadata());
+            #[cfg(feature = "compress")]
+            let dynamic = dynamic_policy
+                .as_ref()
+                .map(|policy| policy.available(opened.metadata().len(), &mime))
+                .unwrap_or_default();
+            let offered = variants.iter().map(|(_, coding)| *coding);
+            #[cfg(feature = "compress")]
+            let offered = offered.chain(dynamic.iter().map(|coding| coding.token()));
+            let selection = accept.select(offered);
+            if selection == crate::encoding_accept::Selection::NotAcceptable {
+                return Resolved::NotAcceptable;
+            }
+            let encoding = selection.coding();
+            let mut source = path;
+            #[cfg(feature = "compress")]
+            let mut transform = None;
+            if let Some(coding) = encoding {
+                if let Some((variant, _)) = variants.into_iter().find(|(_, token)| *token == coding) {
+                    source = variant;
+                    opened = match crate::ranges::OpenedFile::open_sync(&source, server.blocking.clone()) {
+                        Ok(file) => file,
+                        Err(error) => return Resolved::VariantUnreadable(source, error),
+                    };
+                } else {
+                    #[cfg(feature = "compress")]
+                    {
+                        transform = dynamic.into_iter().find(|offer| offer.token() == coding);
+                    }
                 }
-                Ok((file, variants))
-            });
-            Ok((path, opened))
+            }
+            if is_get
+                && !has_preconditions
+                && (encoding.is_some() || !has_range)
+                && let Err(error) = opened.prefetch()
+            {
+                return Resolved::VariantUnreadable(source, error);
+            }
+            Resolved::Ready {
+                source,
+                opened,
+                mime,
+                encoding,
+                #[cfg(feature = "compress")]
+                transform,
+            }
         })
         .await;
-        let (file, mut opened, variants) = match resolved {
-            Ok(Ok((path, Ok((file, variants))))) => (path, file, variants),
-            Ok(Ok((path, Err(error)))) => return unreadable(&path, &error, depot, response),
-            Ok(Err(Target::Redirect(location))) => {
+
+        let (source, opened, mime, encoding, transform) = match resolved {
+            Ok(Resolved::Ready {
+                source,
+                opened,
+                mime,
+                encoding,
+                #[cfg(feature = "compress")]
+                transform,
+            }) => {
+                #[cfg(not(feature = "compress"))]
+                let transform = None::<()>;
+                (source, opened, mime, encoding, transform)
+            }
+            Ok(Resolved::BaseUnreadable(path, error)) => {
+                return unreadable(&path, &error, depot, response);
+            }
+            Ok(Resolved::NotAcceptable) => {
+                #[cfg(feature = "compress")]
+                crate::file_encoding::selected(depot);
+                crate::vary::append(response.headers_mut(), "accept-encoding");
+                return crate::file_encoding::reject(depot, response);
+            }
+            Ok(Resolved::VariantUnreadable(source, error)) => {
+                #[cfg(feature = "compress")]
+                crate::file_encoding::selected(depot);
+                crate::vary::append(response.headers_mut(), "accept-encoding");
+                return unreadable(&source, &error, depot, response);
+            }
+            Ok(Resolved::Target(Target::Redirect(location))) => {
                 response.status_code(StatusCode::MOVED_PERMANENTLY);
                 if let Some(value) = crate::local_redirect::location(&location, request.uri().query()) {
                     response.headers_mut().insert(http::header::LOCATION, value);
                 }
                 return;
             }
-            Ok(Err(Target::Listing(directory))) => {
-                crate::file_listing::write(response, depot, &self.root, &directory, &path).await;
+            Ok(Resolved::Target(Target::Listing(directory))) => {
+                crate::file_listing::write(response, depot, &self.blocking, &self.root, &directory, &path)
+                    .await;
                 return;
             }
             // One answer for "no such file", "outside the root" and "not a
             // regular file": the difference is not the client's business.
-            Ok(Err(Target::NotFound | Target::File { .. })) => {
+            Ok(Resolved::Target(Target::NotFound | Target::File { .. })) => {
                 crate::generated(depot);
                 response.status_code(StatusCode::NOT_FOUND);
                 let _ = response.write_body("404 not found\n");
@@ -335,40 +426,10 @@ impl Handler for FileServer {
                 return file_error(&error, depot, response);
             }
         };
-        let offered = variants.iter().map(|(_, coding)| *coding);
-        #[cfg(feature = "compress")]
-        let dynamic =
-            crate::file_encoding::available(depot, request, opened.metadata().len(), content_type(&file));
-        #[cfg(feature = "compress")]
-        let offered = offered.chain(dynamic.iter().map(|coding| coding.token()));
-        let selection = crate::encoding_accept::select(request.headers(), offered);
         #[cfg(feature = "compress")]
         crate::file_encoding::selected(depot);
         // Even an identity-only file can now reject an Accept-Encoding value.
         crate::vary::append(response.headers_mut(), "accept-encoding");
-        if selection == crate::encoding_accept::Selection::NotAcceptable {
-            return crate::file_encoding::reject(depot, response);
-        }
-        let encoding = selection.coding();
-        let mut source = file.clone();
-        #[cfg(feature = "compress")]
-        let mut transform = None;
-        #[cfg(not(feature = "compress"))]
-        let transform = None::<()>;
-        if let Some(coding) = encoding {
-            if let Some((variant, _)) = variants.into_iter().find(|(_, token)| *token == coding) {
-                source = variant;
-                opened = match crate::ranges::OpenedFile::open_with(&source, &self.blocking).await {
-                    Ok(opened) => opened,
-                    Err(error) => return unreadable(&source, &error, depot, response),
-                };
-            } else {
-                #[cfg(feature = "compress")]
-                {
-                    transform = dynamic.into_iter().find(|offer| offer.token() == coding);
-                }
-            }
-        }
         let metadata = opened.metadata();
         let tag = match (encoding, transform) {
             (_, Some(_)) => format!("W/{}", etag(metadata)),
@@ -390,7 +451,7 @@ impl Handler for FileServer {
                 http::HeaderValue::from_static(encoding),
             );
         }
-        if let Ok(value) = http::HeaderValue::from_str(content_type(&file)) {
+        if let Ok(value) = http::HeaderValue::from_str(&mime) {
             response.headers_mut().insert(http::header::CONTENT_TYPE, value);
         }
 
@@ -509,43 +570,52 @@ fn file_error(error: &std::io::Error, depot: &mut Depot, response: &mut Response
     });
 }
 
-/// A small table rather than a dependency: these are the types a gateway
-/// actually serves, and an unknown extension is a byte stream.
-fn content_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "json" => "application/json",
-        "map" => "application/json",
-        "txt" | "md" => "text/plain; charset=utf-8",
-        "xml" => "application/xml",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "ico" => "image/x-icon",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "otf" => "font/otf",
-        "pdf" => "application/pdf",
-        "wasm" => "application/wasm",
-        "zip" => "application/zip",
-        "gz" => "application/gzip",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "csv" => "text/csv; charset=utf-8",
-        _ => "application/octet-stream",
+/// Fast static table for common web assets with Gatel's explicit UTF-8 policy,
+/// backed by `mime-infer` for everything else.
+fn content_type(path: &Path) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return Cow::Borrowed("application/octet-stream");
+    };
+    let lowered = extension.to_ascii_lowercase();
+    let common = match lowered.as_str() {
+        "html" | "htm" => Some("text/html; charset=utf-8"),
+        "css" => Some("text/css; charset=utf-8"),
+        "js" | "mjs" => Some("text/javascript; charset=utf-8"),
+        "json" | "map" => Some("application/json"),
+        "txt" | "md" => Some("text/plain; charset=utf-8"),
+        "xml" => Some("application/xml"),
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "avif" => Some("image/avif"),
+        "ico" => Some("image/x-icon"),
+        "woff" => Some("font/woff"),
+        "woff2" => Some("font/woff2"),
+        "ttf" => Some("font/ttf"),
+        "otf" => Some("font/otf"),
+        "pdf" => Some("application/pdf"),
+        "wasm" => Some("application/wasm"),
+        "zip" => Some("application/zip"),
+        "gz" => Some("application/gzip"),
+        "mp4" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mp3" => Some("audio/mpeg"),
+        "csv" => Some("text/csv; charset=utf-8"),
+        _ => None,
+    };
+    if let Some(common) = common {
+        return Cow::Borrowed(common);
+    }
+    let Some(guessed) = mime_infer::from_ext(&lowered).first() else {
+        return Cow::Borrowed("application/octet-stream");
+    };
+    if guessed.type_() == "text" && guessed.get_param("charset").is_none() {
+        Cow::Owned(format!("{guessed}; charset=utf-8"))
+    } else {
+        Cow::Owned(guessed.as_ref().to_owned())
     }
 }
 
@@ -817,8 +887,73 @@ mod tests {
         assert_eq!(content_type(Path::new("a.html")), "text/html; charset=utf-8");
         assert_eq!(content_type(Path::new("a.js")), "text/javascript; charset=utf-8");
         assert_eq!(content_type(Path::new("a.woff2")), "font/woff2");
+        assert_eq!(content_type(Path::new("a.flac")), "audio/flac");
+        for (file, expected_prefix, utf8_text) in [
+            ("config.yaml", "text/", true),
+            ("config.yml", "text/", true),
+            ("Cargo.toml", "text/", true),
+        ] {
+            let mime = content_type(Path::new(file));
+            if mime.starts_with(expected_prefix) {
+                assert!(
+                    mime.ends_with("; charset=utf-8"),
+                    "{file} resolved to {mime} without explicit UTF-8 charset"
+                );
+            } else {
+                assert_ne!(mime, "application/octet-stream", "{file}");
+                assert!(!utf8_text || mime.starts_with("application/"), "{file}: {mime}");
+            }
+        }
         assert_eq!(content_type(Path::new("a.unknown")), "application/octet-stream");
         assert_eq!(content_type(Path::new("noextension")), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn small_precompressed_file_uses_one_blocking_job() {
+        use gatel_plugin_runtime::blocking::{Budget, Limits};
+        let tree = Tree::new("single-job-precompressed");
+        let source = tree.write("app.js", "console.log('identity');");
+        let variant = tree.write("app.js.br", "precompressed-br-bytes");
+        let stamp = std::fs::metadata(&source).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&variant)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+
+        let budget = Budget::with_file_jobs(Limits::default(), 4).unwrap();
+        let executor = budget.executor();
+        let server = FileServer {
+            blocking: executor.clone(),
+            root: std::fs::canonicalize(&tree.0).unwrap(),
+            index: None,
+            browse: false,
+            precompressed: true,
+            fallback: None,
+        };
+        let mut request = Request::default();
+        *request.method_mut() = http::Method::GET;
+        *request.uri_mut() = "/app.js".parse().unwrap();
+        request
+            .headers_mut()
+            .insert(http::header::ACCEPT_ENCODING, "br, gzip".parse().unwrap());
+        let mut depot = Depot::new();
+        let mut response = Response::new();
+
+        let (_, jobs) = crate::file_jobs::counted(server.handle(
+            &mut request,
+            &mut depot,
+            &mut response,
+            &mut FlowCtrl::default(),
+        ))
+        .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(response.headers()[http::header::CONTENT_ENCODING], "br");
+        assert_eq!(
+            jobs, 1,
+            "variant selection, open, and inline prefetch must complete in one file job"
+        );
     }
 
     #[test]

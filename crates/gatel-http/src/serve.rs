@@ -409,8 +409,11 @@ async fn serve_connection(
     let request_activity = activity.clone();
     let handler = Arc::new((handler, output));
     let write_stall = limits.write_stall;
-    let (driver, registration) =
-        crate::write_stall::Driver::new(write_stall, generation.runtime.pressure.clone());
+    let (driver, registration) = crate::write_stall::Driver::new(
+        write_stall,
+        generation.runtime.pressure.clone(),
+        limits.h2_streams,
+    );
     let proxy = Arc::new(crate::request_budget::ProxyContext {
         preferred,
         work: work.clone(),
@@ -426,19 +429,23 @@ async fn serve_connection(
             let rejection = if active.permit.is_none() {
                 proxy.listener.requests_rejected.increment();
                 Some(http::StatusCode::SERVICE_UNAVAILABLE)
-            } else if request.uri().authority().is_some()
-                && crate::proxy::validate_request_authority(request.uri(), request.headers()).is_err()
-            {
-                // Salvo normalizes Host to the explicit authority before routing.
-                // Check the original fields while both are still available.
-                proxy.listener.unmatched_requests.increment();
-                Some(http::StatusCode::BAD_REQUEST)
             } else {
-                request.extensions_mut().insert(proxy.clone());
-                if let Some(site) = &site {
-                    request.extensions_mut().insert(site.clone());
+                let authority = crate::proxy::validate_request_authority(request.uri(), request.headers());
+                if request.uri().authority().is_some() && authority.is_err() {
+                    // Salvo normalizes Host to the explicit authority before routing.
+                    // Check the original fields while both are still available.
+                    proxy.listener.unmatched_requests.increment();
+                    Some(http::StatusCode::BAD_REQUEST)
+                } else {
+                    request
+                        .extensions_mut()
+                        .insert(crate::proxy::ValidatedAuthority(authority));
+                    request.extensions_mut().insert(proxy.clone());
+                    if let Some(site) = &site {
+                        request.extensions_mut().insert(site.clone());
+                    }
+                    None
                 }
-                None
             };
             let handler = handler.clone();
             let delivery = registration.clone();

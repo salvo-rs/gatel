@@ -18,6 +18,7 @@ gatel-password = { workspace = true, optional = true }
 bytes.workspace = true
 http.workspace = true
 httpdate = { workspace = true, optional = true }
+mime-infer = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 futures-util.workspace = true
 http-body.workspace = true
@@ -38,7 +39,7 @@ tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"
 [features]
 default = ["core", "files", "auth", "cache", "compress", "ratelimit"]
 core = []
-files = ["dep:httpdate","dep:tokio-util"]
+files = ["dep:httpdate", "dep:mime-infer", "dep:tokio-util"]
 cache = ["dep:httpdate","dep:url"]
 compress = ["dep:async-compression","dep:tokio-util"]
 auth = ["dep:gatel-password"]

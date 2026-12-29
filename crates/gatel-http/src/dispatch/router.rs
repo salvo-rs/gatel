@@ -1,9 +1,10 @@
 //! Lower the already sorted plan into Salvo routes. Keep each site's
 //! not-found chain inside its branch so a miss never falls into another site.
 
-use super::*;
 use salvo_core::Router;
 use salvo_core::routing::MethodFilter;
+
+use super::*;
 
 const TAIL: &str = "{**gatel_tail}";
 
@@ -30,7 +31,9 @@ impl Dispatcher {
                 HostMatch::Exact(host) => Router::with_host(host.clone()),
                 HostMatch::Suffix(_) => {
                     let host = site.host.clone();
-                    Router::with_filter_fn(move |req, _| host.matches(&request_host(req)))
+                    Router::with_filter_fn(move |req, _| {
+                        cache_authority(req).is_ok_and(|candidate| host.matches(candidate))
+                    })
                 }
             };
             for (j, route) in site.routes.iter().enumerate() {
@@ -63,10 +66,11 @@ fn route_node(dispatcher: &Arc<Dispatcher>, i: usize, j: usize, mut path: Router
     if !route.matchers.is_empty() {
         let owner = Arc::clone(dispatcher);
         path = path.filter_fn(move |req, _| {
+            let _ = cache_authority(req);
+            let host = peek_cached_host(req).unwrap_or_default();
             let headers = SalvoHeaders(req);
-            let host = request_host(req);
             let context = MatchContext {
-                host: &host,
+                host,
                 method: req.method().as_str(),
                 path: req.uri().path(),
                 query: req.uri().query(),

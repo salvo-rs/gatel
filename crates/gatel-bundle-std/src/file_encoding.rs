@@ -1,16 +1,16 @@
 //! Request-scoped offers shared by the encoder and local file producer.
 //! File metadata allows negotiation before preconditions or body delivery.
+#[cfg(feature = "compress")]
+pub(crate) use offers::*;
 use salvo_core::Depot;
 use salvo_core::http::{Response, StatusCode};
 
 #[cfg(feature = "compress")]
-pub(crate) use offers::*;
-
-#[cfg(feature = "compress")]
 mod offers {
+    use salvo_core::http::Request;
+
     use super::Depot;
     use crate::encode::Encoding;
-    use salvo_core::http::Request;
 
     const OFFERS: &str = "gatel.file.encoding-offers";
     const SELECTED: &str = "gatel.file.encoding-selected";
@@ -30,32 +30,51 @@ mod offers {
         depot.insert(OFFERS, previous);
     }
 
-    pub(crate) fn available(depot: &Depot, request: &Request, size: u64, mime: &str) -> Vec<Encoding> {
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_str(mime).expect("static file MIME"),
-        );
+    pub(crate) struct Policy {
+        offers: Offers,
         #[cfg(feature = "core")]
-        crate::headers::file_preview(depot, &mut headers);
-        let mime = headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok());
-        if crate::encode_metadata::no_transform(request.headers())
-            || crate::encode_metadata::no_transform(&headers)
-            || mime.is_some_and(|mime| !crate::encode::is_compressible(mime))
-        {
-            return Vec::new();
+        preview: Option<crate::headers::Preview>,
+    }
+
+    impl Policy {
+        pub(crate) fn capture(depot: &Depot, request: &Request) -> Option<Self> {
+            let offers = depot.get::<Offers>(OFFERS).cloned().ok()?;
+            if offers.0.is_empty() || crate::encode_metadata::no_transform(request.headers()) {
+                return None;
+            }
+            Some(Self {
+                offers,
+                #[cfg(feature = "core")]
+                preview: crate::headers::Preview::capture(depot),
+            })
         }
-        let mut available = Vec::new();
-        if let Ok(offers) = depot.get::<Offers>(OFFERS) {
-            for &(encoding, minimum) in &offers.0 {
+
+        pub(crate) fn available(&self, size: u64, mime: &str) -> Vec<Encoding> {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_str(mime).expect("static file MIME"),
+            );
+            #[cfg(feature = "core")]
+            if let Some(preview) = &self.preview {
+                preview.apply(&mut headers);
+            }
+            let mime = headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok());
+            if crate::encode_metadata::no_transform(&headers)
+                || mime.is_some_and(|mime| !crate::encode::is_compressible(mime))
+            {
+                return Vec::new();
+            }
+            let mut available = Vec::new();
+            for &(encoding, minimum) in &self.offers.0 {
                 if size >= minimum && !available.contains(&encoding) {
                     available.push(encoding);
                 }
             }
+            available
         }
-        available
     }
 
     pub(crate) fn selected(depot: &mut Depot) {

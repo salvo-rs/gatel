@@ -78,8 +78,25 @@ pub(crate) fn validate_request_authority(
     Ok(Some(parsed))
 }
 
+/// Per-request authority validation result cached once before routing.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedAuthority(pub Result<Option<http::uri::Authority>, &'static str>);
+
+impl ValidatedAuthority {
+    pub fn host_str(&self) -> Result<&str, &'static str> {
+        self.0.as_ref().map_err(|error| *error).map(|authority| {
+            authority
+                .as_ref()
+                .map_or("", |a| a.host().trim_start_matches('[').trim_end_matches(']'))
+        })
+    }
+}
+
 /// Extract the validated authority (`host[:port]` or `[ipv6][:port]`) the client asked for.
 pub(super) fn client_authority(request: &Request) -> Option<http::uri::Authority> {
+    if let Some(cached) = request.extensions().get::<ValidatedAuthority>() {
+        return cached.0.as_ref().ok().and_then(Clone::clone);
+    }
     validate_request_authority(request.uri(), request.headers())
         .ok()
         .flatten()

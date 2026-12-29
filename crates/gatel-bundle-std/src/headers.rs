@@ -307,12 +307,22 @@ struct HeadersHandler {
 #[cfg(all(feature = "files", feature = "compress"))]
 const FILE_PREVIEW: &str = "gatel.file.response-header-operations";
 
-/// Replay the configured response operations in unwind order, without changing
-/// the real response. Local files need final policy before selecting their body.
 #[cfg(all(feature = "files", feature = "compress"))]
-pub(crate) fn file_preview(depot: &Depot, headers: &mut http::HeaderMap) {
-    if let Ok(layers) = depot.get::<Vec<Vec<Compiled>>>(FILE_PREVIEW) {
-        for operations in layers.iter().rev() {
+#[derive(Clone)]
+pub(crate) struct Preview(Vec<Vec<Compiled>>);
+
+#[cfg(all(feature = "files", feature = "compress"))]
+impl Preview {
+    pub(crate) fn capture(depot: &Depot) -> Option<Self> {
+        depot
+            .get::<Vec<Vec<Compiled>>>(FILE_PREVIEW)
+            .cloned()
+            .ok()
+            .map(Self)
+    }
+
+    pub(crate) fn apply(&self, headers: &mut http::HeaderMap) {
+        for operations in self.0.iter().rev() {
             apply(operations, headers);
         }
     }

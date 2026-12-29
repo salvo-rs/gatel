@@ -25,38 +25,63 @@ impl<'a> Selection<'a> {
     }
 }
 
-/// Client quality wins; server order breaks ties. Missing/empty fields select
-/// identity; malformed fields are distinguished from valid negotiation.
-pub(crate) fn select<'a>(headers: &HeaderMap, supported: impl IntoIterator<Item = &'a str>) -> Selection<'a> {
-    let Some(offers) = parse(headers) else {
-        return Selection::Invalid;
-    };
-    let wildcard = offers.get("*").copied().unwrap_or(0);
-    let mut best = None;
-    let mut best_quality = 0;
-    for coding in supported {
-        let quality = offers.get(coding).copied().unwrap_or(wildcard);
-        if quality > best_quality {
-            best = Some(coding);
-            best_quality = quality;
+pub(crate) enum Preferences {
+    Offers(std::collections::BTreeMap<String, u16>),
+    Absent,
+    Invalid,
+}
+
+impl Preferences {
+    pub(crate) fn parse(headers: &HeaderMap) -> Self {
+        if !headers.contains_key(header::ACCEPT_ENCODING) {
+            return Self::Absent;
+        }
+        match parse(headers) {
+            Some(offers) => Self::Offers(offers),
+            None => Self::Invalid,
         }
     }
-    if offers
-        .get("identity")
-        .is_some_and(|quality| *quality > best_quality)
-    {
-        return Selection::Identity;
+
+    pub(crate) fn select<'a>(&self, supported: impl IntoIterator<Item = &'a str>) -> Selection<'a> {
+        let offers = match self {
+            Self::Absent => return Selection::Identity,
+            Self::Invalid => return Selection::Invalid,
+            Self::Offers(offers) => offers,
+        };
+        let wildcard = offers.get("*").copied().unwrap_or(0);
+        let mut best = None;
+        let mut best_quality = 0;
+        for coding in supported {
+            let quality = offers.get(coding).copied().unwrap_or(wildcard);
+            if quality > best_quality {
+                best = Some(coding);
+                best_quality = quality;
+            }
+        }
+        if offers
+            .get("identity")
+            .is_some_and(|quality| *quality > best_quality)
+        {
+            return Selection::Identity;
+        }
+        if let Some(coding) = best {
+            return Selection::Coding(coding);
+        }
+        // RFC 9110 §12.5.3: identity is acceptable by default; only explicit zero
+        // or a wildcard zero without a specific identity entry excludes it.
+        if offers.get("identity").or_else(|| offers.get("*")) == Some(&0) {
+            Selection::NotAcceptable
+        } else {
+            Selection::Identity
+        }
     }
-    if let Some(coding) = best {
-        return Selection::Coding(coding);
-    }
-    // RFC 9110 §12.5.3: identity is acceptable by default; only explicit zero
-    // or a wildcard zero without a specific identity entry excludes it.
-    if offers.get("identity").or_else(|| offers.get("*")) == Some(&0) {
-        Selection::NotAcceptable
-    } else {
-        Selection::Identity
-    }
+}
+
+/// Client quality wins; server order breaks ties. Missing/empty fields select
+/// identity; malformed fields are distinguished from valid negotiation.
+#[cfg(any(feature = "compress", test))]
+pub(crate) fn select<'a>(headers: &HeaderMap, supported: impl IntoIterator<Item = &'a str>) -> Selection<'a> {
+    Preferences::parse(headers).select(supported)
 }
 
 fn parse(headers: &HeaderMap) -> Option<std::collections::BTreeMap<String, u16>> {

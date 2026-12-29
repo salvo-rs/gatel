@@ -105,11 +105,16 @@ pub(crate) type Registration = (Duration, Arc<Pressure>, Registrar);
 pub(crate) struct Driver(Option<mpsc::Receiver<StreamWork>>);
 
 impl Driver {
-    pub fn new(limit: Option<Duration>, pressure: Arc<Pressure>) -> (Self, Option<Registration>) {
+    pub fn new(
+        limit: Option<Duration>,
+        pressure: Arc<Pressure>,
+        h2_streams: u32,
+    ) -> (Self, Option<Registration>) {
         let Some(limit) = limit else {
             return (Self(None), None);
         };
-        let (tx, rx) = mpsc::channel(16);
+        let capacity = (16_u32.max(h2_streams) as usize).min(tokio::sync::Semaphore::MAX_PERMITS);
+        let (tx, rx) = mpsc::channel(capacity);
         (Self(Some(rx)), Some((limit, pressure, Registrar(tx))))
     }
 
@@ -253,7 +258,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stalled_h2_drops_request_without_another_poll() {
         let activity = Activity::new();
-        let (driver, registrar) = Driver::new(Some(Duration::from_secs(1)), Arc::default());
+        let (driver, registrar) = Driver::new(Some(Duration::from_secs(1)), Arc::default(), 16);
         driver
             .run(async {
                 let mut body = response(
@@ -275,7 +280,7 @@ mod tests {
     async fn cancelled_idle_stream_does_not_await_an_upstream_frame() {
         let activity = Activity::new();
         let pressure = Arc::<Pressure>::default();
-        let (driver, registrar) = Driver::new(Some(Duration::from_secs(1)), pressure.clone());
+        let (driver, registrar) = Driver::new(Some(Duration::from_secs(1)), pressure.clone(), 16);
         driver
             .run(async {
                 let upstream = http_body_util::StreamBody::new(futures_util::stream::pending::<
@@ -305,7 +310,7 @@ mod tests {
     #[tokio::test]
     async fn connection_teardown_releases_all_pending_frames() {
         let activity = Activity::new();
-        let (driver, registrar) = Driver::new(Some(Duration::from_secs(60)), Arc::default());
+        let (driver, registrar) = Driver::new(Some(Duration::from_secs(60)), Arc::default(), 64);
         let mut bodies = driver
             .run(async {
                 let mut responses = Vec::new();
@@ -326,6 +331,33 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), activity.expired(Duration::ZERO))
             .await
             .unwrap();
+        for body in &mut bodies {
+            assert!(body.frame().await.unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn registrar_channel_matches_configured_h2_stream_concurrency() {
+        let activity = Activity::new();
+        let (driver, registrar) = Driver::new(Some(Duration::from_secs(60)), Arc::default(), 128);
+        // Enqueue 64 streams before Driver::run polls the receiver; a hardcoded
+        // 16-slot buffer would block on the 17th stream registration.
+        let mut bodies = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let body = tokio::time::timeout(
+                Duration::from_millis(50),
+                response(
+                    http_body_util::Full::new(Bytes::from_static(b"queued")),
+                    activity.request(),
+                    true,
+                    registrar.clone(),
+                ),
+            )
+            .await
+            .expect("registration must not stall below h2_streams");
+            bodies.push(body);
+        }
+        driver.run(std::future::ready(())).await;
         for body in &mut bodies {
             assert!(body.frame().await.unwrap().is_err());
         }

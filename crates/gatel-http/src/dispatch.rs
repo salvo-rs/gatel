@@ -7,16 +7,15 @@
 mod filesystem;
 mod resolve;
 mod router;
-pub use filesystem::FilePredicate;
-use gatel_plugin_runtime::RequestMatch;
-use router::Target;
-
 use std::net::IpAddr;
 use std::sync::Arc;
 
+pub use filesystem::FilePredicate;
 use gatel_model::ResourceId;
 use gatel_observe::metrics::{Listener as ListenerMetrics, Route as RouteMetrics};
 use gatel_plan::{HeaderLookup, HostMatch, MatchContext, Matcher, MethodMatch, PathMatch};
+use gatel_plugin_runtime::RequestMatch;
+use router::Target;
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -214,19 +213,41 @@ fn peer_ip(request: &Request) -> Option<IpAddr> {
 /// The host a request is for: the `Host` header, or the authority for
 /// HTTP/2, lowercased and without the port.
 pub fn request_host(request: &Request) -> String {
-    validated_host(request).unwrap_or_default()
-}
-
-fn validated_host(request: &Request) -> Result<String, &'static str> {
-    let authority = crate::proxy::validate_request_authority(request.uri(), request.headers())?;
-    Ok(authority
+    if let Some(cached) = request.extensions().get::<crate::proxy::ValidatedAuthority>() {
+        return cached.host_str().map(str::to_ascii_lowercase).unwrap_or_default();
+    }
+    crate::proxy::validate_request_authority(request.uri(), request.headers())
+        .ok()
+        .flatten()
         .map(|a| {
             a.host()
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .to_ascii_lowercase()
         })
-        .unwrap_or_default())
+        .unwrap_or_default()
+}
+
+pub(super) fn cache_authority(request: &mut Request) -> Result<&str, &'static str> {
+    if request
+        .extensions()
+        .get::<crate::proxy::ValidatedAuthority>()
+        .is_none()
+    {
+        let parsed = crate::proxy::validate_request_authority(request.uri(), request.headers());
+        request
+            .extensions_mut()
+            .insert(crate::proxy::ValidatedAuthority(parsed));
+    }
+    peek_cached_host(request)
+}
+
+pub(super) fn peek_cached_host(request: &Request) -> Result<&str, &'static str> {
+    request
+        .extensions()
+        .get::<crate::proxy::ValidatedAuthority>()
+        .expect("validated authority cached on request")
+        .host_str()
 }
 
 /// What Gatel answers when no route claimed the request.
@@ -268,13 +289,13 @@ impl Dispatcher {
             return None;
         }
 
-        let Ok(host) = validated_host(request) else {
+        if cache_authority(request).is_err() {
             self.metrics.unmatched_requests.increment();
             depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
             response.status_code(StatusCode::BAD_REQUEST);
             let _ = response.write_body("400 invalid or conflicting host authority\n");
             return None;
-        };
+        }
 
         // Before routing, because the limit belongs to the listener rather than
         // to whichever route happens to claim the request, and because a client
@@ -285,8 +306,7 @@ impl Dispatcher {
             response.status_code(StatusCode::PAYLOAD_TOO_LARGE);
             depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
             let _ = response.write_body(format!(
-                "413 request body of {declared} bytes is larger than the {} byte limit
-",
+                "413 request body of {declared} bytes is larger than the {} byte limit\n",
                 self.max_body
             ));
             return None;
@@ -297,8 +317,20 @@ impl Dispatcher {
         let target = entry.map(|e| e.target);
         let identity = entry.and_then(|e| e.identity.clone());
         let result = match target {
-            Some(target) => self.selected_route(request, &host, target),
-            None => self.canonical_route(request, context.client_ip, &host).await,
+            Some(target) => {
+                let host = peek_cached_host(request).unwrap_or_default();
+                self.selected_route(request, host, target)
+            }
+            None => {
+                let authority = request
+                    .extensions()
+                    .get::<crate::proxy::ValidatedAuthority>()
+                    .and_then(|cached| cached.0.as_ref().ok().cloned().flatten());
+                let host = authority
+                    .as_ref()
+                    .map_or("", |a| a.host().trim_start_matches('[').trim_end_matches(']'));
+                self.canonical_route(request, context.client_ip, host).await
+            }
         };
         let (chain, measure) = match result {
             Err(NoMatch::Unavailable) => {
