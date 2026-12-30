@@ -2,12 +2,15 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::sync::Notify;
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 use crate::Transport;
 
@@ -18,11 +21,23 @@ pub(crate) const REPLAYABLE_BODY_LIMIT: u64 = 64 * 1024;
 struct IdleEntry {
     stream: Box<dyn Transport>,
     parked_at: Instant,
+    expires_at: Instant,
+}
+
+struct IdlePoolState {
+    entries: VecDeque<IdleEntry>,
+    reaper: Option<AbortHandle>,
+    reaper_deadline: Option<Instant>,
 }
 
 pub(crate) struct IdlePool {
     max_idle: usize,
-    entries: Mutex<VecDeque<IdleEntry>>,
+    state: Mutex<IdlePoolState>,
+    reaper_wake: Arc<Notify>,
+}
+
+fn is_expired(entry: &IdleEntry, now: Instant, request_ttl: Duration) -> bool {
+    now >= entry.expires_at || now.saturating_duration_since(entry.parked_at) >= request_ttl
 }
 
 impl IdlePool {
@@ -30,49 +45,153 @@ impl IdlePool {
         let max_idle = concurrency.clamp(1, MAX_IDLE_POOL_CAP);
         Self {
             max_idle,
-            entries: Mutex::new(VecDeque::with_capacity(max_idle.min(16))),
+            state: Mutex::new(IdlePoolState {
+                entries: VecDeque::with_capacity(max_idle.min(16)),
+                reaper: None,
+                reaper_deadline: None,
+            }),
+            reaper_wake: Arc::new(Notify::new()),
         }
     }
 
     pub(crate) fn take(&self, request_idle_timeout: Duration) -> Option<Box<dyn Transport>> {
         let ttl = MAX_IDLE_AGE.min(request_idle_timeout);
         let now = Instant::now();
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        while let Some(front) = entries.front() {
-            if now.duration_since(front.parked_at) >= ttl {
-                entries.pop_front();
-            } else {
+        let mut evicted = Vec::new();
+        let chosen = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            while state
+                .entries
+                .front()
+                .is_some_and(|front| is_expired(front, now, ttl))
+            {
+                if let Some(expired) = state.entries.pop_front() {
+                    evicted.push(expired.stream);
+                }
+            }
+            let mut found = None;
+            while let Some(mut entry) = state.entries.pop_back() {
+                if is_expired(&entry, now, ttl) || !is_clean_idle(&mut entry.stream) {
+                    evicted.push(entry.stream);
+                    continue;
+                }
+                found = Some(entry.stream);
                 break;
             }
-        }
-        while let Some(mut entry) = entries.pop_back() {
-            if now.duration_since(entry.parked_at) >= ttl {
-                continue;
-            }
-            if is_clean_idle(&mut entry.stream) {
-                return Some(entry.stream);
-            }
-        }
-        None
+            found
+        };
+        drop(evicted);
+        chosen
     }
 
-    pub(crate) fn put(&self, mut stream: Box<dyn Transport>) {
-        if !is_clean_idle(&mut stream) {
+    pub(crate) fn put(self: &Arc<Self>, mut stream: Box<dyn Transport>, request_idle_timeout: Duration) {
+        let ttl = MAX_IDLE_AGE.min(request_idle_timeout);
+        if ttl.is_zero() || !is_clean_idle(&mut stream) {
             return;
         }
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        while entries.len() >= self.max_idle {
-            entries.pop_front();
+        let now = Instant::now();
+        let expires_at = now + ttl;
+        let mut evicted = Vec::new();
+        let mut wake_reaper = false;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            while state.entries.front().is_some_and(|front| now >= front.expires_at) {
+                if let Some(expired) = state.entries.pop_front() {
+                    evicted.push(expired.stream);
+                }
+            }
+            while state.entries.len() >= self.max_idle {
+                if let Some(oldest) = state.entries.pop_front() {
+                    evicted.push(oldest.stream);
+                }
+            }
+            state.entries.push_back(IdleEntry {
+                stream,
+                parked_at: now,
+                expires_at,
+            });
+            let reaper_running = state.reaper.as_ref().is_some_and(|handle| !handle.is_finished());
+            if !reaper_running {
+                state.reaper = None;
+                state.reaper_deadline = None;
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let weak = Arc::downgrade(self);
+                    let wake = Arc::clone(&self.reaper_wake);
+                    let join = runtime.spawn(reap_idle_loop(weak, wake));
+                    state.reaper = Some(join.abort_handle());
+                }
+            } else if state
+                .reaper_deadline
+                .is_some_and(|deadline| expires_at < deadline)
+            {
+                wake_reaper = true;
+            }
         }
-        entries.push_back(IdleEntry {
-            stream,
-            parked_at: Instant::now(),
-        });
+        drop(evicted);
+        if wake_reaper {
+            self.reaper_wake.notify_one();
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).entries.len()
+    }
+}
+
+impl Drop for IdlePool {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        if let Some(reaper) = state.reaper.take() {
+            reaper.abort();
+        }
+    }
+}
+
+async fn reap_idle_loop(weak: Weak<IdlePool>, wake: Arc<Notify>) {
+    loop {
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let next_deadline = {
+            let Some(pool) = weak.upgrade() else {
+                return;
+            };
+            let mut evicted = Vec::new();
+            let deadline = {
+                let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                let now = Instant::now();
+                let count = state.entries.len();
+                for _ in 0..count {
+                    if let Some(mut entry) = state.entries.pop_front() {
+                        if now >= entry.expires_at || !is_clean_idle(&mut entry.stream) {
+                            evicted.push(entry.stream);
+                        } else {
+                            state.entries.push_back(entry);
+                        }
+                    }
+                }
+                let next = state.entries.iter().map(|entry| entry.expires_at).min();
+                state.reaper_deadline = next;
+                if next.is_none() {
+                    state.reaper = None;
+                }
+                next
+            };
+            drop(evicted);
+            drop(pool);
+            deadline
+        };
+
+        let Some(deadline) = next_deadline else {
+            return;
+        };
+
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {}
+            _ = &mut notified => {}
+        }
     }
 }
 
@@ -175,33 +294,84 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn new_and_zero_ttl_put_do_not_require_tokio_runtime() {
+        let pool = Arc::new(IdlePool::new(4));
+        let (client, _peer) = tokio::io::duplex(64);
+        pool.put(Box::new(client), Duration::ZERO);
+        assert_eq!(pool.len(), 0);
+    }
+
     #[tokio::test]
     async fn bounded_pool_evicts_excess_dirty_and_closed_transports() {
-        let pool = IdlePool::new(2);
+        let pool = Arc::new(IdlePool::new(2));
+        let ttl = Duration::from_secs(10);
         let (a_client, _a_peer) = tokio::io::duplex(64);
         let (b_client, _b_peer) = tokio::io::duplex(64);
         let (c_client, _c_peer) = tokio::io::duplex(64);
-        pool.put(Box::new(a_client));
-        pool.put(Box::new(b_client));
-        pool.put(Box::new(c_client));
+        pool.put(Box::new(a_client), ttl);
+        pool.put(Box::new(b_client), ttl);
+        pool.put(Box::new(c_client), ttl);
         assert_eq!(pool.len(), 2, "pool capacity must bound idle sockets");
 
         // Dirty transport with unread bytes is rejected on checkin.
         let (dirty_client, mut dirty_peer) = tokio::io::duplex(64);
         dirty_peer.write_all(b"x").await.unwrap();
-        pool.put(Box::new(dirty_client));
+        pool.put(Box::new(dirty_client), ttl);
         assert_eq!(pool.len(), 2);
 
         // Transport closed while parked is discarded on checkout.
-        let _ = pool.take(Duration::from_secs(10));
-        let _ = pool.take(Duration::from_secs(10));
+        let _ = pool.take(ttl);
+        let _ = pool.take(ttl);
         assert_eq!(pool.len(), 0);
         let (closing_client, closing_peer) = tokio::io::duplex(64);
-        pool.put(Box::new(closing_client));
+        pool.put(Box::new(closing_client), ttl);
         assert_eq!(pool.len(), 1);
         drop(closing_peer);
-        assert!(pool.take(Duration::from_secs(10)).is_none());
+        assert!(pool.take(ttl).is_none());
         assert_eq!(pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_closes_expired_transports_without_checkout_and_drops_immediately() {
+        let pool = Arc::new(IdlePool::new(4));
+        let (short_client, mut short_peer) = tokio::io::duplex(64);
+        pool.put(Box::new(short_client), Duration::from_millis(60));
+        assert_eq!(pool.len(), 1);
+
+        let mut probe = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_millis(450), short_peer.read(&mut probe))
+            .await
+            .expect("expired idle transport must close without checkout")
+            .unwrap();
+        assert_eq!(n, 0, "peer must observe EOF when idle transport expires");
+        assert_eq!(pool.len(), 0);
+
+        // Park a long-TTL entry first so the reaper sleeps on a distant deadline,
+        // then park a shorter-TTL entry to verify reaper wakeup rescheduling.
+        let (long_client, mut long_peer) = tokio::io::duplex(64);
+        pool.put(Box::new(long_client), Duration::from_secs(20));
+        tokio::task::yield_now().await;
+
+        let (earlier_client, mut earlier_peer) = tokio::io::duplex(64);
+        pool.put(Box::new(earlier_client), Duration::from_millis(60));
+        assert_eq!(pool.len(), 2);
+
+        let n = tokio::time::timeout(Duration::from_millis(450), earlier_peer.read(&mut probe))
+            .await
+            .expect("earlier TTL entry must reschedule sleeping reaper")
+            .unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(pool.len(), 1);
+
+        // Dropping Arc<IdlePool> before the long entry's TTL must immediately
+        // abort the background sleeper and close remaining parked sockets.
+        drop(pool);
+        let n = tokio::time::timeout(Duration::from_millis(100), long_peer.read(&mut probe))
+            .await
+            .expect("dropping IdlePool must not wait for background reaper sleep")
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[tokio::test]

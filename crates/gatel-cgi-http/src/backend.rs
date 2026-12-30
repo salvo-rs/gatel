@@ -286,7 +286,7 @@ impl Backend for NetworkBackend {
                     )
                     .await?;
                 if let Some(clean) = result {
-                    pool.put(clean);
+                    pool.put(clean, request.idle_timeout);
                 }
                 return Ok(());
             }
@@ -310,7 +310,7 @@ impl Backend for NetworkBackend {
                 )
                 .await?;
             if let Some(clean) = result {
-                pool.put(clean);
+                pool.put(clean, request.idle_timeout);
             }
             Ok(())
         })
@@ -332,7 +332,7 @@ fn is_idempotent_method(environment: &gatel_cgi_protocol::environment::Environme
 async fn run_pooled_with_retry(
     target: &Target,
     protocol: &Arc<dyn Protocol>,
-    pool: &IdlePool,
+    pool: &Arc<IdlePool>,
     rotation: &AtomicUsize,
     reused: Box<dyn Transport>,
     request: Invocation,
@@ -368,7 +368,7 @@ async fn run_pooled_with_retry(
     {
         Ok(maybe_clean) => {
             if let Some(clean) = maybe_clean {
-                pool.put(clean);
+                pool.put(clean, idle_timeout);
             }
             Ok(())
         }
@@ -397,7 +397,7 @@ async fn run_pooled_with_retry(
                 )
                 .await?;
             if let Some(clean) = maybe_clean {
-                pool.put(clean);
+                pool.put(clean, idle_timeout);
             }
             Ok(())
         }

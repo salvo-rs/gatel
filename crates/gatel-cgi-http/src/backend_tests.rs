@@ -507,3 +507,157 @@ async fn network_backend_replays_captured_prefix_and_remaining_stream_on_idempot
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     accept_task.abort();
 }
+
+#[derive(Debug)]
+struct WireKeepAliveProtocol;
+
+impl Protocol for WireKeepAliveProtocol {
+    fn meta(&self) -> &'static DirectiveMeta {
+        static META: DirectiveMeta = DirectiveMeta::terminal("wire-keepalive-cgi");
+        &META
+    }
+
+    fn keep_alive(&self) -> bool {
+        true
+    }
+
+    fn run(&self, _request: ExchangeRequest, _output: Sink) -> Running {
+        unreachable!("keep-alive protocol uses run_reusable")
+    }
+
+    fn run_reusable(&self, mut request: ExchangeRequest, mut output: Sink) -> ReusableRunning {
+        Box::pin(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            tokio::time::timeout(request.timeout, async {
+                request
+                    .stream
+                    .write_all(b"Q")
+                    .await
+                    .map_err(|_| ExchangeError::Failed)?;
+                request.stream.flush().await.map_err(|_| ExchangeError::Failed)?;
+                let mut reply = [0u8; 1];
+                request
+                    .stream
+                    .read_exact(&mut reply)
+                    .await
+                    .map_err(|_| ExchangeError::Failed)?;
+                output
+                    .head(Head {
+                        status: StatusCode::OK,
+                        headers: http::HeaderMap::new(),
+                        content_length: Some(1),
+                    })
+                    .await
+                    .map_err(|_| ExchangeError::Failed)?;
+                output.body(&reply).await.map_err(|_| ExchangeError::Failed)?;
+                output.finish().await.map_err(|_| ExchangeError::Failed)?;
+                Ok(Some(request.stream))
+            })
+            .await
+            .map_err(|_| ExchangeError::Timeout)?
+        })
+    }
+}
+
+#[tokio::test]
+async fn idle_pool_reaper_releases_single_worker_backend_across_routes_without_checkout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepted = accepts.clone();
+
+    // Single-worker server: dedicates its sole worker loop to one persistent TCP
+    // connection until the client actually closes that socket, then accepts the next.
+    let worker = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let conn_no = accepted.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut req = [0u8; 1];
+            loop {
+                match socket.read(&mut req).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let tag = b'0' + (conn_no as u8);
+                        if socket.write_all(&[tag]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let factory = NetworkFactory(Arc::new(WireKeepAliveProtocol));
+    let target = addr.to_string();
+    let cfg = BackendConfig {
+        concurrency: 2,
+        process_limit: None,
+        target: &target,
+        config_root: std::path::Path::new("."),
+        root: ".",
+        script: "Cargo.toml",
+        remote_root: None,
+    };
+    let route_a = factory.prepare(cfg).unwrap();
+    let route_b = factory.prepare(cfg).unwrap();
+
+    // Route A sends one request with an 80ms idle TTL and then receives no more traffic.
+    let mut env_a = gatel_cgi_protocol::environment::Environment::new(1024);
+    env_a.insert("REQUEST_METHOD", b"GET").unwrap();
+    let (tx_a, mut rx_a) = mpsc::channel(4);
+    route_a
+        .run(
+            Invocation {
+                input: Box::new(tokio::io::empty()),
+                environment: env_a,
+                length: 0,
+                head_request: false,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+                idle_timeout: Duration::from_millis(80),
+                max_request: 1024,
+            },
+            Sink {
+                sender: tx_a,
+                completion: Arc::new(std::sync::atomic::AtomicU8::new(EXPECT_HEAD)),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(rx_a.recv().await, Some(Message::Head(h)) if h.status == StatusCode::OK));
+    assert!(matches!(rx_a.recv().await, Some(Message::Body(b)) if b == Bytes::from_static(b"1")));
+
+    // Keep `route_a` alive with zero further checkouts while `route_b` requests the
+    // same single-worker backend. Route A's timer reaper must close the parked socket
+    // after ~80ms so the worker accepts and serves Route B well before its 2s deadline.
+    let started = tokio::time::Instant::now();
+    let mut env_b = gatel_cgi_protocol::environment::Environment::new(1024);
+    env_b.insert("REQUEST_METHOD", b"GET").unwrap();
+    let (tx_b, mut rx_b) = mpsc::channel(4);
+    route_b
+        .run(
+            Invocation {
+                input: Box::new(tokio::io::empty()),
+                environment: env_b,
+                length: 0,
+                head_request: false,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+                idle_timeout: Duration::from_secs(5),
+                max_request: 1024,
+            },
+            Sink {
+                sender: tx_b,
+                completion: Arc::new(std::sync::atomic::AtomicU8::new(EXPECT_HEAD)),
+            },
+        )
+        .await
+        .expect("Route B must succeed once Route A's idle connection expires proactively");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(matches!(rx_b.recv().await, Some(Message::Head(h)) if h.status == StatusCode::OK));
+    assert!(matches!(rx_b.recv().await, Some(Message::Body(b)) if b == Bytes::from_static(b"2")));
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    drop(route_a);
+    drop(route_b);
+    worker.abort();
+}
