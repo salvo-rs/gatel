@@ -5,6 +5,7 @@
 //! also the reference for spellings whose segment boundaries differ.
 
 mod filesystem;
+mod forwarded;
 mod resolve;
 mod router;
 use std::net::IpAddr;
@@ -164,6 +165,16 @@ impl Dispatcher {
     pub fn client_ip(&self, request: &Request) -> Option<IpAddr> {
         let peer = peer_ip(request)?;
         if !is_trusted(peer, &self.trusted_proxies) {
+            return Some(peer);
+        }
+        if !request.headers().contains_key("x-forwarded-for") {
+            if request.headers().contains_key("forwarded") {
+                return Some(forwarded::client_ip(
+                    request.headers(),
+                    peer,
+                    &self.trusted_proxies,
+                ));
+            }
             return Some(peer);
         }
         let mut last_trusted = peer;

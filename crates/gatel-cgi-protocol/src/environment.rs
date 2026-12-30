@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::Error;
 
+#[derive(Clone)]
 pub struct Environment {
     values: BTreeMap<String, Vec<u8>>,
     bytes: usize,

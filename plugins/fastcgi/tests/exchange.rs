@@ -387,3 +387,142 @@ async fn mismatched_environment_and_short_body_fail() {
         Err(Error::RequestLength)
     ));
 }
+
+async fn params_with_flags(stream: &mut DuplexStream, expected_flags: u8) {
+    let (kind, role) = read_record(stream).await;
+    assert_eq!(kind, 1);
+    assert_eq!(role, [0, 1, expected_flags, 0, 0, 0, 0, 0]);
+    loop {
+        let (kind, bytes) = read_record(stream).await;
+        assert_eq!(kind, 4);
+        if bytes.is_empty() {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn keep_alive_reuses_clean_transports_and_discards_dirty_ones() {
+    let (client, mut backend) = tokio::io::duplex(4096);
+    let peer = tokio::spawn(async move {
+        // Exchange 1: clean END_REQUEST -> stream stays reusable.
+        params_with_flags(&mut backend, 1).await;
+        assert!(read_record(&mut backend).await.1.is_empty());
+        write_record(
+            &mut backend,
+            6,
+            b"Content-Type: text/plain\nContent-Length: 3\n\none",
+        )
+        .await;
+        write_record(&mut backend, 6, b"").await;
+        write_record(&mut backend, 3, &[0; 8]).await;
+
+        // Exchange 2 on the same transport: trailing byte after END_REQUEST -> discarded.
+        params_with_flags(&mut backend, 1).await;
+        assert!(read_record(&mut backend).await.1.is_empty());
+        write_record(
+            &mut backend,
+            6,
+            b"Content-Type: text/plain\nContent-Length: 3\n\ntwo",
+        )
+        .await;
+        write_record(&mut backend, 6, b"").await;
+        write_record(&mut backend, 3, &[0; 8]).await;
+        backend.write_all(b"!").await.unwrap();
+    });
+
+    let mut first_out = Collected::default();
+    let first = exchange::run_keep_alive(
+        client,
+        &b""[..],
+        &environment(0),
+        0,
+        false,
+        &mut first_out,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_out.body, b"one");
+    let reused = first
+        .reusable
+        .expect("clean keep-alive transport must be returned");
+
+    // Allow the peer task to enqueue its response + trailing byte.
+    let mut second_out = Collected::default();
+    let second = exchange::run_keep_alive(
+        reused,
+        &b""[..],
+        &environment(0),
+        0,
+        false,
+        &mut second_out,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_out.body, b"two");
+    assert!(
+        second.reusable.is_none(),
+        "transport with trailing unread bytes must be discarded"
+    );
+    peer.await.unwrap();
+
+    // Distinguish untransmitted pre-response EOF, transmitted pre-response EOF,
+    // and mid-record truncation.
+    let (closed_client, closed_backend) = tokio::io::duplex(64);
+    drop(closed_backend);
+    let mut out = Collected::default();
+    let pre = exchange::run_keep_alive(
+        closed_client,
+        &b""[..],
+        &environment(0),
+        0,
+        false,
+        &mut out,
+        Limits::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(pre.before_response);
+    assert!(!pre.transmitted_request);
+
+    let (transmitted_client, mut transmitted_backend) = tokio::io::duplex(64);
+    tokio::spawn(async move {
+        let mut begin = [0u8; 16];
+        transmitted_backend.read_exact(&mut begin).await.unwrap();
+        drop(transmitted_backend);
+    });
+    let mut out = Collected::default();
+    let stale = exchange::run_keep_alive(
+        transmitted_client,
+        &b""[..],
+        &environment(0),
+        0,
+        false,
+        &mut out,
+        Limits::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(stale.before_response);
+    assert!(stale.transmitted_request);
+
+    let (partial_client, mut partial_backend) = tokio::io::duplex(64);
+    tokio::spawn(async move {
+        let _ = partial_backend.write_all(&[1, 6, 0]).await;
+    });
+    let mut out = Collected::default();
+    let mid = exchange::run_keep_alive(
+        partial_client,
+        &b""[..],
+        &environment(0),
+        0,
+        false,
+        &mut out,
+        Limits::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(!mid.before_response);
+}

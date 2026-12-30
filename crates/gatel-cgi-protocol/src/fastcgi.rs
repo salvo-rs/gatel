@@ -8,6 +8,7 @@ pub const STDIN: u8 = 5;
 pub const STDOUT: u8 = 6;
 pub const STDERR: u8 = 7;
 pub const REQUEST: u16 = 1;
+pub const KEEP_CONN: u8 = 1;
 
 #[derive(Debug)]
 pub struct Record<'a> {
@@ -49,7 +50,16 @@ pub fn record(kind: u8, body: &[u8]) -> Result<Vec<u8>, Error> {
 
 pub fn begin() -> Vec<u8> {
     // Responder role, no KEEP_CONN: cancellation closes this request's transport.
-    record(BEGIN, &[0, 1, 0, 0, 0, 0, 0, 0]).unwrap()
+    begin_with_flags(0)
+}
+
+pub fn begin_keep_alive() -> Vec<u8> {
+    // Responder role with FCGI_KEEP_CONN so clean idle sockets can be reused.
+    begin_with_flags(KEEP_CONN)
+}
+
+fn begin_with_flags(flags: u8) -> Vec<u8> {
+    record(BEGIN, &[0, 1, flags, 0, 0, 0, 0, 0]).unwrap()
 }
 
 pub fn params(environment: &Environment) -> Result<Vec<u8>, Error> {

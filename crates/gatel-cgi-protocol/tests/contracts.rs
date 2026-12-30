@@ -119,6 +119,10 @@ fn fixed_fastcgi_vectors_and_padding() {
         fcgi::begin(),
         vec![1, 1, 0, 1, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
     );
+    assert_eq!(
+        fcgi::begin_keep_alive(),
+        vec![1, 1, 0, 1, 0, 8, 0, 0, 0, 1, fcgi::KEEP_CONN, 0, 0, 0, 0, 0]
+    );
     let wire = [1, 6, 0, 1, 0, 3, 2, 0, b'a', b'b', b'c', 9, 9];
     for split in 0..wire.len() {
         assert!(fcgi::decode(&wire[..split]).unwrap().is_none());

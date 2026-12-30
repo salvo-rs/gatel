@@ -77,3 +77,45 @@ fn idle_timeout_is_bounded_and_changes_the_configuration_fingerprint() {
     assert_ne!(fingerprint(1), fingerprint(15));
     assert!(decode(3600).is_some());
 }
+
+#[test]
+fn hostname_and_socket_targets_are_validated_at_decode_time() {
+    let protocol = directive(TestProtocol);
+    let check = |target: &str| {
+        let origin = Origin::synthetic("target-test");
+        let node = Node::new("test-cgi", origin.clone())
+            .with_arg(Value::string(target, origin.clone()))
+            .with_prop("root", Value::string("nonexistent-config-root", origin.clone()))
+            .with_prop("script", Value::string("app.marker", origin));
+        protocol.decode(&node, &mut Diagnostics::new()).is_some()
+    };
+    for valid in [
+        "127.0.0.1:9000",
+        "[::1]:9000",
+        "localhost:9000",
+        "php-fpm:9000",
+        "php-fpm.app.svc.cluster.local.:9000",
+    ] {
+        assert!(check(valid), "expected `{valid}` to be accepted");
+    }
+    for invalid in [
+        "",
+        ".:9000",
+        "..:9000",
+        "php-fpm",
+        "php-fpm:0",
+        "127.0.0.1:0",
+        "[::1]:0",
+        "[::1:9000",
+        ":9000",
+        "http://php-fpm:9000",
+        "php-fpm:9000/app",
+        "-php.local:9000",
+        "php-.local:9000",
+        "php..local:9000",
+        "php-fpm..:9000",
+        "php-fpm.local..:9000",
+    ] {
+        assert!(!check(invalid), "expected `{invalid}` to be rejected");
+    }
+}

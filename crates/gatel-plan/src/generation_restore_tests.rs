@@ -1,5 +1,6 @@
-use gatel_model::{Hasher, SourceId, SourceRev, SourceSnapshot, snapshot_codec};
 use std::sync::Arc;
+
+use gatel_model::{Hasher, SourceId, SourceRev, SourceSnapshot, snapshot_codec};
 
 use super::*;
 use crate::generation::Outcome;

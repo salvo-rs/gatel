@@ -402,7 +402,7 @@ pub async fn backend(name: &'static str) -> SocketAddr {
                     let forwarded = head
                         .lines()
                         .find(|line| line.to_ascii_lowercase().starts_with("x-forwarded-for:"))
-                        .and_then(|line| line.split(':').nth(1))
+                        .and_then(|line| line.split_once(':').map(|(_, value)| value))
                         .map(|value| value.trim().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let body = format!("{name} xff={forwarded}");
