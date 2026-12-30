@@ -28,7 +28,11 @@ async fn read_credential_is_limited_to_exact_diagnostic_gets() {
     for (method, path, expected) in [
         ("GET", "/v1/config/version", 200),
         ("GET", "/v1/config/status", 200),
+        ("GET", "/v1/upstreams", 200),
         ("PUT", "/v1/config", 403),
+        ("POST", "/v1/upstreams/drain", 403),
+        ("POST", "/v1/upstreams/undrain", 403),
+        ("GET", "/v1/upstreams?x=1", 403),
         ("POST", "/v1/config/status", 403),
         ("GET", "/v1/config/status?x=1", 403),
         ("GET", "/v1/config", 403),

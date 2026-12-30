@@ -178,11 +178,26 @@ impl Endpoint {
         &self.current_weight
     }
 
-    fn set_health(&self, health: Health) {
-        self.health.store(health.as_u8() as u32, Ordering::Release);
+    fn set_probe_health(&self, next: Health) -> Option<Health> {
+        let mut current = self.health.load(Ordering::Acquire);
+        loop {
+            let before = Health::from_u8(current as u8);
+            if before == Health::Draining {
+                return None;
+            }
+            match self.health.compare_exchange_weak(
+                current,
+                next.as_u8() as u32,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(before),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
-    fn is_ejected(&self, now: Instant) -> bool {
+    pub fn is_ejected(&self, now: Instant) -> bool {
         if !self.currently_ejected.load(Ordering::Acquire) {
             return false;
         }
@@ -235,6 +250,14 @@ impl std::fmt::Debug for InFlight {
             .field("endpoint", &self.endpoint.id)
             .finish()
     }
+}
+
+/// What changed when an operator drained or undrained a known endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainTransition {
+    pub health: Health,
+    pub changed: bool,
+    pub in_flight: u64,
 }
 
 /// Every backend of one upstream, plus the rules for taking them out.
@@ -296,15 +319,20 @@ impl EndpointSet {
     }
 
     /// Report the outcome of an active probe.
+    ///
+    /// Never transitions an endpoint out of [`Health::Draining`], even when an
+    /// in-flight probe finishes after [`Self::drain_endpoint`] was called.
     pub fn report_probe(&self, id: &str, success: bool) -> Option<Health> {
         let endpoint = self.get(id)?;
         let Some(policy) = &self.active else { return None };
-        let before = endpoint.health();
+        if endpoint.health() == Health::Draining {
+            return None;
+        }
         if success {
             endpoint.consecutive_fail.store(0, Ordering::Relaxed);
             let streak = endpoint.consecutive_ok.fetch_add(1, Ordering::Relaxed) + 1;
             if streak >= policy.healthy_threshold {
-                endpoint.set_health(Health::Healthy);
+                let before = endpoint.set_probe_health(Health::Healthy)?;
                 // A backend that passes its probe has recovered, whatever live
                 // traffic said a moment ago.
                 {
@@ -313,16 +341,17 @@ impl EndpointSet {
                     endpoint.currently_ejected.store(false, Ordering::Release);
                 }
                 endpoint.passive_fails.store(0, Ordering::Relaxed);
+                return (before != Health::Healthy).then_some(Health::Healthy);
             }
         } else {
             endpoint.consecutive_ok.store(0, Ordering::Relaxed);
             let streak = endpoint.consecutive_fail.fetch_add(1, Ordering::Relaxed) + 1;
             if streak >= policy.unhealthy_threshold {
-                endpoint.set_health(Health::Unhealthy);
+                let before = endpoint.set_probe_health(Health::Unhealthy)?;
+                return (before != Health::Unhealthy).then_some(Health::Unhealthy);
             }
         }
-        let after = endpoint.health();
-        (before != after).then_some(after)
+        None
     }
 
     /// Report what live traffic saw. Returns `true` if the endpoint was just
@@ -378,30 +407,71 @@ impl EndpointSet {
     }
 
     /// Take an endpoint out of rotation without changing configuration.
-    pub fn drain(&self, id: &str) -> bool {
-        match self.get(id) {
-            Some(endpoint) => {
-                endpoint.set_health(Health::Draining);
-                true
+    ///
+    /// Idempotent: draining an already-draining endpoint succeeds with
+    /// `changed: false`. Returns `None` only when `id` is unknown.
+    pub fn drain_endpoint(&self, id: &str) -> Option<DrainTransition> {
+        let endpoint = self.get(id)?;
+        let previous = Health::from_u8(
+            endpoint
+                .health
+                .swap(Health::Draining.as_u8() as u32, Ordering::AcqRel) as u8,
+        );
+        let changed = previous != Health::Draining;
+        if changed {
+            endpoint.consecutive_ok.store(0, Ordering::Relaxed);
+            endpoint.consecutive_fail.store(0, Ordering::Relaxed);
+        }
+        Some(DrainTransition {
+            health: Health::Draining,
+            changed,
+            in_flight: endpoint.in_flight(),
+        })
+    }
+
+    /// Return a drained endpoint to probe or traffic eligibility.
+    ///
+    /// Idempotent: undraining an endpoint that is not currently draining leaves
+    /// its current health and probe streaks intact with `changed: false`.
+    /// Returns `None` only when `id` is unknown.
+    pub fn undrain_endpoint(&self, id: &str) -> Option<DrainTransition> {
+        let endpoint = self.get(id)?;
+        let restored = if self.active.is_some() {
+            Health::Unknown
+        } else {
+            Health::Healthy
+        };
+        match endpoint.health.compare_exchange(
+            Health::Draining.as_u8() as u32,
+            restored.as_u8() as u32,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                endpoint.consecutive_ok.store(0, Ordering::Relaxed);
+                endpoint.consecutive_fail.store(0, Ordering::Relaxed);
+                Some(DrainTransition {
+                    health: restored,
+                    changed: true,
+                    in_flight: endpoint.in_flight(),
+                })
             }
-            None => false,
+            Err(current) => Some(DrainTransition {
+                health: Health::from_u8(current as u8),
+                changed: false,
+                in_flight: endpoint.in_flight(),
+            }),
         }
     }
 
+    /// Take an endpoint out of rotation without changing configuration.
+    pub fn drain(&self, id: &str) -> bool {
+        self.drain_endpoint(id).is_some()
+    }
+
     pub fn undrain(&self, id: &str) -> bool {
-        match self.get(id) {
-            Some(endpoint) if endpoint.health() == Health::Draining => {
-                endpoint.set_health(if self.active.is_some() {
-                    Health::Unknown
-                } else {
-                    Health::Healthy
-                });
-                endpoint.consecutive_ok.store(0, Ordering::Relaxed);
-                endpoint.consecutive_fail.store(0, Ordering::Relaxed);
-                true
-            }
-            _ => false,
-        }
+        self.undrain_endpoint(id)
+            .is_some_and(|transition| transition.changed)
     }
 }
 
@@ -567,6 +637,75 @@ mod tests {
         assert!(set.undrain("127.0.0.1:1"));
         assert_eq!(set.eligible().len(), 2);
         assert!(!set.drain("127.0.0.1:9"), "an unknown endpoint cannot be drained");
+    }
+
+    #[test]
+    fn report_probe_never_overwrites_draining_and_undrain_restores_probing() {
+        let set = EndpointSet::new(&upstream(true, Some(passive(1, Duration::from_secs(60)))));
+        set.report_probe("127.0.0.1:1", true);
+        assert_eq!(
+            set.report_probe("127.0.0.1:1", true),
+            Some(Health::Healthy),
+            "two passing probes establish healthy before drain"
+        );
+        // Simulate passive ejection followed by manual drain: probes while
+        // draining must neither overwrite Draining nor clear ejection state.
+        assert!(set.report_traffic("127.0.0.1:1", true));
+        assert_eq!(
+            set.drain_endpoint("127.0.0.1:1"),
+            Some(DrainTransition {
+                health: Health::Draining,
+                changed: true,
+                in_flight: 0,
+            })
+        );
+        assert_eq!(
+            set.drain_endpoint("127.0.0.1:1"),
+            Some(DrainTransition {
+                health: Health::Draining,
+                changed: false,
+                in_flight: 0,
+            }),
+            "draining twice is idempotent and reports changed=false"
+        );
+
+        for outcome in [true, true, true, false, false, false] {
+            assert_eq!(
+                set.report_probe("127.0.0.1:1", outcome),
+                None,
+                "active probe outcomes must not overwrite Health::Draining"
+            );
+            assert_eq!(set.all()[0].health(), Health::Draining);
+        }
+        assert_eq!(set.eligible().len(), 1);
+
+        assert_eq!(
+            set.undrain_endpoint("127.0.0.1:1"),
+            Some(DrainTransition {
+                health: Health::Unknown,
+                changed: true,
+                in_flight: 0,
+            })
+        );
+        // A passing probe streak starts fresh from 0 after undrain; a repeat
+        // undrain on an already-undrained endpoint must not reset that streak.
+        assert_eq!(set.report_probe("127.0.0.1:1", true), None);
+        assert_eq!(
+            set.undrain_endpoint("127.0.0.1:1"),
+            Some(DrainTransition {
+                health: Health::Unknown,
+                changed: false,
+                in_flight: 0,
+            })
+        );
+        assert_eq!(
+            set.report_probe("127.0.0.1:1", true),
+            Some(Health::Healthy),
+            "second passing probe completes recovery after idempotent undrain"
+        );
+        assert_eq!(set.eligible().len(), 2);
+        assert_eq!(set.drain_endpoint("127.0.0.1:9"), None);
+        assert_eq!(set.undrain_endpoint("127.0.0.1:9"), None);
     }
 
     #[test]

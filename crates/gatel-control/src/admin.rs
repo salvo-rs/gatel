@@ -14,6 +14,7 @@ use subtle::ConstantTimeEq;
 pub mod server;
 
 mod status;
+mod upstreams;
 
 const MAX_BODY: usize = gatel_wal::MAX_BODY;
 const MAX_FRAMES: usize = 65_536;
@@ -143,7 +144,7 @@ impl AdminApi {
             .map(|value| value.as_str())
             .unwrap_or("");
         let read_only = request.method() == http::Method::GET
-            && matches!(path, "/v1/config/version" | "/v1/config/status");
+            && matches!(path, "/v1/config/version" | "/v1/config/status" | "/v1/upstreams");
         if !can_write && !read_only {
             return reply(StatusCode::FORBIDDEN, "read-only credential");
         }
@@ -160,11 +161,7 @@ impl AdminApi {
         };
         if path == "/v1/config/status" {
             if request.method() != http::Method::GET {
-                let mut response = reply(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-                response
-                    .headers_mut()
-                    .insert(header::ALLOW, http::HeaderValue::from_static("GET"));
-                return response;
+                return method_not_allowed("GET");
             }
             let (status, activated) = app.configuration_progress();
             return status::reply(
@@ -174,9 +171,22 @@ impl AdminApi {
                 self.checkpoint_mode,
             );
         }
+        if path == "/v1/upstreams" {
+            if request.method() != http::Method::GET {
+                return method_not_allowed("GET");
+            }
+            return upstreams::list(&app);
+        }
+        if matches!(path, "/v1/upstreams/drain" | "/v1/upstreams/undrain") {
+            let drain = path == "/v1/upstreams/drain";
+            return upstreams::mutate(&app, request, drain).await;
+        }
         let status = app.configuration_status();
         let version = status.version();
-        if path == "/v1/config/version" && request.method() == http::Method::GET {
+        if path == "/v1/config/version" {
+            if request.method() != http::Method::GET {
+                return method_not_allowed("GET");
+            }
             let mut response = reply(StatusCode::OK, "configuration version");
             response
                 .headers_mut()
@@ -193,11 +203,7 @@ impl AdminApi {
             return reply(StatusCode::NOT_FOUND, "not found");
         }
         if request.method() != http::Method::PUT {
-            let mut response = reply(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-            response
-                .headers_mut()
-                .insert(header::ALLOW, http::HeaderValue::from_static("PUT"));
-            return response;
+            return method_not_allowed("PUT");
         }
         if !headers.contains_key(header::IF_MATCH) {
             return reply(StatusCode::PRECONDITION_REQUIRED, "If-Match required");
@@ -213,32 +219,10 @@ impl AdminApi {
                 "expected unencoded application/kdl",
             );
         }
-        if headers.contains_key(header::CONTENT_LENGTH) && headers.contains_key(header::TRANSFER_ENCODING) {
-            return reply(StatusCode::BAD_REQUEST, "ambiguous body framing");
-        }
-        let length = if headers.contains_key(header::CONTENT_LENGTH) {
-            match single(headers, header::CONTENT_LENGTH)
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                Some(n) if n <= MAX_BODY as u64 => Some(n as usize),
-                Some(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, "body too large"),
-                None => return reply(StatusCode::BAD_REQUEST, "invalid content length"),
-            }
-        } else {
-            None
+        let body = match read_bounded_body(request, MAX_BODY, MAX_FRAMES).await {
+            Ok(body) => body,
+            Err(response) => return response,
         };
-        let body =
-            match tokio::time::timeout(std::time::Duration::from_secs(5), read_body(request.into_body()))
-                .await
-            {
-                Ok(Ok(body)) => body,
-                Ok(Err(status)) => return reply(status, "invalid request body"),
-                Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, "request body timeout"),
-            };
-        if length.is_some_and(|n| n != body.len()) {
-            return reply(StatusCode::BAD_REQUEST, "content length mismatch");
-        }
         let Ok(text) = String::from_utf8(body) else {
             return reply(StatusCode::BAD_REQUEST, "expected UTF-8");
         };
@@ -298,23 +282,67 @@ fn write_reply(result: Result<Outcome, SourceWriteError>, checkpoint: bool) -> R
     response
 }
 
-fn single(headers: &http::HeaderMap, key: header::HeaderName) -> Option<&str> {
+pub(super) fn single(headers: &http::HeaderMap, key: header::HeaderName) -> Option<&str> {
     let mut values = headers.get_all(key).iter();
     let first = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(first)
 }
 
-async fn read_body<B: Body<Data = Bytes> + Unpin>(mut body: B) -> Result<Vec<u8>, StatusCode> {
+pub(super) async fn read_bounded_body<B>(
+    request: Request<B>,
+    max_bytes: usize,
+    max_frames: usize,
+) -> Result<Vec<u8>, Response<Full<Bytes>>>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    let headers = request.headers();
+    if headers.contains_key(header::CONTENT_LENGTH) && headers.contains_key(header::TRANSFER_ENCODING) {
+        return Err(reply(StatusCode::BAD_REQUEST, "ambiguous body framing"));
+    }
+    let length = if headers.contains_key(header::CONTENT_LENGTH) {
+        match single(headers, header::CONTENT_LENGTH)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            Some(n) if n <= max_bytes as u64 => Some(n as usize),
+            Some(_) => return Err(reply(StatusCode::PAYLOAD_TOO_LARGE, "body too large")),
+            None => return Err(reply(StatusCode::BAD_REQUEST, "invalid content length")),
+        }
+    } else {
+        None
+    };
+    let body = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_body(request.into_body(), max_bytes, max_frames),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(status)) => return Err(reply(status, "invalid request body")),
+        Err(_) => return Err(reply(StatusCode::REQUEST_TIMEOUT, "request body timeout")),
+    };
+    if length.is_some_and(|n| n != body.len()) {
+        return Err(reply(StatusCode::BAD_REQUEST, "content length mismatch"));
+    }
+    Ok(body)
+}
+
+async fn read_body<B: Body<Data = Bytes> + Unpin>(
+    mut body: B,
+    max_bytes: usize,
+    max_frames: usize,
+) -> Result<Vec<u8>, StatusCode> {
     let mut bytes = Vec::new();
     let mut frames = 0;
     while let Some(frame) = body.frame().await {
         frames += 1;
-        if frames > MAX_FRAMES {
+        if frames > max_frames {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
         let data = frame.into_data().map_err(|_| StatusCode::BAD_REQUEST)?;
-        if data.len() > MAX_BODY - bytes.len() {
+        if data.len() > max_bytes - bytes.len() {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         bytes.extend_from_slice(&data);
@@ -322,7 +350,15 @@ async fn read_body<B: Body<Data = Bytes> + Unpin>(mut body: B) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-fn reply(status: StatusCode, message: &'static str) -> Response<Full<Bytes>> {
+pub(super) fn method_not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
+    let mut response = reply(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    response
+        .headers_mut()
+        .insert(header::ALLOW, http::HeaderValue::from_static(allow));
+    response
+}
+
+pub(super) fn reply(status: StatusCode, message: &'static str) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
