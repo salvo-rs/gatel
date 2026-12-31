@@ -55,7 +55,7 @@ pub(super) fn write(path: &Path, chain: &[u8], key: &[u8]) -> Result<(), String>
 }
 
 #[cfg(test)]
-fn write_with(
+pub(super) fn write_with(
     path: &Path,
     chain: &[u8],
     key: &[u8],
@@ -83,7 +83,7 @@ pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
     publish_with(path, bytes, || Ok(()))
 }
 
-fn publish_with(
+pub(super) fn publish_with(
     path: &Path,
     bytes: &[u8],
     before_commit: impl FnOnce() -> std::io::Result<()>,

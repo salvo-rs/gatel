@@ -48,3 +48,28 @@ Gatel 的取消、账户协调、候选证书验证和 generation 发布边界�
 
 当前测试使用本地协议 CA 与自签 fixture；真实外部 CA staging、macOS、断电恢复
 和远端 CI 仍需单独验收。
+
+## 私钥目录访问边界与部署验证
+
+`certon` 的 `FileStorage` 与 Gatel 的 `AtomicCertStore` 在 Unix 上以 `0700` 创建账户目录、以 `0600` 创建临时文件与私钥记录，并在加载私钥时强制校验 `mode & 0o077 == 0`；在 Windows 上 NTFS ACL 无法映射为 POSIX mode，`certon` 与 Gatel 均依赖部署方在父目录配置的继承 DACL。上线前与续期/轮换验收时，须按以下四步验证 ACME 存储目录（含 `certificate-<hash>.identity`、`account-v2-<hash>.key`、`registration-intent.key`、`account.lock` 及 `.gatel-identity-<pid>-<seq>.tmp`）和手动 TLS 私钥 / `file:` Secret 目录：
+
+1. **服务账户与根目录准备**：
+   - **Windows**：以专用服务账户运行 Gatel，在写入任何密钥或启动进程前移除根目录继承权限，仅授予服务账户、`SYSTEM` 与 `Administrators` 对象及容器继承完全控制 `(OI)(CI)F`，彻底剥离 `BUILTIN\Users`、`Authenticated Users` 与 `Everyone`：
+     ```powershell
+     icacls "C:\ProgramData\gatel\acme" /inheritance:r /grant:r `
+       "NT SERVICE\gatel:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+     ```
+   - **Unix**：使用专用非特权服务账户创建 `0700` 目录，并在 systemd 单元与外部密钥下发任务中设置 `UMask=0077` / `umask 077`：
+     ```sh
+     install -d -m 0700 -o gatel -g gatel /var/lib/gatel/acme
+     ```
+2. **子目录继承验证**：
+   - Gatel 初始化 `accounts-v1/<hash>/` 子目录后，在 Windows 上执行 `icacls "C:\ProgramData\gatel\acme\accounts-v1"` 核对新建子目录均继承 `(I)(OI)(CI)(F)` 且不含 `BUILTIN\Users`、`Authenticated Users`、`Everyone`；在 Unix 上核对子目录权限为 `0700`（若已有目录满足 `mode & 0o077 != 0`，`Issuer::new` 将直接拒绝启动）。
+3. **临时暂存文件（`.tmp`）与原子替换边界**：
+   - ACME 证书落盘与续期先在同目录创建 `.gatel-identity-<pid>-<seq>.tmp`（`account-v2-<hash>.key` 与 `registration-intent.key` 也由 `certon::FileStorage` 在同目录写临时文件），`sync_all` 后原子 `rename` 覆盖目标文件；外部工具轮换手动 TLS 私钥或 `file:` Secret 时同样应写 `.tmp` 后 `mv` / `MoveFileEx`。
+   - **Windows 注意事项**：同卷 `MoveFileEx` / `rename` 会**保留 `.tmp` 创建时从其所在暂存目录继承的 DACL**，不会自动改用目标路径旧文件的 ACL。仅收紧单个 `.key` 文件、或在 `%TEMP%` 等含 `BUILTIN\Users` 读取权限的目录生成 `.tmp` 再移动到密钥目录，都会导致轮换后的新私钥暴露给本机其他账户。必须锁紧父目录 `(OI)(CI)` 继承并在同一受限目录内暂存 `.tmp`。
+   - **Unix 注意事项**：Gatel 以 `0600` 创建 `.gatel-identity-*.tmp`；外部轮换工具在 `mv` 前必须以 `0600`（`umask 077` 或 `install -m 0600`）创建 `.tmp`，否则暂存窗口可能泄露私钥，且 `rename` 替换 inode 后会被 Gatel 的 `check_permissions`（要求 `mode & 0o077 == 0`）拒绝重载。
+4. **续期 / 轮换后的双账户验证**：
+   - 原子轮换生成的是全新文件/inode，初次部署及触发一次证书续期或密钥轮换后，须分别用两个账户做正反向验证：
+   - **服务账户验证（应成功）**：确认服务账户可正常创建、读取和热重载初始与轮换后的 `certificate-<hash>.identity`、`account-v2-<hash>.key`、`registration-intent.key`、手动 `.key` 及 `file:` Secret。
+   - **无关普通本地账户验证（应拒绝访问）**：切换到不属于服务账户组且非管理员/非 `root` 的普通本地账户，验证列举目录、读取初始私钥、读取暂存 `.gatel-identity-*.tmp` 以及读取**轮换后新生成的 `.identity` / `.key` 文件**均返回 `Access is denied` / `Permission denied`。自动化回归见 `crates/gatel-tls/src/acme/access_boundary_tests.rs`。

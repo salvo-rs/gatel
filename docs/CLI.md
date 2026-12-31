@@ -246,6 +246,22 @@ certon 0.7 的证书持久化使用 `CertStore` 接口，新写入为同一账�
 可用性和签发限额；本版本尚无自动迁移命令。Unix 账户目录必须限制为 0700，
 Windows 使用继承 ACL，需要另行检查目录访问权限。
 
+### 私钥与 Secret 目录部署访问边界验证
+
+ACME 存储目录（含 `accounts-v1/<hash>/` 下的 `certificate-<hash>.identity`、`account-v2-<hash>.key`、`registration-intent.key`、`account.lock` 与 `.gatel-identity-<pid>-<seq>.tmp`）以及手动入站/上游 TLS 私钥、`file:` Secret、`--admin-token-file` / `--admin-read-token-file` 所在目录，上线与凭据轮换时应按四步完成访问边界验收：
+
+1. **服务账户准备**：
+   - **Windows**：在创建密钥前对根目录关闭继承并仅授予服务账户、`SYSTEM`、`Administrators` `(OI)(CI)F`，移除 `BUILTIN\Users`、`Authenticated Users`、`Everyone`：
+     `icacls "<dir>" /inheritance:r /grant:r "<ServiceAccount>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`
+   - **Unix**：使用专用服务账户创建 `0700` 目录（`install -d -m 0700 -o <svc> -g <svc> "<dir>"`），并在服务环境与外部密钥写入脚本中设置 `umask 077`。
+2. **目录继承检查**：
+   - 启动或初始化后，在 Windows 上用 `icacls "<dir>\accounts-v1"` 确认新建命名空间子目录继承了 `(I)(OI)(CI)(F)` 且无 `BUILTIN\Users` / `Authenticated Users` / `Everyone` 表项；在 Unix 上用 `stat` 确认新建子目录为 `0700`（`mode & 0o077 == 0`）。
+3. **临时暂存文件（`.tmp`）检查**：
+   - 原子轮换通过同目录写 `.gatel-identity-<pid>-<seq>.tmp`（或外部轮换脚本的 `<key>.tmp`）后 `rename` / `mv` 生效。Windows 同卷 `MoveFileEx` / `rename` 会保留 `.tmp` 在暂存目录创建时继承的 DACL，因此必须依赖受限父目录的 `(OI)(CI)` 继承并在该受限目录内生成 `.tmp`，不能仅对旧目标文件改 ACL 或从宽松临时目录移入；Unix 外部轮换工具须确保 `.tmp` 为 `0600`（`umask 077`），否则暂存期间会暴露密钥且 `rename` 后会被 `check_permissions`（`mode & 0o077 == 0`）拒绝加载。
+4. **轮换后双账户实测**：
+   - 用**服务账户**确认初始创建及续期/轮换后均可正常读写与重载新私钥；
+   - 用**无关普通本地账户**确认列举受限目录、读取初始密钥、读取 `.gatel-identity-*.tmp` 暂存文件以及读取**轮换后新生成的 `.identity` / `.key` 文件**均被拒绝（`Access is denied` / `Permission denied`）。详见 [CERTON.md](CERTON.md) 与 [SECURITY.md](../SECURITY.md)。
+
 ## 多个命名文件来源
 
 ```sh
