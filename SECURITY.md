@@ -52,13 +52,15 @@ Before placing production traffic on a host, run the following four-stage verifi
 
 Run Gatel under a dedicated, non-interactive service account and lock down the parent directory before writing keys or starting the process:
 
-- **Windows (NTFS `(OI)(CI)` inherited DACL)** — strip inherited parent ACEs (`BUILTIN\Users`, `Authenticated Users`, `Everyone`) and grant object-inherit `(OI)` and container-inherit `(CI)` permissions only to the service account, `SYSTEM`, and `Administrators`:
+- **Windows (NTFS `(OI)(CI)` inherited DACL)** — reset any pre-existing explicit ACEs on an existing directory tree, strip inherited parent ACEs, and grant object-inherit `(OI)` and container-inherit `(CI)` permissions only to the service account, `SYSTEM`, and `Administrators` while explicitly removing `BUILTIN\Users`, `Authenticated Users`, and `Everyone`:
 
   ```powershell
+  icacls "C:\ProgramData\gatel\secrets" /reset /t
   icacls "C:\ProgramData\gatel\secrets" /inheritance:r /grant:r `
     "NT SERVICE\gatel:(OI)(CI)F" `
     "*S-1-5-18:(OI)(CI)F" `
-    "*S-1-5-32-544:(OI)(CI)F"
+    "*S-1-5-32-544:(OI)(CI)F" `
+    /remove "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0"
   ```
 
 - **Unix (`0700` directory + `0600` files + `umask 077`)** — create the directory with mode `0700` owned by the service account and configure `UMask=0077` in the service unit (and `umask 077` in any external key-provisioning job):

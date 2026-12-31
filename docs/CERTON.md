@@ -54,10 +54,12 @@ Gatel 的取消、账户协调、候选证书验证和 generation 发布边界�
 `certon` 的 `FileStorage` 与 Gatel 的 `AtomicCertStore` 在 Unix 上以 `0700` 创建账户目录、以 `0600` 创建临时文件与私钥记录，并在加载私钥时强制校验 `mode & 0o077 == 0`；在 Windows 上 NTFS ACL 无法映射为 POSIX mode，`certon` 与 Gatel 均依赖部署方在父目录配置的继承 DACL。上线前与续期/轮换验收时，须按以下四步验证 ACME 存储目录（含 `certificate-<hash>.identity`、`account-v2-<hash>.key`、`registration-intent.key`、`account.lock` 及 `.gatel-identity-<pid>-<seq>.tmp`）和手动 TLS 私钥 / `file:` Secret 目录：
 
 1. **服务账户与根目录准备**：
-   - **Windows**：以专用服务账户运行 Gatel，在写入任何密钥或启动进程前移除根目录继承权限，仅授予服务账户、`SYSTEM` 与 `Administrators` 对象及容器继承完全控制 `(OI)(CI)F`，彻底剥离 `BUILTIN\Users`、`Authenticated Users` 与 `Everyone`：
+   - **Windows**：以专用服务账户运行 Gatel，在写入任何密钥或启动进程前先重置已有目录树上的旧显式 ACE，再移除根目录继承权限，仅授予服务账户、`SYSTEM` 与 `Administrators` 对象及容器继承完全控制 `(OI)(CI)F`，并显式移除 `BUILTIN\Users`、`Authenticated Users` 与 `Everyone`：
      ```powershell
+     icacls "C:\ProgramData\gatel\acme" /reset /t
      icacls "C:\ProgramData\gatel\acme" /inheritance:r /grant:r `
-       "NT SERVICE\gatel:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+       "NT SERVICE\gatel:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" `
+       /remove "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0"
      ```
    - **Unix**：使用专用非特权服务账户创建 `0700` 目录，并在 systemd 单元与外部密钥下发任务中设置 `UMask=0077` / `umask 077`：
      ```sh

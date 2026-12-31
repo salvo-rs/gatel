@@ -251,8 +251,8 @@ Windows 使用继承 ACL，需要另行检查目录访问权限。
 ACME 存储目录（含 `accounts-v1/<hash>/` 下的 `certificate-<hash>.identity`、`account-v2-<hash>.key`、`registration-intent.key`、`account.lock` 与 `.gatel-identity-<pid>-<seq>.tmp`）以及手动入站/上游 TLS 私钥、`file:` Secret、`--admin-token-file` / `--admin-read-token-file` 所在目录，上线与凭据轮换时应按四步完成访问边界验收：
 
 1. **服务账户准备**：
-   - **Windows**：在创建密钥前对根目录关闭继承并仅授予服务账户、`SYSTEM`、`Administrators` `(OI)(CI)F`，移除 `BUILTIN\Users`、`Authenticated Users`、`Everyone`：
-     `icacls "<dir>" /inheritance:r /grant:r "<ServiceAccount>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`
+   - **Windows**：在创建密钥前先重置已有目录的显式 ACE（`icacls "<dir>" /reset /t`），再对根目录关闭继承并仅授予服务账户、`SYSTEM`、`Administrators` `(OI)(CI)F`，显式移除 `BUILTIN\Users`、`Authenticated Users`、`Everyone`：
+     `icacls "<dir>" /inheritance:r /grant:r "<ServiceAccount>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /remove "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0"`
    - **Unix**：使用专用服务账户创建 `0700` 目录（`install -d -m 0700 -o <svc> -g <svc> "<dir>"`），并在服务环境与外部密钥写入脚本中设置 `umask 077`。
 2. **目录继承检查**：
    - 启动或初始化后，在 Windows 上用 `icacls "<dir>\accounts-v1"` 确认新建命名空间子目录继承了 `(I)(OI)(CI)(F)` 且无 `BUILTIN\Users` / `Authenticated Users` / `Everyone` 表项；在 Unix 上用 `stat` 确认新建子目录为 `0700`（`mode & 0o077 == 0`）。

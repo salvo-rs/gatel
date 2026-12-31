@@ -18,7 +18,15 @@ struct TempFixture(PathBuf);
 impl TempFixture {
     fn new(tag: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
+        #[cfg(unix)]
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        #[cfg(not(unix))]
+        let base = std::env::temp_dir();
+        let path = base.join(format!(
             "gatel-access-boundary-{tag}-{}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
@@ -143,6 +151,15 @@ mod unix_tests {
         uid == 0
     }
 
+    fn ancestors_traversable_by_others(path: &Path) -> bool {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        canonical.ancestors().all(|ancestor| {
+            std::fs::metadata(ancestor)
+                .map(|meta| meta.permissions().mode() & 0o001 != 0)
+                .unwrap_or(false)
+        })
+    }
+
     #[test]
     fn unix_unprivileged_reader_probe() {
         let deny_raw = std::env::var_os(PROBE_DENY_ENV);
@@ -195,7 +212,7 @@ mod unix_tests {
     }
 
     fn verify_unprivileged_account_denied(fixture_root: &Path, deny: &[&Path], allow: &[&Path]) {
-        if !running_as_root(fixture_root) {
+        if !running_as_root(fixture_root) || !ancestors_traversable_by_others(fixture_root) {
             return;
         }
         let deny_joined = std::env::join_paths(deny).unwrap();
@@ -245,6 +262,18 @@ mod unix_tests {
             "unprivileged reader probe failed (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status
         );
+    }
+
+    #[test]
+    fn ancestors_traversable_check_detects_non_traversable_parent() {
+        let fixture = TempFixture::new("unix-ancestors");
+        std::fs::set_permissions(fixture.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let isolated_tmpdir = fixture.path().join("private-tmpdir");
+        let nested_fixture = isolated_tmpdir.join("child");
+        std::fs::create_dir_all(&nested_fixture).unwrap();
+        std::fs::set_permissions(&isolated_tmpdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&nested_fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!ancestors_traversable_by_others(&nested_fixture));
     }
 
     #[tokio::test]
