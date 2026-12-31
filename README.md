@@ -122,7 +122,7 @@ Both Cargo workspaces pin the same [Salvo revision](https://github.com/salvo-rs/
 for native route inspection and decoded path captures. Cargo fetches this
 revision automatically. Source images build with `docker build .`.
 
-Requires Rust 1.95 or newer (2024 edition). Use the committed lockfile for
+Requires Rust 1.100 or newer (2024 edition). Use the committed lockfile for
 reproducible dependency resolution. Optional plugins are checked together with
 `cargo check --workspace --all-features --all-targets --locked`; this is also
 the minimum-supported-Rust-version compilation gate.

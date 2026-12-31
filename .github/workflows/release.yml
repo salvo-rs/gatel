@@ -264,6 +264,21 @@ jobs:
           set -euo pipefail
           while IFS= read -r crate; do
             echo "::group::$crate"
-            cargo publish -p "$crate" --locked
+            for attempt in 1 2 3; do
+              log="$RUNNER_TEMP/publish-$crate.log"
+              if cargo publish -p "$crate" --locked 2>&1 | tee "$log"; then
+                break
+              fi
+              if (( attempt == 3 )) || ! grep -q 'status 429 Too Many Requests' "$log"; then
+                exit 1
+              fi
+              retry=$(sed -n 's/.*Please try again after \(.* GMT\) and see .*/\1/p' "$log" | tail -1)
+              test -n "$retry"
+              until_epoch=$(date -u -d "$retry" +%s)
+              delay=$((until_epoch - $(date -u +%s) + 10))
+              if (( delay < 10 )); then delay=10; fi
+              echo "Rate limited by crates.io. Retrying $crate in ${delay}s."
+              sleep "$delay"
+            done
             echo "::endgroup::"
           done < publish-plan.txt

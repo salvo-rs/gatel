@@ -5,7 +5,7 @@ runtime, install a process logger, register signal handlers or watch files.
 
 ~~~toml
 [dependencies]
-gatel-engine = { version = "0.3.1", default-features = false }
+gatel-engine = { version = "0.4.0", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ~~~
 

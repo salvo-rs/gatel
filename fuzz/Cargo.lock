@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-bundle-std"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-compression",
  "bytes",
@@ -463,6 +463,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httpdate",
+ "mime-infer",
  "pin-project-lite",
  "salvo_core",
  "tokio",
@@ -473,14 +474,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-cgi-protocol"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "http",
 ]
 
 [[package]]
 name = "gatel-compile"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "gatel-model",
  "gatel-plugin-api",
@@ -511,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-kdl"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "gatel-model",
  "kdl",
@@ -519,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-macros"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -528,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-model"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "zeroize",
@@ -536,14 +537,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-observe"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "time",
 ]
 
 [[package]]
 name = "gatel-password"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "bcrypt",
@@ -552,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "gatel-plan"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "gatel-compile",
  "gatel-model",
@@ -561,14 +562,14 @@ dependencies = [
 
 [[package]]
 name = "gatel-plugin-api"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "gatel-model",
 ]
 
 [[package]]
 name = "gatel-plugin-runtime"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "gatel-model",
  "gatel-observe",
@@ -700,9 +701,8 @@ dependencies = [
  "http-body",
  "httpdate",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.6",
  "tokio",
- "want",
 ]
 
 [[package]]
@@ -756,7 +756,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.6",
  "zerovec",
 ]
 
@@ -809,7 +809,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.6",
  "utf8_iter",
 ]
 
@@ -924,6 +924,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
+name = "mime-infer"
+version = "6.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f78e7cd5cdfcadc0a155aff83f1809afeaeb9f72ab20a9febedc72fe619b0b5"
+dependencies = [
+ "mime",
+ "unicase",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -986,7 +996,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall",
- "smallvec",
+ "smallvec 1.16.6",
  "windows-link",
 ]
 
@@ -1149,9 +1159,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "salvo-serde-util"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba9e5eebe31e6a5e276e8d1dbce4c622348d48dae3e30842c569f80438d49607"
+checksum = "bfd337b1f1791eaf0cb97cb06e091850bc0edf5540143b3f68919e8e50f19af4"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1162,9 +1172,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_core"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9cd3f17e5b4866959ccb18f2f846e81e93675e98b609410241e17e845625e3e"
+checksum = "296dd2f2ea052a76a3c90cb34a76f38f982076e1684fe44fae32915bc9c27fd0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1186,7 +1196,7 @@ dependencies = [
  "salvo_macros",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "sync_wrapper",
  "thiserror",
  "tokio",
@@ -1196,9 +1206,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_macros"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfc764e6fb4714362f9367816eaefbbb98e1cf0f366cb6d80d9fd1ae16f5c94c"
+checksum = "6d2ee73fb3ca1e9072df5e8bd109efebff237b8084ab108ebac53843ddc30476"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1289,6 +1299,12 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 
 [[package]]
 name = "socket2"
@@ -1487,16 +1503,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
-name = "try-lock"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"
@@ -1542,15 +1558,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "want"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
-dependencies = [
- "try-lock",
-]
 
 [[package]]
 name = "wasi"
