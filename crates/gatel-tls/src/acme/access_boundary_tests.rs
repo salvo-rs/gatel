@@ -654,6 +654,18 @@ mod windows_tests {
         }
     }
 
+    /// Windows SDDL (`icacls /save`) abbreviates well-known SIDs such as the
+    /// built-in local Administrator (`S-1-5-21-<domain>-500` -> `LA`), LocalSystem
+    /// (`S-1-5-18` -> `SY`), LocalService (`S-1-5-19` -> `LS`), and NetworkService
+    /// (`S-1-5-20` -> `NS`).
+    fn trustee_matches_sid(trustee: &str, sid: &str) -> bool {
+        trustee.eq_ignore_ascii_case(sid)
+            || (sid.starts_with("S-1-5-21-") && sid.ends_with("-500") && trustee.eq_ignore_ascii_case("LA"))
+            || (sid.eq_ignore_ascii_case("S-1-5-18") && trustee.eq_ignore_ascii_case("SY"))
+            || (sid.eq_ignore_ascii_case("S-1-5-19") && trustee.eq_ignore_ascii_case("LS"))
+            || (sid.eq_ignore_ascii_case("S-1-5-20") && trustee.eq_ignore_ascii_case("NS"))
+    }
+
     fn assert_restricted_root_dir(target: &Path, service_sid: &str, scratch_dir: &Path) {
         let dacl = read_dacl_sddl(target, scratch_dir);
         assert!(
@@ -666,7 +678,7 @@ mod windows_tests {
         assert!(
             dacl.aces.iter().any(|ace| {
                 ace.ace_type == "A"
-                    && ace.trustee.eq_ignore_ascii_case(service_sid)
+                    && trustee_matches_sid(&ace.trustee, service_sid)
                     && ace.ace_flags.contains("OI")
                     && ace.ace_flags.contains("CI")
                     && ace.rights == "FA"
@@ -683,7 +695,7 @@ mod windows_tests {
         assert!(
             dacl.aces.iter().any(|ace| {
                 ace.ace_type == "A"
-                    && ace.trustee.eq_ignore_ascii_case(service_sid)
+                    && trustee_matches_sid(&ace.trustee, service_sid)
                     && ace.ace_flags.contains("OI")
                     && ace.ace_flags.contains("CI")
                     && ace.ace_flags.contains("ID")
@@ -701,13 +713,32 @@ mod windows_tests {
         assert!(
             dacl.aces.iter().any(|ace| {
                 ace.ace_type == "A"
-                    && ace.trustee.eq_ignore_ascii_case(service_sid)
+                    && trustee_matches_sid(&ace.trustee, service_sid)
                     && ace.ace_flags.contains("ID")
                     && ace.rights == "FA"
             }),
             "private file `{}` did not inherit (ID)FA for `{service_sid}`: {}",
             target.display(),
             dacl.raw
+        );
+    }
+
+    #[test]
+    fn sddl_trustee_matches_local_administrator_abbreviation_only_for_rid_500() {
+        let runner_admin = "S-1-5-21-1326781838-1725453237-3268527573-500";
+        let regular_user = "S-1-5-21-1326781838-1725453237-3268527573-1001";
+        let dacl = parse_dacl_sddl("D:AI(A;ID;FA;;;SY)(A;ID;FA;;;S-1-5-32-544)(A;ID;FA;;;LA)");
+        assert_no_unprivileged_access(&dacl, Path::new("account.lock"));
+        assert!(
+            dacl.aces
+                .iter()
+                .any(|ace| trustee_matches_sid(&ace.trustee, runner_admin))
+        );
+        assert!(
+            !dacl
+                .aces
+                .iter()
+                .any(|ace| trustee_matches_sid(&ace.trustee, regular_user))
         );
     }
 
