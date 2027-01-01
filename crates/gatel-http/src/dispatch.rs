@@ -276,6 +276,7 @@ pub fn write_not_found(response: &mut Response, reason: NoRoute) {
 struct Selected<'a> {
     chain: &'a [Arc<dyn Handler>],
     measure: Option<crate::measure::Measure>,
+    is_proxy: bool,
 }
 
 impl Dispatcher {
@@ -343,7 +344,7 @@ impl Dispatcher {
                 self.canonical_route(request, context.client_ip, host).await
             }
         };
-        let (chain, measure) = match result {
+        let (chain, measure, is_proxy) = match result {
             Err(NoMatch::Unavailable) => {
                 self.metrics.unmatched_requests.increment();
                 depot.insert_typed(gatel_plugin_runtime::ResponseOrigin::Gateway);
@@ -368,12 +369,13 @@ impl Dispatcher {
                 (
                     route.chain.as_slice(),
                     Some(crate::measure::Measure::start(Arc::clone(&route.metrics))),
+                    route.terminal_name == "proxy",
                 )
             }
             Err(NoMatch::Site(site)) => {
                 self.metrics.unmatched_requests.increment();
                 context.matched = Some(identity.unwrap_or_else(|| site.identity(None)));
-                (site.fallback.as_slice(), None)
+                (site.fallback.as_slice(), None, false)
             }
             Err(NoMatch::Host) => {
                 // No site claimed the host, so no site's directives apply and
@@ -384,7 +386,11 @@ impl Dispatcher {
                 return None;
             }
         };
-        Some(Selected { chain, measure })
+        Some(Selected {
+            chain,
+            measure,
+            is_proxy,
+        })
     }
 }
 
@@ -416,12 +422,20 @@ impl Dispatcher {
             .await;
         // Even host misses and early responses carry the same listener facts.
         context.install(depot);
-        let Some(Selected { chain, measure }) = selected else {
+        let Some(Selected {
+            chain,
+            measure,
+            is_proxy,
+        }) = selected
+        else {
             if let Some((_, ctrl)) = matched {
                 ctrl.skip_rest();
             }
             return;
         };
+        if is_proxy {
+            crate::proxy::sanitize_ingress_headers(request);
+        }
         if let Some((_, ctrl)) = matched {
             // The middleware and goal already belong to this Salvo flow.
             ctrl.call_next(request, depot, response).await;

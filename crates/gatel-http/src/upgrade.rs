@@ -17,25 +17,89 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 // the clock a test can control.
 use tokio::time::Instant;
 
-/// The header tokens that make a request an upgrade request.
-///
-/// Both are required: `Upgrade` alone is a hint, and `Connection: upgrade`
-/// alone names nothing to upgrade to.
-pub fn requested_protocol(headers: &http::HeaderMap) -> Option<String> {
-    let connection = headers
+fn has_connection_upgrade(headers: &http::HeaderMap) -> bool {
+    headers
         .get_all(http::header::CONNECTION)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
-    if !connection {
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+fn is_forbidden_upgrade_token(offer: &str) -> bool {
+    let name = offer.split_once('/').map_or(offer, |(name, _)| name).trim();
+    name.eq_ignore_ascii_case("h2c") || name.eq_ignore_ascii_case("h2c-prior")
+}
+
+/// Whether the request attempts an HTTP/1.1 upgrade to cleartext HTTP/2 (`h2c`
+/// or `h2c-prior`) or carries non-ASCII `Upgrade` bytes when `Connection:
+/// upgrade` is present.
+///
+/// Allowing an `h2c` raw tunnel would let subsequent multiplexed HTTP/2 streams
+/// bypass per-request gateway routing and guards.
+pub(crate) fn has_forbidden_upgrade(headers: &http::HeaderMap) -> bool {
+    if !has_connection_upgrade(headers) {
+        return false;
+    }
+    for value in headers.get_all(http::header::UPGRADE) {
+        let Ok(text) = value.to_str() else {
+            return true;
+        };
+        if text.split(',').any(is_forbidden_upgrade_token) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verify that an upstream `101 Switching Protocols` response selected a single
+/// non-forbidden protocol matching what the proxy offered in `Upgrade`.
+pub(crate) fn response_matches_protocol(headers: &http::HeaderMap, expected: &str) -> bool {
+    let mut chosen: Option<&str> = None;
+    for value in headers.get_all(http::header::UPGRADE) {
+        let Ok(text) = value.to_str() else {
+            return false;
+        };
+        for raw in text.split(',') {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if is_forbidden_upgrade_token(token) || chosen.is_some() {
+                return false;
+            }
+            chosen = Some(token);
+        }
+    }
+    let Some(chosen) = chosen else {
+        return false;
+    };
+    expected
+        .split(',')
+        .map(str::trim)
+        .any(|offered| !offered.is_empty() && offered.eq_ignore_ascii_case(chosen))
+}
+
+/// The header tokens that make a request an upgrade request.
+///
+/// Both are required: `Upgrade` alone is a hint, and `Connection: upgrade`
+/// alone names nothing to upgrade to. Forbidden `h2c` / `h2c-prior` offers are
+/// never treated as upgradable protocols.
+pub fn requested_protocol(headers: &http::HeaderMap) -> Option<String> {
+    if !has_connection_upgrade(headers) || has_forbidden_upgrade(headers) {
         return None;
     }
-    headers
-        .get(http::header::UPGRADE)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
+    let mut offers = Vec::new();
+    for value in headers.get_all(http::header::UPGRADE) {
+        let text = value.to_str().ok()?;
+        for raw in text.split(',') {
+            let token = raw.trim();
+            if !token.is_empty() {
+                offers.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+    (!offers.is_empty()).then(|| offers.join(", "))
 }
 
 /// Why a tunnel ended, for the log line that closes it.
@@ -202,6 +266,51 @@ mod tests {
             requested_protocol(&headers(&[("connection", "upgrade"), ("upgrade", "")])),
             None
         );
+    }
+
+    #[test]
+    fn h2c_and_h2c_prior_upgrade_offers_are_rejected() {
+        for pairs in [
+            &[("connection", "Upgrade"), ("upgrade", "h2c")][..],
+            &[("connection", "Upgrade"), ("upgrade", "h2c-prior")],
+            &[("connection", "Upgrade"), ("upgrade", "H2C/1.0")],
+            &[("connection", "Upgrade"), ("upgrade", "WebSocket, H2C, chat")],
+            &[
+                ("connection", "Upgrade"),
+                ("upgrade", "websocket"),
+                ("upgrade", "h2c"),
+            ],
+        ] {
+            let map = headers(pairs);
+            assert!(has_forbidden_upgrade(&map), "{pairs:?}");
+            assert_eq!(requested_protocol(&map), None, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn upstream_101_upgrade_header_must_match_requested_protocol() {
+        assert!(response_matches_protocol(
+            &headers(&[("upgrade", "WebSocket")]),
+            "websocket"
+        ));
+        assert!(response_matches_protocol(
+            &headers(&[("upgrade", "chat")]),
+            "websocket, chat"
+        ));
+        assert!(!response_matches_protocol(&headers(&[]), "websocket"));
+        assert!(!response_matches_protocol(
+            &headers(&[("upgrade", "")]),
+            "websocket"
+        ));
+        assert!(!response_matches_protocol(
+            &headers(&[("upgrade", "other")]),
+            "websocket"
+        ));
+        assert!(!response_matches_protocol(&headers(&[("upgrade", "h2c")]), "h2c"));
+        assert!(!response_matches_protocol(
+            &headers(&[("upgrade", "websocket, chat")]),
+            "websocket, chat"
+        ));
     }
 
     #[tokio::test(start_paused = true)]
