@@ -150,23 +150,54 @@ impl Record {
     }
 
     fn clf(&self) -> String {
-        format!(
-            "{} - - [{}] \"{} {} {}\" {} {}",
-            self.client
-                .map(|client| client.to_string())
-                .unwrap_or_else(|| "-".to_string()),
-            clf_time(self.at),
-            self.method,
-            self.path,
-            self.version,
-            self.status,
-            // The format writes `-` rather than 0 for a response with no body.
-            if self.bytes == 0 {
-                "-".to_string()
-            } else {
-                self.bytes.to_string()
-            },
-        )
+        let mut out = String::with_capacity(96 + self.path.len());
+        match self.client {
+            Some(client) => {
+                let _ = write!(out, "{client}");
+            }
+            None => out.push('-'),
+        }
+        let _ = write!(out, " - - [{}] \"", clf_time(self.at));
+        write_clf_escaped(&mut out, &self.method);
+        out.push(' ');
+        write_clf_escaped(&mut out, &self.path);
+        out.push(' ');
+        write_clf_escaped(&mut out, self.version);
+        let _ = write!(out, "\" {} ", self.status);
+        // The format writes `-` rather than 0 for a response with no body.
+        if self.bytes == 0 {
+            out.push('-');
+        } else {
+            let _ = write!(out, "{}", self.bytes);
+        }
+        out
+    }
+}
+
+/// Escape quotes, backslashes, and ASCII control bytes inside the CLF
+/// `"METHOD PATH PROTO"` request field so rewritten paths or query strings
+/// cannot break framing or forge extra log lines. Clean ASCII paths take a
+/// direct slice push without per-character work.
+fn write_clf_escaped(out: &mut String, value: &str) {
+    if !value
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
+    {
+        out.push_str(value);
+        return;
+    }
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            control if (control as u32) < 0x20 || (control as u32) == 0x7f => {
+                let _ = write!(out, "\\x{:02x}", control as u32);
+            }
+            other => out.push(other),
+        }
     }
 }
 
@@ -315,6 +346,22 @@ mod tests {
         let mut record = record();
         record.path = "/a\u{7}b".to_string();
         assert!(record.render(Format::Json).contains("\\u0007"));
+    }
+
+    #[test]
+    fn clf_escapes_quotes_backslashes_crlf_and_ansi_controls() {
+        let mut record = record();
+        record.method = "G\"T\\M\x07".to_string();
+        record.path = "/search?q=a\" HTTP/1.1\" 200 0\r\n1.2.3.4 - - [spoof]\t\x1b[31m\x7f\\end".to_string();
+        let line = record.render(Format::Clf);
+        assert_eq!(
+            line,
+            "203.0.113.9 - - [09/Sep/2001:01:46:40 +0000] \
+             \"G\\\"T\\\\M\\x07 /search?q=a\\\" HTTP/1.1\\\" 200 0\\r\\n1.2.3.4 - - [spoof]\\t\\x1b[31m\\x7f\\\\end HTTP/1.1\" \
+             200 1234"
+        );
+        assert_eq!(line.lines().count(), 1, "CLF output must remain a single line");
+        assert!(!line.bytes().any(|b| b < 0x20 || b == 0x7f), "{line:?}");
     }
 
     #[test]
