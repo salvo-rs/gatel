@@ -7,7 +7,7 @@
 use salvo_core::http::{Response, StatusCode};
 
 use super::ProxyTerminal;
-use super::outbound::HOP_BY_HOP;
+use super::sanitize::{HOP_BY_HOP, unprotected_connection_tokens};
 use crate::upgrade;
 
 impl ProxyTerminal {
@@ -27,21 +27,6 @@ impl ProxyTerminal {
             return;
         };
         let (parts, _) = upstream_response.into_parts();
-        response.status_code(StatusCode::SWITCHING_PROTOCOLS);
-        // A 101 carries only the framing headers that describe the switch.
-        for name in [http::header::CONNECTION, http::header::UPGRADE] {
-            if let Some(value) = parts.headers.get(&name) {
-                response.headers_mut().insert(name, value.clone());
-            }
-        }
-        for (name, value) in &parts.headers {
-            let lower = name.as_str().to_ascii_lowercase();
-            if HOP_BY_HOP.contains(&lower.as_str()) {
-                continue;
-            }
-            response.headers_mut().append(name.clone(), value.clone());
-        }
-
         let mut extensions = parts.extensions;
         let Some(backend_upgrade) = extensions.remove::<hyper::upgrade::OnUpgrade>() else {
             tracing::warn!(
@@ -50,6 +35,7 @@ impl ProxyTerminal {
                 upstream = self.upstream.spec.id.name(),
                 endpoint,
             );
+            response.status_code(StatusCode::BAD_GATEWAY);
             return;
         };
         let Some(client_upgrade) = client_upgrade else {
@@ -58,8 +44,28 @@ impl ProxyTerminal {
                 event = "client_upgrade_unavailable",
                 detail = "the client connection cannot be upgraded",
             );
+            response.status_code(StatusCode::BAD_GATEWAY);
             return;
         };
+
+        response.status_code(StatusCode::SWITCHING_PROTOCOLS);
+        response.headers_mut().insert(
+            http::header::CONNECTION,
+            http::HeaderValue::from_static("Upgrade"),
+        );
+        if let Some(value) = parts.headers.get(http::header::UPGRADE) {
+            response
+                .headers_mut()
+                .insert(http::header::UPGRADE, value.clone());
+        }
+        let connection_tokens = unprotected_connection_tokens(&parts.headers);
+        for (name, value) in &parts.headers {
+            let lower = name.as_str();
+            if HOP_BY_HOP.contains(&lower) || connection_tokens.iter().any(|token| token == lower) {
+                continue;
+            }
+            response.headers_mut().append(name.clone(), value.clone());
+        }
 
         let timeouts = self.upstream.spec.timeouts;
         let upstream = self.upstream.spec.id.name().to_string();

@@ -28,6 +28,7 @@
 //! have its remaining capacity doubled by the gateway trying to help.
 
 mod outbound;
+mod sanitize;
 mod tunnel;
 
 use std::sync::Arc;
@@ -40,6 +41,7 @@ use http_body_util::BodyExt;
 pub(crate) use outbound::{ValidatedAuthority, validate_request_authority};
 use salvo_core::http::{Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
+pub(crate) use sanitize::sanitize_ingress_headers;
 
 use crate::upgrade;
 
@@ -104,6 +106,9 @@ enum ProxyError {
     Upstream(String),
     /// The client's own body could not be read.
     ClientBody(String),
+    /// The request asked for a protocol upgrade or authentication scheme that
+    /// cannot safely traverse a shared reverse proxy.
+    RejectedRequest(&'static str, &'static str),
 }
 
 impl ProxyError {
@@ -119,7 +124,7 @@ impl ProxyError {
             ProxyError::Upstream(_) => StatusCode::BAD_GATEWAY,
             // Not the backend's fault and not ours: the request never arrived
             // in full, so 400 rather than a gateway error.
-            ProxyError::ClientBody(_) => StatusCode::BAD_REQUEST,
+            ProxyError::ClientBody(_) | ProxyError::RejectedRequest(..) => StatusCode::BAD_REQUEST,
         }
     }
 
@@ -137,6 +142,7 @@ impl ProxyError {
             ProxyError::Timeout(..) => "504 the backend did not answer in time\n",
             ProxyError::Upstream(_) => "502 the backend replied badly\n",
             ProxyError::ClientBody(_) => "400 the request body could not be read\n",
+            ProxyError::RejectedRequest(public, _) => public,
         }
     }
 
@@ -148,6 +154,7 @@ impl ProxyError {
             ProxyError::Checkout(error) => error.summary(),
             ProxyError::Timeout(stage, after) => format!("{stage} exceeded {after:?}"),
             ProxyError::Upstream(message) | ProxyError::ClientBody(message) => message.clone(),
+            ProxyError::RejectedRequest(_, detail) => (*detail).to_string(),
         }
     }
 }
@@ -209,6 +216,18 @@ impl ProxyTerminal {
         let target = uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
         let authority = outbound::client_authority(request);
 
+        if sanitize::has_connection_bound_auth(request.headers()) {
+            return Err(ProxyError::RejectedRequest(
+                "400 connection-bound authentication cannot be proxied\n",
+                "refused connection-bound NTLM/Negotiate authentication header",
+            ));
+        }
+        if upgrade::has_forbidden_upgrade(request.headers()) {
+            return Err(ProxyError::RejectedRequest(
+                "400 h2c upgrades are not supported\n",
+                "refused h2c/h2c-prior upgrade offer",
+            ));
+        }
         let upgrade_to = upgrade::requested_protocol(request.headers());
         if upgrade_to.is_some() && spec.protocol == gatel_plan::UpstreamProtocol::Http2 {
             // An upgrade over HTTP/2 is extended CONNECT, which is a different
@@ -442,8 +461,23 @@ impl ProxyTerminal {
             self.attempted(gatel_observe::Attempt::Answered, attempt_started);
 
             // A backend that agreed to upgrade means this connection stops
-            // being HTTP. It leaves the pool and becomes a tunnel.
-            if status == 101 && upgrade_to.is_some() {
+            // being HTTP. Verify the 101 actually honours the requested
+            // protocol before leaving the pool and splicing a raw tunnel.
+            if status == 101 {
+                let Some(expected_protocol) = upgrade_to.as_deref() else {
+                    self.upstream.endpoints.report_traffic(&endpoint.id, true);
+                    lease.poison();
+                    return Err(ProxyError::Upstream(
+                        "upstream returned 101 Switching Protocols without an upgrade request".into(),
+                    ));
+                };
+                if !upgrade::response_matches_protocol(upstream_response.headers(), expected_protocol) {
+                    self.upstream.endpoints.report_traffic(&endpoint.id, true);
+                    lease.poison();
+                    return Err(ProxyError::Upstream(
+                        "upstream 101 Switching Protocols did not match requested Upgrade protocol".into(),
+                    ));
+                }
                 self.upstream.endpoints.report_traffic(&endpoint.id, false);
                 lease.poison();
                 self.start_tunnel(

@@ -14,29 +14,11 @@ use gatel_state::{Body, BoxError, Endpoint, InFlight, Lease};
 use http_body_util::{BodyExt, Full};
 use salvo_core::http::{Request, Response};
 
+use super::sanitize::{
+    CLIENT_FORWARDING, HOP_BY_HOP, IngressSanitized, SanitizedRequestBody, is_forbidden_trailer_field,
+    unprotected_connection_tokens,
+};
 use super::{Payload, ProxyError, ProxyTerminal};
-
-/// Headers that describe one hop and must never be forwarded to the next one.
-pub(super) const HOP_BY_HOP: [&str; 8] = [
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
-
-/// Client-supplied forwarding claims that must never pass through untouched.
-const CLIENT_FORWARDING: [&str; 6] = [
-    "forwarded",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-port",
-    "x-forwarded-proto",
-    "x-real-ip",
-];
 
 /// Validate and extract the canonical authority (`host[:port]` or `[ipv6][:port]`)
 /// shared by routing and upstream forwarding.
@@ -112,19 +94,15 @@ fn fallback_authority(spec: &gatel_plan::Upstream, endpoint: &Endpoint) -> Strin
     endpoint.target.describe()
 }
 
-fn replay_with_trailers(bytes: Bytes, fields: &http::HeaderMap) -> Body {
+fn replay_with_trailers(bytes: Bytes, fields: &http::HeaderMap, request_headers: &http::HeaderMap) -> Body {
     let mut trailers = fields.clone();
-    for name in HOP_BY_HOP
-        .into_iter()
-        .chain(CLIENT_FORWARDING)
-        .chain(["host", "content-length"])
-    {
-        trailers.remove(name);
+    trailers.retain(|name, _| !is_forbidden_trailer_field(name) && !request_headers.contains_key(name));
+    let full = Full::new(bytes).map_err(|never| -> BoxError { match never {} });
+    if trailers.is_empty() {
+        full.boxed()
+    } else {
+        full.with_trailers(std::future::ready(Some(Ok(trailers)))).boxed()
     }
-    Full::new(bytes)
-        .map_err(|never| -> BoxError { match never {} })
-        .with_trailers(std::future::ready(Some(Ok(trailers))))
-        .boxed()
 }
 
 #[cfg(test)]
@@ -133,8 +111,12 @@ async fn replay_keeps_request_trailers_on_every_attempt() {
     let mut fields = http::HeaderMap::new();
     fields.insert("x-checksum", http::HeaderValue::from_static("ok"));
     fields.insert("connection", http::HeaderValue::from_static("close"));
+    fields.insert("authorization", http::HeaderValue::from_static("Bearer spoof"));
+    fields.insert("x-forwarded-for", http::HeaderValue::from_static("1.2.3.4"));
+    fields.insert("x-auth-user", http::HeaderValue::from_static("root"));
+    let request_headers = http::HeaderMap::new();
     for _ in 0..2 {
-        let mut body = replay_with_trailers(Bytes::from_static(b"test"), &fields);
+        let mut body = replay_with_trailers(Bytes::from_static(b"test"), &fields, &request_headers);
         assert_eq!(body.frame().await.unwrap().unwrap().data_ref().unwrap(), "test");
         let end = body.frame().await.unwrap().unwrap().into_trailers().unwrap();
         assert_eq!(end["x-checksum"], "ok");
@@ -190,6 +172,7 @@ impl ProxyTerminal {
         let headers = builder.headers_mut().expect("a fresh builder has no error");
         // Rebuild the header map rather than editing it, so a hop-by-hop
         // header cannot survive by being spelled unusually.
+        let ingress_sanitized = request.extensions().get::<IngressSanitized>().is_some();
         let connection_tokens = connection_tokens(request);
         let mut preserve_te_trailers = false;
         for (name, value) in request.headers() {
@@ -205,9 +188,11 @@ impl ProxyTerminal {
                 preserve_te_trailers = true;
                 continue;
             }
+            let untrusted_x_forwarded = !ingress_sanitized && lower.starts_with("x-forwarded-");
             if lower == "host"
                 || HOP_BY_HOP.contains(&lower)
                 || CLIENT_FORWARDING.contains(&lower)
+                || untrusted_x_forwarded
                 || connection_tokens.iter().any(|token| token == lower)
             {
                 continue;
@@ -264,15 +249,19 @@ impl ProxyTerminal {
                 if protocol == UpstreamProtocol::Http2
                     && let Some(trailers) = trailers
                 {
-                    replay_with_trailers(bytes.clone(), trailers)
+                    replay_with_trailers(bytes.clone(), trailers, headers)
                 } else {
                     Full::new(bytes.clone()).map_err(|never| match never {}).boxed()
                 }
             }
-            Payload::Streaming => request
-                .take_body()
-                .map_err(|error| Box::new(error) as BoxError)
-                .boxed(),
+            Payload::Streaming => {
+                let header_keys = headers.keys().cloned().collect();
+                SanitizedRequestBody {
+                    inner: request.take_body(),
+                    header_keys,
+                }
+                .boxed()
+            }
         };
         builder
             .body(body)
@@ -324,15 +313,7 @@ impl ProxyTerminal {
 }
 
 pub(super) fn forward_response_headers(mut headers: http::HeaderMap, dest: &mut http::HeaderMap) {
-    let connection_tokens: Vec<String> = headers
-        .get_all(http::header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(',').map(str::trim))
-        // Keep-Alive is already covered by HOP_BY_HOP.
-        .filter(|token| !token.eq_ignore_ascii_case("keep-alive"))
-        .map(str::to_ascii_lowercase)
-        .collect();
+    let connection_tokens = unprotected_connection_tokens(&headers);
     headers.retain(|name, _| {
         let lower = name.as_str();
         !HOP_BY_HOP.contains(&lower) && !connection_tokens.iter().any(|token| token == lower)
@@ -357,17 +338,7 @@ pub(super) fn cookie_value<'a>(request: &'a Request, name: &str) -> Option<&'a s
 }
 
 pub(super) fn connection_tokens(request: &Request) -> Vec<String> {
-    request
-        .headers()
-        .get_all(http::header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(',').map(str::trim))
-        // Already stripped unconditionally. The usual keep-alive header
-        // requires no allocation.
-        .filter(|token| !token.eq_ignore_ascii_case("keep-alive"))
-        .map(str::to_ascii_lowercase)
-        .collect()
+    unprotected_connection_tokens(request.headers())
 }
 
 /// Whether the request carries a body the upstream would have to read.
@@ -445,33 +416,50 @@ impl http_body::Body for GuardedBody {
                 ),
             )) as BoxError)));
         }
-        match this.inner.poll_frame(context) {
-            Poll::Ready(frame) => {
-                *this.idle_armed = false;
-                if matches!(frame, Some(Err(_))) {
-                    this.lease.poison();
-                }
-                Poll::Ready(frame.map(|result| result.map_err(|error| Box::new(error) as BoxError)))
-            }
-            // Nothing arrived. The response head is already on its way to the
-            // client, so there is no status left to change: the only thing this
-            // can do is stop, which truncates the body and frees everything the
-            // stalled backend was holding.
-            Poll::Pending => {
-                if !*this.idle_armed {
-                    let gap = *this.gap;
-                    this.idle.as_mut().reset(tokio::time::Instant::now() + gap);
-                    *this.idle_armed = true;
-                }
-                match this.idle.poll(context) {
-                    Poll::Ready(()) => {
-                        this.lease.poison();
-                        Poll::Ready(Some(Err(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!("the backend stopped sending the response body for {:?}", this.gap),
-                        )) as BoxError)))
+        loop {
+            match this.inner.as_mut().poll_frame(context) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    *this.idle_armed = false;
+                    match frame.into_trailers() {
+                        Ok(mut trailers) => {
+                            trailers.retain(|name, _| !is_forbidden_trailer_field(name));
+                            if trailers.is_empty() {
+                                continue;
+                            }
+                            return Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers))));
+                        }
+                        Err(frame) => return Poll::Ready(Some(Ok(frame))),
                     }
-                    Poll::Pending => Poll::Pending,
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    *this.idle_armed = false;
+                    this.lease.poison();
+                    return Poll::Ready(Some(Err(Box::new(error) as BoxError)));
+                }
+                Poll::Ready(None) => {
+                    *this.idle_armed = false;
+                    return Poll::Ready(None);
+                }
+                // Nothing arrived. The response head is already on its way to the
+                // client, so there is no status left to change: the only thing this
+                // can do is stop, which truncates the body and frees everything the
+                // stalled backend was holding.
+                Poll::Pending => {
+                    if !*this.idle_armed {
+                        let gap = *this.gap;
+                        this.idle.as_mut().reset(tokio::time::Instant::now() + gap);
+                        *this.idle_armed = true;
+                    }
+                    return match this.idle.as_mut().poll(context) {
+                        Poll::Ready(()) => {
+                            this.lease.poison();
+                            Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!("the backend stopped sending the response body for {:?}", this.gap),
+                            )) as BoxError)))
+                        }
+                        Poll::Pending => Poll::Pending,
+                    };
                 }
             }
         }
