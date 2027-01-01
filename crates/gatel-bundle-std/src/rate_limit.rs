@@ -54,9 +54,9 @@ impl Key {
 
     /// What to count this request against, or `None` when the request carries
     /// nothing to identify it by.
-    fn extract(&self, request: &Request, client_ip: Option<IpAddr>) -> Option<String> {
+    fn extract(&self, request: &Request, client_ip: Option<IpAddr>, ipv6_prefix: u8) -> Option<String> {
         match self {
-            Key::Ip => client_ip.map(|ip| ip.to_string()),
+            Key::Ip => client_ip.map(|ip| ip_bucket_key(ip, ipv6_prefix)),
             Key::Route => Some(String::new()),
             Key::Header(name) => request
                 .headers()
@@ -74,6 +74,20 @@ impl Key {
     }
 }
 
+fn ip_bucket_key(ip: IpAddr, ipv6_prefix: u8) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || ipv6_prefix >= 128 {
+                return v6.to_string();
+            }
+            let mask = u128::MAX << (128 - ipv6_prefix);
+            let network = std::net::Ipv6Addr::from(u128::from(v6) & mask);
+            format!("{network}/{ipv6_prefix}")
+        }
+    }
+}
+
 #[derive(Debug, FromNode)]
 struct Fields {
     #[gatel(prop)]
@@ -86,6 +100,9 @@ struct Fields {
     /// choosing its own key could grow the table without limit.
     #[gatel(prop, default = 100_000)]
     max_keys: u32,
+    /// Prefix length used to group IPv6 addresses into one client bucket.
+    #[gatel(prop, default = 64)]
+    ipv6_prefix: u16,
 }
 
 #[derive(Debug)]
@@ -94,6 +111,7 @@ pub struct Config {
     window: Duration,
     key: Key,
     max_keys: u32,
+    ipv6_prefix: u8,
 }
 
 impl DirectiveConfig for Config {
@@ -102,6 +120,7 @@ impl DirectiveConfig for Config {
         hasher.update_duration(self.window);
         hasher.update_str(&self.key.describe());
         hasher.update_u64(self.max_keys as u64);
+        hasher.update_u64(self.ipv6_prefix as u64);
     }
 
     fn state_compatibility(&self) -> Option<gatel_model::Fingerprint> {
@@ -112,6 +131,7 @@ impl DirectiveConfig for Config {
         compatibility.update_str(&self.key.describe());
         compatibility.update_duration(self.window);
         compatibility.update_u64(self.max_keys as u64);
+        compatibility.update_u64(self.ipv6_prefix as u64);
         Some(compatibility.finish())
     }
 
@@ -129,16 +149,18 @@ impl DirectiveConfig for Config {
             max: self.max,
             window: self.window,
             key: self.key.clone(),
+            ipv6_prefix: self.ipv6_prefix,
         }))
     }
 
     fn describe(&self) -> String {
         format!(
-            "rate-limit {} per {:?} by {} (max-keys={}, capacity changes reset counts)",
+            "rate-limit {} per {:?} by {} (max-keys={}, ipv6-prefix={}, capacity changes reset counts)",
             self.max,
             self.window,
             self.key.describe(),
-            self.max_keys
+            self.max_keys,
+            self.ipv6_prefix,
         )
     }
 }
@@ -183,6 +205,15 @@ impl Directive for RateLimit {
             );
             return None;
         }
+        if !(1..=128).contains(&fields.ipv6_prefix) {
+            diagnostics.error(
+                Code::InvalidValue,
+                node.origin.clone(),
+                "`ipv6-prefix` must be between 1 and 128",
+            );
+            return None;
+        }
+        let ipv6_prefix = fields.ipv6_prefix as u8;
         let key = match Key::parse(&fields.key) {
             Ok(key) => key,
             Err(message) => {
@@ -195,6 +226,7 @@ impl Directive for RateLimit {
             window: fields.window,
             key,
             max_keys: fields.max_keys,
+            ipv6_prefix,
         }))
     }
 }
@@ -390,6 +422,7 @@ struct RateLimitHandler {
     max: u32,
     window: Duration,
     key: Key,
+    ipv6_prefix: u8,
 }
 
 #[async_trait]
@@ -403,7 +436,7 @@ impl Handler for RateLimitHandler {
     ) {
         let client_ip =
             gatel_plugin_runtime::RequestContext::get(depot).and_then(|context| context.client_ip);
-        let Some(key) = self.key.extract(request, client_ip) else {
+        let Some(key) = self.key.extract(request, client_ip, self.ipv6_prefix) else {
             // Nothing to count against. Refusing is the only safe answer: the
             // alternative is an unlimited lane for anyone who omits the header.
             crate::generated(depot);
@@ -515,6 +548,113 @@ mod tests {
         let (config, diagnostics) = decode(node(10, "1m").with_prop("max-keys", Value::int(0, origin())));
         assert!(config.is_none());
         assert!(diagnostics.to_string().contains("`max-keys` must be at least 1"));
+    }
+
+    #[test]
+    fn ipv6_prefix_must_lie_between_1_and_128() {
+        for bad in [0, 129, 256] {
+            let (config, diagnostics) =
+                decode(node(10, "1m").with_prop("ipv6-prefix", Value::int(bad, origin())));
+            assert!(config.is_none(), "prefix {bad} should be rejected");
+            assert!(
+                diagnostics
+                    .to_string()
+                    .contains("`ipv6-prefix` must be between 1 and 128"),
+                "{diagnostics}"
+            );
+        }
+        for good in [1, 48, 64, 128] {
+            let (config, diagnostics) =
+                decode(node(10, "1m").with_prop("ipv6-prefix", Value::int(good, origin())));
+            assert!(config.is_some(), "{diagnostics}");
+            assert!(!diagnostics.has_errors(), "{diagnostics}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_clients_share_a_default_64_subnet_bucket_and_canonicalize_mapped_ipv4() {
+        struct OkTerminal;
+        #[async_trait]
+        impl Handler for OkTerminal {
+            async fn handle(&self, _: &mut Request, _: &mut Depot, res: &mut Response, _: &mut FlowCtrl) {
+                res.status_code(StatusCode::OK);
+            }
+        }
+
+        let handler = RateLimitHandler {
+            buckets: Arc::new(Buckets::new(32)),
+            max: 1,
+            window: Duration::from_secs(60),
+            key: Key::Ip,
+            ipv6_prefix: 64,
+        };
+        let send = |addr: &str| {
+            let handler = &handler;
+            let ip: IpAddr = addr.parse().unwrap();
+            async move {
+                let mut req = Request::default();
+                let mut depot = Depot::new();
+                gatel_plugin_runtime::RequestContext::new(Some(ip), false).install(&mut depot);
+                let mut res = Response::new();
+                let mut ctrl = FlowCtrl::new(vec![Arc::new(OkTerminal)]);
+                handler.handle(&mut req, &mut depot, &mut res, &mut ctrl).await;
+                res.status_code.unwrap_or(StatusCode::OK)
+            }
+        };
+
+        // Rotating /128 addresses inside 2001:db8:1:2::/64 shares one quota bucket.
+        assert_eq!(send("2001:db8:1:2::1").await, StatusCode::OK);
+        assert_eq!(
+            send("2001:db8:1:2::dead:beef").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // A different /64 subnet gets its own bucket.
+        assert_eq!(send("2001:db8:1:3::1").await, StatusCode::OK);
+
+        // Dual-stack IPv4-mapped IPv6 (`::ffff:192.0.2.1`) shares the canonical IPv4 bucket.
+        assert_eq!(send("192.0.2.1").await, StatusCode::OK);
+        assert_eq!(send("::ffff:192.0.2.1").await, StatusCode::TOO_MANY_REQUESTS);
+
+        // Loopback (`::1`) is never collapsed with unspecified (`::`).
+        assert_eq!(ip_bucket_key("::1".parse().unwrap(), 64), "::1");
+        assert_eq!(ip_bucket_key("::".parse().unwrap(), 64), "::");
+
+        // Custom `ipv6-prefix=128` counts each host address separately, while `/48` groups wider subnets.
+        assert_ne!(
+            ip_bucket_key("2001:db8:1:2::1".parse().unwrap(), 128),
+            ip_bucket_key("2001:db8:1:2::dead:beef".parse().unwrap(), 128),
+        );
+        assert_eq!(
+            ip_bucket_key("2001:db8:1:2::1".parse().unwrap(), 48),
+            ip_bucket_key("2001:db8:1:99::1".parse().unwrap(), 48),
+        );
+    }
+
+    #[test]
+    fn changing_ipv6_prefix_updates_fingerprint_and_state_compatibility() {
+        let cfg_64 = decode(node(10, "1m")).0.unwrap();
+        let cfg_48 = decode(node(10, "1m").with_prop("ipv6-prefix", Value::int(48, origin())))
+            .0
+            .unwrap();
+        let cfg_128 = decode(node(10, "1m").with_prop("ipv6-prefix", Value::int(128, origin())))
+            .0
+            .unwrap();
+        let hash = |cfg: &Arc<dyn DirectiveConfig>| {
+            let mut h = Hasher::new();
+            cfg.hash_into(&mut h);
+            h.finish()
+        };
+        assert_ne!(hash(&cfg_64), hash(&cfg_48));
+        assert_ne!(hash(&cfg_64), hash(&cfg_128));
+        assert_ne!(
+            cfg_64.state().unwrap().compatibility,
+            cfg_48.state().unwrap().compatibility
+        );
+        assert_ne!(
+            cfg_64.state().unwrap().compatibility,
+            cfg_128.state().unwrap().compatibility
+        );
     }
 
     #[test]
