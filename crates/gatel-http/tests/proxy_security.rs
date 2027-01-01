@@ -412,6 +412,7 @@ async fn ntlm_and_negotiate_auth_are_rejected_before_reaching_pooled_upstreams()
 
 #[tokio::test]
 async fn streaming_http2_trailers_strip_forbidden_fields_and_keep_benign_metadata() {
+    const DIGEST: &str = "sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -429,7 +430,17 @@ async fn streaming_http2_trailers_strip_forbidden_fields_and_keep_benign_metadat
                     let body = Full::new(Bytes::from(report)).with_trailers(async {
                         let mut resp_trailers = http::HeaderMap::new();
                         resp_trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        resp_trailers.insert("content-digest", http::HeaderValue::from_static(DIGEST));
+                        resp_trailers.insert("repr-digest", http::HeaderValue::from_static(DIGEST));
                         resp_trailers.insert("set-cookie", http::HeaderValue::from_static("evil=1"));
+                        resp_trailers.insert("content-type", http::HeaderValue::from_static("text/html"));
+                        resp_trailers.insert("content-length", http::HeaderValue::from_static("999"));
+                        resp_trailers.insert("content-encoding", http::HeaderValue::from_static("gzip"));
+                        resp_trailers.insert("content-range", http::HeaderValue::from_static("bytes 0-1/2"));
+                        resp_trailers.insert(
+                            "content-disposition",
+                            http::HeaderValue::from_static("attachment"),
+                        );
                         resp_trailers
                             .insert("content-security-policy", http::HeaderValue::from_static("none"));
                         resp_trailers.insert("x-forwarded-for", http::HeaderValue::from_static("9.9.9.9"));
@@ -454,7 +465,16 @@ upstream "h2app" {{
     endpoint "{backend_addr}"
     protocol "http2"
 }}
+upstream "h2replay" {{
+    endpoint "{backend_addr}"
+    protocol "http2"
+    retry mode="replay" attempts=2 buffer="16KiB"
+}}
 site "*" {{
+    route "/replay" {{
+        headers {{ request {{ set "x-custom-principal" "verified-alice" }} }}
+        proxy upstream="h2replay"
+    }}
     route "/*" {{
         headers {{ request {{ set "x-custom-principal" "verified-alice" }} }}
         proxy upstream="h2app"
@@ -474,22 +494,36 @@ site "*" {{
         .unwrap();
     let driver = tokio::spawn(conn);
 
-    let mut req_trailers = http::HeaderMap::new();
-    req_trailers.insert("x-forwarded-for", http::HeaderValue::from_static("1.2.3.4"));
-    req_trailers.insert("authorization", http::HeaderValue::from_static("Bearer evil"));
-    req_trailers.insert("x-auth-user", http::HeaderValue::from_static("root"));
-    req_trailers.insert("cookie", http::HeaderValue::from_static("sid=evil"));
-    req_trailers.insert("content-type", http::HeaderValue::from_static("text/html"));
-    req_trailers.insert(
-        "x-custom-principal",
-        http::HeaderValue::from_static("forged-root"),
-    );
-    req_trailers.insert("x-checksum", http::HeaderValue::from_static("sha256-ok"));
-    req_trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+    let build_trailers = || {
+        let mut req_trailers = http::HeaderMap::new();
+        req_trailers.insert("x-forwarded-for", http::HeaderValue::from_static("1.2.3.4"));
+        req_trailers.insert("authorization", http::HeaderValue::from_static("Bearer evil"));
+        req_trailers.insert("x-auth-user", http::HeaderValue::from_static("root"));
+        req_trailers.insert("cookie", http::HeaderValue::from_static("sid=evil"));
+        req_trailers.insert("content-type", http::HeaderValue::from_static("text/html"));
+        req_trailers.insert("content-length", http::HeaderValue::from_static("999"));
+        req_trailers.insert("content-encoding", http::HeaderValue::from_static("gzip"));
+        req_trailers.insert("content-range", http::HeaderValue::from_static("bytes 0-1/2"));
+        req_trailers.insert(
+            "content-disposition",
+            http::HeaderValue::from_static("attachment"),
+        );
+        req_trailers.insert("content-security-policy", http::HeaderValue::from_static("none"));
+        req_trailers.insert(
+            "x-custom-principal",
+            http::HeaderValue::from_static("forged-root"),
+        );
+        req_trailers.insert("content-digest", http::HeaderValue::from_static(DIGEST));
+        req_trailers.insert("repr-digest", http::HeaderValue::from_static(DIGEST));
+        req_trailers.insert("x-checksum", http::HeaderValue::from_static("sha256-ok"));
+        req_trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+        req_trailers
+    };
 
+    // 1. Streaming HTTP/2 request and response preserve RFC 9530 integrity digests.
     let frames = futures_util::stream::iter([
         Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from_static(b"payload"))),
-        Ok::<_, Infallible>(hyper::body::Frame::trailers(req_trailers)),
+        Ok::<_, Infallible>(hyper::body::Frame::trailers(build_trailers())),
     ]);
     let req = http::Request::builder()
         .version(http::Version::HTTP_2)
@@ -505,18 +539,92 @@ site "*" {{
     let resp_trailers = collected.trailers().cloned().unwrap_or_default();
     let upstream_saw = String::from_utf8(collected.to_bytes().to_vec()).unwrap();
 
+    let expected_trailers =
+        format!("content-digest={DIGEST};grpc-status=0;repr-digest={DIGEST};x-checksum=sha256-ok");
     assert_eq!(
-        upstream_saw, "grpc-status=0;x-checksum=sha256-ok",
-        "forbidden or head-colliding request trailers leaked upstream: {upstream_saw}"
+        upstream_saw, expected_trailers,
+        "unexpected request trailers seen upstream: {upstream_saw}"
     );
     assert_eq!(
         resp_trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
         Some("0")
     );
     assert_eq!(
+        resp_trailers.get("content-digest").and_then(|v| v.to_str().ok()),
+        Some(DIGEST)
+    );
+    assert_eq!(
+        resp_trailers.get("repr-digest").and_then(|v| v.to_str().ok()),
+        Some(DIGEST)
+    );
+    assert_eq!(
         resp_trailers.len(),
-        1,
+        3,
         "forbidden response trailers leaked to client: {resp_trailers:?}"
+    );
+
+    // 2a. Buffered replay HTTP/2 request preserves both `content-digest` and `repr-digest`
+    //     when neither collides with the request head.
+    let replay_ok_frames = futures_util::stream::iter([
+        Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from_static(b"payload"))),
+        Ok::<_, Infallible>(hyper::body::Frame::trailers(build_trailers())),
+    ]);
+    let replay_ok_req = http::Request::builder()
+        .version(http::Version::HTTP_2)
+        .method("POST")
+        .uri("http://example.com/replay")
+        .header("te", "trailers")
+        .header("content-length", "7")
+        .body(StreamBody::new(replay_ok_frames))
+        .unwrap();
+    let replay_ok_resp = sender.send_request(replay_ok_req).await.unwrap();
+    assert_eq!(replay_ok_resp.status(), 200);
+    let replay_ok_saw = String::from_utf8(
+        replay_ok_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        replay_ok_saw, expected_trailers,
+        "buffered replay must preserve content-digest and repr-digest trailers: {replay_ok_saw}"
+    );
+
+    // 2b. Colliding with an existing request header strips `content-digest` from trailers
+    //     while `repr-digest` survives.
+    let replay_frames = futures_util::stream::iter([
+        Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from_static(b"payload"))),
+        Ok::<_, Infallible>(hyper::body::Frame::trailers(build_trailers())),
+    ]);
+    let replay_req = http::Request::builder()
+        .version(http::Version::HTTP_2)
+        .method("POST")
+        .uri("http://example.com/replay")
+        .header("te", "trailers")
+        .header("content-length", "7")
+        .header("content-digest", DIGEST)
+        .body(StreamBody::new(replay_frames))
+        .unwrap();
+    let replay_resp = sender.send_request(replay_req).await.unwrap();
+    assert_eq!(replay_resp.status(), 200);
+    let replay_saw = String::from_utf8(
+        replay_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        replay_saw,
+        format!("grpc-status=0;repr-digest={DIGEST};x-checksum=sha256-ok"),
+        "head-colliding content-digest must be stripped while repr-digest survives: {replay_saw}"
     );
 
     drop(sender);

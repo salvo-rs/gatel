@@ -61,6 +61,7 @@ fn protected_end_to_end_and_security_headers_cannot_be_stripped_by_connection() 
         "content-type",
         "content-length",
         "content-encoding",
+        "content-digest",
         "content-security-policy",
         "content-security-policy-report-only",
         "forwarded",
@@ -183,8 +184,14 @@ fn trailer_policy_blocks_framing_auth_and_forwarding_fields_while_allowing_metad
         "trailer",
         "host",
         "content-length",
+        "content-encoding",
         "content-type",
+        "content-range",
+        "content-disposition",
+        "content-location",
+        "content-language",
         "content-security-policy",
+        "content-security-policy-report-only",
         "authorization",
         "proxy-authorization",
         "cookie",
@@ -203,7 +210,14 @@ fn trailer_policy_blocks_framing_auth_and_forwarding_fields_while_allowing_metad
         let name = http::HeaderName::from_bytes(forbidden.as_bytes()).unwrap();
         assert!(is_forbidden_trailer_field(&name), "{forbidden}");
     }
-    for allowed in ["grpc-status", "grpc-message", "x-checksum", "server-timing"] {
+    for allowed in [
+        "content-digest",
+        "repr-digest",
+        "grpc-status",
+        "grpc-message",
+        "x-checksum",
+        "server-timing",
+    ] {
         let name = http::HeaderName::from_bytes(allowed.as_bytes()).unwrap();
         assert!(!is_forbidden_trailer_field(&name), "{allowed}");
     }

@@ -108,8 +108,13 @@ fn replay_with_trailers(bytes: Bytes, fields: &http::HeaderMap, request_headers:
 #[cfg(test)]
 #[tokio::test]
 async fn replay_keeps_request_trailers_on_every_attempt() {
+    const DIGEST: &str = "sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:";
     let mut fields = http::HeaderMap::new();
     fields.insert("x-checksum", http::HeaderValue::from_static("ok"));
+    fields.insert("content-digest", http::HeaderValue::from_static(DIGEST));
+    fields.insert("repr-digest", http::HeaderValue::from_static(DIGEST));
+    fields.insert("content-type", http::HeaderValue::from_static("text/plain"));
+    fields.insert("content-length", http::HeaderValue::from_static("4"));
     fields.insert("connection", http::HeaderValue::from_static("close"));
     fields.insert("authorization", http::HeaderValue::from_static("Bearer spoof"));
     fields.insert("x-forwarded-for", http::HeaderValue::from_static("1.2.3.4"));
@@ -120,9 +125,22 @@ async fn replay_keeps_request_trailers_on_every_attempt() {
         assert_eq!(body.frame().await.unwrap().unwrap().data_ref().unwrap(), "test");
         let end = body.frame().await.unwrap().unwrap().into_trailers().unwrap();
         assert_eq!(end["x-checksum"], "ok");
-        assert_eq!(end.len(), 1);
+        assert_eq!(end["content-digest"], DIGEST);
+        assert_eq!(end["repr-digest"], DIGEST);
+        assert_eq!(end.len(), 3);
         assert!(body.frame().await.is_none());
     }
+
+    // Colliding with an existing request header still strips the trailer field.
+    let mut colliding_head = http::HeaderMap::new();
+    colliding_head.insert("content-digest", http::HeaderValue::from_static(DIGEST));
+    let mut body = replay_with_trailers(Bytes::from_static(b"test"), &fields, &colliding_head);
+    assert_eq!(body.frame().await.unwrap().unwrap().data_ref().unwrap(), "test");
+    let end = body.frame().await.unwrap().unwrap().into_trailers().unwrap();
+    assert!(!end.contains_key("content-digest"));
+    assert_eq!(end["repr-digest"], DIGEST);
+    assert_eq!(end["x-checksum"], "ok");
+    assert_eq!(end.len(), 2);
 }
 
 impl ProxyTerminal {

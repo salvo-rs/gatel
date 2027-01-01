@@ -199,11 +199,13 @@ pub(super) fn has_connection_bound_auth(headers: &http::HeaderMap) -> bool {
 
 /// Returns `true` when `name` is prohibited in HTTP trailers per RFC 9110 §6.5.1
 /// or could smuggle authentication, routing, caching, or proxy metadata.
+///
+/// Permits RFC 9530 integrity trailers such as `content-digest` and `repr-digest`
+/// while blocking framing, representation, and security `content-*` fields.
 pub(super) fn is_forbidden_trailer_field(name: &http::HeaderName) -> bool {
     let lower = name.as_str();
     if HOP_BY_HOP.contains(&lower)
         || lower.starts_with(':')
-        || lower.starts_with("content-")
         || lower.starts_with("x-forwarded-")
         || lower.starts_with("x-auth-")
     {
@@ -212,6 +214,15 @@ pub(super) fn is_forbidden_trailer_field(name: &http::HeaderName) -> bool {
     matches!(
         lower,
         "host"
+            | "content-length"
+            | "content-encoding"
+            | "content-type"
+            | "content-range"
+            | "content-disposition"
+            | "content-location"
+            | "content-language"
+            | "content-security-policy"
+            | "content-security-policy-report-only"
             | "authorization"
             | "www-authenticate"
             | "authentication-info"
