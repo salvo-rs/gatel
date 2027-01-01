@@ -25,7 +25,11 @@ jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: >-
-      ${{ matrix.target == 'aarch64-apple-darwin' &&
+      ${{ matrix.os == 'windows-latest' &&
+          github.ref == 'refs/heads/main' &&
+          github.event_name == 'workflow_dispatch' &&
+          vars.WINDOWS_AMD64_RUNNER ||
+          matrix.target == 'aarch64-apple-darwin' &&
           github.ref == 'refs/heads/main' &&
           github.event_name == 'workflow_dispatch' &&
           vars.MACOS_ARM64_RUNNER || matrix.os }}

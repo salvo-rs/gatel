@@ -74,7 +74,11 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: >-
-      ${{ matrix.os == 'macos-latest' &&
+      ${{ matrix.os == 'windows-latest' &&
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          vars.WINDOWS_AMD64_RUNNER ||
+          matrix.os == 'macos-latest' &&
           github.ref == 'refs/heads/main' &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
           vars.MACOS_ARM64_RUNNER || matrix.os }}
