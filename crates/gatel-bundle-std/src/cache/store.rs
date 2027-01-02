@@ -277,9 +277,14 @@ impl Store {
     }
 
     pub fn new(max_bytes: u64) -> Self {
+        Self::with_coalesce_max_keys_per_shard(max_bytes, super::coalesce::MAX_KEYS_PER_SHARD)
+    }
+
+    /// Construct a store with an explicit per-shard active coalescing key budget.
+    pub fn with_coalesce_max_keys_per_shard(max_bytes: u64, max_keys_per_shard: usize) -> Self {
         Self {
             fills: Arc::new(super::fill::Budget::new(max_bytes)),
-            coalesce: super::coalesce::Coalescer::default(),
+            coalesce: super::coalesce::Coalescer::with_max_keys_per_shard(max_keys_per_shard),
             contents: Default::default(),
             hash: RandomState::new(),
             publish: Mutex::new(()),
@@ -630,6 +635,23 @@ impl Store {
     /// bound, so it is the one thing that needs watching.
     pub fn remembered_resources(&self) -> usize {
         (0..self.contents.len()).map(|i| self.lock(i).vary.len()).sum()
+    }
+
+    /// Number of cold-miss requests that bypassed coalescing because their
+    /// shard's active flight-key table was at capacity.
+    pub fn coalesce_bypassed_key_budget(&self) -> u64 {
+        self.coalesce.bypassed_key_budget()
+    }
+
+    /// Number of cold-miss requests that bypassed coalescing because an active
+    /// flight already had the maximum number of parked followers.
+    pub fn coalesce_bypassed_waiters(&self) -> u64 {
+        self.coalesce.bypassed_waiters()
+    }
+
+    /// Current number of active coalesced flights across all shards.
+    pub fn coalesce_active_flights(&self) -> usize {
+        self.coalesce.active_flights()
     }
 }
 

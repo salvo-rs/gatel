@@ -22,10 +22,10 @@
 //! no stale-on-error fallback or automatic retry of an invalid 304.
 //!
 //! It does not coalesce unless `coalesce=#true` is configured. When enabled, up
-//! to 64 concurrent cold-miss followers per resource wait up to
-//! `min(request_remaining_budget, coalesce-timeout)` for an elected leader to
-//! publish, falling through to the origin on timeout, cancellation, refusal or
-//! `Vary` mismatch.
+//! to 64 concurrent cold-miss followers per resource (across at most 64 active
+//! flights per shard) wait up to `min(request_remaining_budget, coalesce-timeout)`
+//! for an elected leader to publish, falling through to the origin on timeout,
+//! cancellation, refusal, `Vary` mismatch, or flight-table saturation.
 //!
 //! Expired entries are reclaimed when something reads them or when the budget
 //! forces an eviction, not by a sweeper. So a cache full of things nobody asks
@@ -45,6 +45,8 @@ mod age;
 #[cfg(test)]
 mod cancellation;
 mod coalesce;
+#[cfg(test)]
+mod coalesce_tests;
 mod conditional;
 mod control;
 mod fill;

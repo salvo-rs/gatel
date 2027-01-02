@@ -1,19 +1,29 @@
-//! Per-shard cold-miss request coalescing (singleflight) with bounded waiters.
+//! Per-shard cold-miss request coalescing (singleflight) with bounded keys and waiters.
 //!
 //! One origin fill is elected leader per `(method_kind, namespace, scheme, host, target)`
 //! while up to [`MAX_WAITERS`] concurrent followers await its publication or drop.
-//! Excess waiters bypass directly to the origin rather than queueing without bound,
-//! and RAII guards ensure leader cancellation or panic wakes followers at once.
+//! Each shard tracks at most [`MAX_KEYS_PER_SHARD`] distinct active flights at once:
+//! arrivals for an already-tracked hot key still join as followers when the shard is
+//! at capacity, whereas excess distinct cold-miss keys (and excess waiters) bypass
+//! directly to the origin rather than growing the shard table or invalidation scan
+//! without bound. RAII guards ensure leader cancellation, panic, or invalidation
+//! releases slots and wakes followers at once.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::watch;
 
+/// Number of coalescer shards, co-indexed with [`super::Store`].
+pub(super) const SHARDS: usize = 16;
+
 /// Maximum followers parked behind one in-flight cold-miss leader.
 pub(super) const MAX_WAITERS: usize = 64;
+
+/// Default maximum distinct active flight keys tracked per shard (`16 * 64 = 1024` total).
+pub(super) const MAX_KEYS_PER_SHARD: usize = 64;
 
 /// Resource identity within an execution namespace, independent of `Vary`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -52,9 +62,18 @@ struct Flight {
 }
 
 /// Sharded table of active cold-miss flights, co-indexed with [`super::Store`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Coalescer {
-    shards: [Mutex<HashMap<SlotKey, Arc<Flight>>>; 16],
+    shards: [Mutex<HashMap<SlotKey, Arc<Flight>>>; SHARDS],
+    max_keys_per_shard: usize,
+    bypassed_key_budget: AtomicU64,
+    bypassed_waiters: AtomicU64,
+}
+
+impl Default for Coalescer {
+    fn default() -> Self {
+        Self::with_max_keys_per_shard(MAX_KEYS_PER_SHARD)
+    }
 }
 
 pub(super) enum Role<'a> {
@@ -122,22 +141,38 @@ impl Drop for FollowerGuard {
 }
 
 impl Coalescer {
+    pub fn with_max_keys_per_shard(max_keys_per_shard: usize) -> Self {
+        Self {
+            shards: Default::default(),
+            max_keys_per_shard,
+            bypassed_key_budget: AtomicU64::new(0),
+            bypassed_waiters: AtomicU64::new(0),
+        }
+    }
+
     pub fn acquire(&self, shard: usize, key: FlightKey, is_get: bool) -> Role<'_> {
         let mut map = self.shards[shard].lock().unwrap_or_else(|p| p.into_inner());
-        // A HEAD request can join an in-flight GET for the same resource,
-        // whereas a GET request never waits behind a bodyless HEAD fill.
+        // Always check active flights before enforcing the shard key budget so
+        // an already-tracked hot key continues to collapse followers (including
+        // HEAD behind an active GET, whereas GET never waits behind a bodyless
+        // HEAD fill) even when the shard's active-key budget is saturated.
         if !is_get {
             let get_slot = SlotKey {
                 is_get: true,
                 flight: key.clone(),
             };
             if let Some(existing) = map.get(&get_slot) {
-                return Self::try_follow(existing);
+                return self.try_follow(existing);
             }
         }
         let slot = SlotKey { is_get, flight: key };
         if let Some(existing) = map.get(&slot) {
-            return Self::try_follow(existing);
+            return self.try_follow(existing);
+        }
+        if map.len() >= self.max_keys_per_shard {
+            drop(map);
+            self.bypassed_key_budget.fetch_add(1, Ordering::Relaxed);
+            return Role::Bypass;
         }
         let (tx, _rx) = watch::channel(false);
         let flight = Arc::new(Flight {
@@ -153,10 +188,11 @@ impl Coalescer {
         })
     }
 
-    fn try_follow(flight: &Arc<Flight>) -> Role<'static> {
+    fn try_follow(&self, flight: &Arc<Flight>) -> Role<'static> {
         let mut current = flight.waiters.load(Ordering::Relaxed);
         loop {
             if current >= MAX_WAITERS {
+                self.bypassed_waiters.fetch_add(1, Ordering::Relaxed);
                 return Role::Bypass;
             }
             match flight.waiters.compare_exchange_weak(
@@ -195,12 +231,24 @@ impl Coalescer {
         }
     }
 
-    #[cfg(test)]
+    pub fn bypassed_key_budget(&self) -> u64 {
+        self.bypassed_key_budget.load(Ordering::Relaxed)
+    }
+
+    pub fn bypassed_waiters(&self) -> u64 {
+        self.bypassed_waiters.load(Ordering::Relaxed)
+    }
+
     pub fn active_flights(&self) -> usize {
         self.shards
             .iter()
             .map(|shard| shard.lock().unwrap_or_else(|p| p.into_inner()).len())
             .sum()
+    }
+
+    #[cfg(test)]
+    pub fn shard_active_flights(&self, shard: usize) -> usize {
+        self.shards[shard].lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 
@@ -234,6 +282,8 @@ mod tests {
             coalescer.acquire(0, flight_key("/hot"), true),
             Role::Bypass
         ));
+        assert_eq!(coalescer.bypassed_waiters(), 1);
+        assert_eq!(coalescer.bypassed_key_budget(), 0);
         // Dropping one follower frees a slot for the next arrival.
         followers.pop();
         let Role::Follower(replacement) = coalescer.acquire(0, flight_key("/hot"), true) else {
@@ -267,5 +317,184 @@ mod tests {
         assert!(leader_task.await.unwrap_err().is_panic());
         assert!(follower.wait(Duration::from_secs(1)).await);
         assert_eq!(coalescer.active_flights(), 0);
+    }
+
+    #[tokio::test]
+    async fn key_budget_bounds_shard_table_while_admitting_hot_key_followers() {
+        const CAP: usize = 4;
+        let coalescer = Coalescer::with_max_keys_per_shard(CAP);
+
+        let Role::Leader(hot_leader) = coalescer.acquire(0, flight_key("/hot"), true) else {
+            panic!("hot key must lead");
+        };
+        let mut cold_leaders = Vec::new();
+        for i in 0..(CAP - 1) {
+            let Role::Leader(guard) = coalescer.acquire(0, flight_key(&format!("/pinned-{i}")), true) else {
+                panic!("key within shard budget must lead");
+            };
+            cold_leaders.push(guard);
+        }
+        assert_eq!(coalescer.shard_active_flights(0), CAP);
+        assert_eq!(coalescer.bypassed_key_budget(), 0);
+
+        // Flood shard 0 with unique cold-miss keys (both GET and HEAD): every
+        // excess distinct key must bypass without growing the shard table.
+        for i in 0..128 {
+            let is_get = i % 2 == 0;
+            assert!(matches!(
+                coalescer.acquire(0, flight_key(&format!("/flood-{i}")), is_get),
+                Role::Bypass
+            ));
+            assert!(coalescer.shard_active_flights(0) <= CAP);
+        }
+        assert_eq!(coalescer.shard_active_flights(0), CAP);
+        assert_eq!(coalescer.bypassed_key_budget(), 128);
+        assert_eq!(coalescer.bypassed_waiters(), 0);
+
+        // Even while shard 0 is 100% full, concurrent GET and HEAD arrivals for
+        // the already-tracked hot key still join as followers without bypassing.
+        let mut hot_followers = Vec::new();
+        for i in 0..12 {
+            let is_get = i % 3 != 0;
+            let Role::Follower(follower) = coalescer.acquire(0, flight_key("/hot"), is_get) else {
+                panic!("active hot key must admit followers even when shard key budget is full");
+            };
+            hot_followers.push(follower);
+        }
+        assert_eq!(coalescer.bypassed_key_budget(), 128);
+        assert_eq!(coalescer.shard_active_flights(0), CAP);
+
+        // Other shards retain independent key budgets.
+        let Role::Leader(other_shard_leader) = coalescer.acquire(1, flight_key("/other-shard"), true) else {
+            panic!("another shard must have its own key budget");
+        };
+        assert_eq!(coalescer.shard_active_flights(1), 1);
+
+        drop(hot_leader);
+        for follower in hot_followers {
+            assert!(follower.wait(Duration::from_secs(1)).await);
+        }
+        assert_eq!(coalescer.shard_active_flights(0), CAP - 1);
+
+        drop(other_shard_leader);
+        drop(cold_leaders);
+        assert_eq!(coalescer.active_flights(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_invalidation_immediately_release_shard_key_budget() {
+        let coalescer = Arc::new(Coalescer::with_max_keys_per_shard(2));
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let c_task = Arc::clone(&coalescer);
+        let aborted_leader = tokio::spawn(async move {
+            let Role::Leader(_guard) = c_task.acquire(3, flight_key("/aborted"), true) else {
+                panic!("expected leader for /aborted");
+            };
+            ready_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready_rx.await.unwrap();
+
+        let Role::Leader(invalidated_leader) = coalescer.acquire(3, flight_key("/invalidated"), true) else {
+            panic!("expected leader for /invalidated");
+        };
+        let Role::Follower(invalidated_follower) = coalescer.acquire(3, flight_key("/invalidated"), true)
+        else {
+            panic!("expected follower for /invalidated");
+        };
+
+        assert_eq!(coalescer.shard_active_flights(3), 2);
+        assert!(matches!(
+            coalescer.acquire(3, flight_key("/next-a"), true),
+            Role::Bypass
+        ));
+        assert_eq!(coalescer.bypassed_key_budget(), 1);
+
+        // Aborting the in-flight task drops its LeaderGuard and frees one key slot immediately.
+        aborted_leader.abort();
+        assert!(aborted_leader.await.unwrap_err().is_cancelled());
+        assert_eq!(coalescer.shard_active_flights(3), 1);
+
+        let Role::Leader(next_a) = coalescer.acquire(3, flight_key("/next-a"), true) else {
+            panic!("cancelled leader must release shard key slot");
+        };
+        assert_eq!(coalescer.shard_active_flights(3), 2);
+        assert!(matches!(
+            coalescer.acquire(3, flight_key("/next-b"), true),
+            Role::Bypass
+        ));
+        assert_eq!(coalescer.bypassed_key_budget(), 2);
+
+        // Invalidation detaches `/invalidated` immediately even while `invalidated_leader` is still held.
+        coalescer.invalidate(3, "http", "example.com", "/invalidated");
+        assert!(invalidated_follower.wait(Duration::from_secs(1)).await);
+        assert_eq!(coalescer.shard_active_flights(3), 1);
+
+        let Role::Leader(next_b) = coalescer.acquire(3, flight_key("/next-b"), true) else {
+            panic!("invalidation must immediately release shard key slot");
+        };
+        assert_eq!(coalescer.shard_active_flights(3), 2);
+
+        drop(invalidated_leader);
+        assert_eq!(coalescer.shard_active_flights(3), 2);
+        drop(next_a);
+        drop(next_b);
+        assert_eq!(coalescer.active_flights(), 0);
+    }
+
+    #[tokio::test]
+    async fn old_leader_drop_after_invalidation_preserves_re_elected_leader_for_same_key() {
+        let coalescer = Coalescer::with_max_keys_per_shard(1);
+
+        let Role::Leader(old_leader) = coalescer.acquire(0, flight_key("/item"), true) else {
+            panic!("expected initial leader");
+        };
+        let Role::Follower(old_follower) = coalescer.acquire(0, flight_key("/item"), true) else {
+            panic!("expected initial follower");
+        };
+        assert_eq!(coalescer.shard_active_flights(0), 1);
+
+        // Invalidate detaches `old_leader` and wakes `old_follower`.
+        coalescer.invalidate(0, "http", "example.com", "/item");
+        assert!(old_follower.wait(Duration::from_secs(1)).await);
+        assert_eq!(coalescer.shard_active_flights(0), 0);
+
+        // While `old_leader` is still finishing in the background, a new leader
+        // and follower arrive for the exact same key `/item`.
+        let Role::Leader(new_leader) = coalescer.acquire(0, flight_key("/item"), true) else {
+            panic!("expected re-elected leader after invalidation");
+        };
+        let Role::Follower(new_follower_1) = coalescer.acquire(0, flight_key("/item"), true) else {
+            panic!("expected follower on re-elected leader");
+        };
+        assert_eq!(coalescer.shard_active_flights(0), 1);
+
+        // Now the stale `old_leader` finally drops: it MUST NOT remove `new_leader`
+        // from the shard table or wake `new_follower_1`.
+        drop(old_leader);
+        assert_eq!(coalescer.shard_active_flights(0), 1);
+
+        let mut wait_1 = Box::pin(new_follower_1.wait(Duration::from_secs(1)));
+        assert!(
+            futures_util::poll!(&mut wait_1).is_pending(),
+            "old leader drop must not wake the new flight's follower"
+        );
+
+        // Subsequent requests for `/item` still join `new_leader` as followers,
+        // and shard 0's 1-key budget remains occupied by `new_leader`.
+        let Role::Follower(new_follower_2) = coalescer.acquire(0, flight_key("/item"), true) else {
+            panic!("new leader must still own the active slot for /item");
+        };
+        assert!(matches!(
+            coalescer.acquire(0, flight_key("/other"), true),
+            Role::Bypass
+        ));
+        assert_eq!(coalescer.bypassed_key_budget(), 1);
+
+        drop(new_leader);
+        assert!(wait_1.await);
+        assert!(new_follower_2.wait(Duration::from_secs(1)).await);
+        assert_eq!(coalescer.shard_active_flights(0), 0);
     }
 }
