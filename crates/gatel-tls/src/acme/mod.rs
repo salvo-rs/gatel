@@ -14,6 +14,8 @@
 //! - Renewal is a background task reconciled after a commit, like a health check, so a candidate that fails
 //!   to prepare starts nothing.
 
+#[cfg(test)]
+mod access_boundary_tests;
 mod account_lock;
 mod account_pair;
 mod account_storage;
