@@ -278,6 +278,9 @@ async fn probe_loop(
         // the plan changing.
         let mut checks = Vec::new();
         for endpoint in runtime.endpoints.all() {
+            if endpoint.health() == crate::endpoint::Health::Draining {
+                continue;
+            }
             let kind = policy.kind.clone();
             let addresses = endpoint.addresses();
             let unix = endpoint.target.unix_path().map(std::path::Path::to_path_buf);
@@ -708,5 +711,84 @@ site "*" { route "/" { proxy upstream="api" } }
         let supervisor = Supervisor::new(Telemetry::new());
         supervisor.reconcile(&Arc::new(runtimes)).await;
         assert!(supervisor.running().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn drained_endpoint_survives_in_flight_and_subsequent_probes_until_undrained() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (probe_arrived_tx, probe_arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_probe_tx, release_probe_rx) = tokio::sync::oneshot::channel();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            let mut arrived = Some(probe_arrived_tx);
+            let mut release = Some(release_probe_rx);
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let count = hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let arrived = if count == 0 { arrived.take() } else { None };
+                let release = if count == 0 { release.take() } else { None };
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 1024];
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    if let Some(tx) = arrived {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let state = StateRegistry::new();
+        let plan = plan(&config(
+            address,
+            r#""http" path="/healthz" interval="50ms" timeout="45ms" healthy-threshold=1"#,
+        ));
+        let (runtimes, _) = UpstreamRuntimes::resolve(&plan, &state, std::path::Path::new(".")).unwrap();
+        let runtimes = Arc::new(runtimes);
+        let endpoints = Arc::clone(&runtimes.iter().next().unwrap().endpoints);
+        let endpoint_id = address.to_string();
+
+        let supervisor = Supervisor::new(Telemetry::new());
+        supervisor.reconcile(&runtimes).await;
+
+        // Wait until the first probe connection is actively in flight, then drain
+        // before the backend replies 200 OK.
+        probe_arrived_rx.await.unwrap();
+        assert!(endpoints.drain(&endpoint_id));
+        assert_eq!(endpoints.all()[0].health(), Health::Draining);
+        let _ = release_probe_tx.send(());
+
+        // Across multiple probe intervals, neither the completing in-flight probe
+        // nor subsequent rounds may overwrite Draining or dial the drained backend.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(endpoints.all()[0].health(), Health::Draining);
+        assert!(endpoints.eligible().is_empty());
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "draining endpoints should not be probed while drained"
+        );
+
+        assert!(endpoints.undrain(&endpoint_id));
+        assert!(
+            eventually(|| endpoints.all()[0].health() == Health::Healthy).await,
+            "undraining should restore probe eligibility"
+        );
+        supervisor.shutdown().await;
+        server.abort();
     }
 }

@@ -22,7 +22,7 @@ pub mod upstream;
 mod worker;
 
 pub use ask::ask_upstream;
-pub use endpoint::{Endpoint, EndpointSet, Health, InFlight, probe_delay};
+pub use endpoint::{DrainTransition, Endpoint, EndpointSet, Health, InFlight, probe_delay};
 pub use pool::{Body, BoxError, CheckoutError, ConnectionPool, Lease, PoolStats};
 pub use probe::probe;
 pub use registry::{Resolution, StateKey, StateRegistry};

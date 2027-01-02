@@ -37,7 +37,7 @@ token 在启动时读取，不随文件 watcher 自动轮换。默认模式的 `
 可选 `--admin-read-token-file PATH` 提供独立的只读 Bearer token，沿用私有文件、
 32～256 ASCII 字节及末尾换行处理规则。仍需原有 `--admin-listen`/`--admin-token-file` 配对；
 这是额外的监控凭据，不是无写入 token 的独立监听模式。读写 token 必须不同，均在绑定监听器前校验。
-只读 token 仅允许精确 GET `/v1/config/version` 与 GET `/v1/config/status`，其他路径/方法（含 query）
+只读 token 仅允许精确 GET `/v1/config/version`、GET `/v1/config/status` 与 GET `/v1/upstreams`，其他路径/方法（含 query）
 返回 403，且不读取 body、不消耗写入槽、不改变配置意图或失败状态。写入 token 保留原有权限。
 两类 token 的请求仍受 Origin、读取容量和连接边界保护。token 只在启动时加载，修改文件不会热轮换；
 资源级权限、动态撤销、多 token 管理和审计链路仍未实现。普通及 checkpoint-only 模式均支持只读 token。
@@ -48,7 +48,8 @@ token 在启动时读取，不随文件 watcher 自动轮换。默认模式的 `
 - `GET /v1/config/version` 返回当前 whole Version 的强 ETag，不返回配置内容。所有响应 `Cache-Control: no-store`。
 - `PUT /v1/config` 替换 admin 来源的全部 KDL 内容；要求唯一且精确匹配当前 ETag 的 If-Match，以及精确 `Content-Type: application/kdl`。不接受弱 tag、列表、通配符、content encoding 或 URL query。空 body 表示该来源的空贡献/tombstone。
 - 请求体流式累计不超过 1 MiB，累计读取时限 5 秒，最多 65,536 个 frame；拒绝 trailers、非法 UTF-8、声明长度不一致和 Content-Length/Transfer-Encoding 同时出现。节点/深度/禁止 import 的规则沿用绑定文本入口。frame 限额意味着高度碎片化的合法内容也可能被拒绝。
-- 写入及其他非诊断请求最多八个同时占用处理器；精确匹配的 GET `/v1/config/version` 和 GET `/v1/config/status` 共用独立的两个只读槽，慢写入不能占用这两个槽。配置提交另有 App 的总任务限额。字节计数在复制每个 frame 前检查；底层 HTTP 库已分配的 frame、header 和调用方内存不由这里限额。5 秒仅覆盖 body 读取，不是 prepare/activation 的强制中断时间。
+- 写入及其他非诊断请求最多八个同时占用处理器；精确匹配的 GET `/v1/config/version`、GET `/v1/config/status` 和 GET `/v1/upstreams` 共用独立的两个只读槽，慢写入不能占用这两个槽。配置提交另有 App 的总任务限额。字节计数在复制每个 frame 前检查；底层 HTTP 库已分配的 frame、header 和调用方内存不由这里限额。5 秒仅覆盖 body 读取，不是 prepare/activation 的强制中断时间。
+- `GET /v1/upstreams` 按名称确定性排序返回当前已发布代的各 upstream 及其 endpoints（`id`、`health`、`eligible`、`ejected`、`in_flight`、`weight`）。`POST /v1/upstreams/drain` 与 `POST /v1/upstreams/undrain` 仅允许写入 token，要求无编码的 `application/json`（可选 `; charset=utf-8`）、16 KiB/5 秒请求体上限及严格 `{ "upstream": "<name>", "endpoint": "<id>" }` JSON 对象（拒绝未知或重复字段与空字符串）。重复 drain/undrain 同一已存在节点幂等返回 200（`changed: false`），未知 upstream/endpoint 返回 404。drain 状态属于 `EndpointSet` 运行时可变状态，不产生新配置代、不写入检查点，但在主动健康探测周期与兼容热重载下保持不变，并在操作后立即刷新 readiness 与 Prometheus 条件指标。
 
 ## 响应与事务
 

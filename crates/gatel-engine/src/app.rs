@@ -26,6 +26,9 @@ pub use checkpoint::{CheckpointRecoveryError, session::CheckpointSession};
 mod writer;
 pub use writer::AppSourceWriter;
 
+mod upstreams;
+pub use upstreams::{DrainError, EndpointAdminSummary, EndpointDrainStatus, UpstreamAdminSummary};
+
 /// Includes queued work and activation, not just the blocking worker.
 const MAX_RELOAD_TASKS: usize = 8;
 
