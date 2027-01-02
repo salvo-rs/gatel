@@ -143,11 +143,11 @@ The metrics terminal exposes a coherent budget sample and fixed-cardinality admi
 | `headers` | yes | done | unit tests; framing headers are protected |
 | `encode` — gzip, brotli, zstd, deflate, streaming, `Vary`, minimum size | yes | done | `gatel-bundle-std/src/encode.rs`, `tests/directives.rs` |
 | `rewrite` | yes | done | unit tests; runs after the guards |
-| `access-log` — text, JSON, CLF, stderr or a rolled file | yes | done | `gatel-observe/src/access.rs`, `gatel-http/tests/observe.rs`. The stream tests in `gatel-bundle-std/src/access_log.rs` cover empty bodies, final data or trailers, cancellation and body errors. |
+| `access-log` — text, JSON, CLF, stderr or a rolled file | yes | done | `gatel-observe/src/access.rs`, `gatel-http/tests/observe.rs`. CLF output escapes control bytes, quotes, and backslashes to prevent log-line forging. The stream tests in `gatel-bundle-std/src/access_log.rs` cover empty bodies, final data or trailers, cancellation and body errors. |
 | `request-id` | yes | done | unit tests |
 | `basic-auth` — bcrypt, hashes by reference only | yes | done | `gatel-http/tests/auth.rs` |
 | `ip-filter` | yes | done | unit tests, `tests/guards.rs` |
-| `rate-limit` — typed state kept across a reload | yes | done | `tests/directives.rs`, `gatel-bundle-std/src/rate_limit.rs`. Frequent checks preserve partial credit. A 429 rounds the remaining delay up to whole seconds. |
+| `rate-limit` — typed state kept across a reload | yes | done | `tests/directives.rs`, `gatel-bundle-std/src/rate_limit.rs`. Global/unicast IPv6 client keys are bucketed by `/64` prefix by default (and IPv4-mapped IPv6 addresses are canonicalized to IPv4) so `/64` SLAAC rotation shares one quota. Frequent checks preserve partial credit. A 429 rounds the remaining delay up to whole seconds. |
 | `cors` | yes | done | `gatel-bundle-std/src/cors.rs`, `tests/guards.rs` |
 | `timeout` | yes | done | `tests/guards.rs` |
 | `force-https` | yes | done | `tests/guards.rs` |
