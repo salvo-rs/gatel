@@ -251,11 +251,11 @@ Windows 使用继承 ACL，需要另行检查目录访问权限。
 ACME 存储目录（含 `accounts-v1/<hash>/` 下的 `certificate-<hash>.identity`、`account-v2-<hash>.key`、`registration-intent.key`、`account.lock` 与 `.gatel-identity-<pid>-<seq>.tmp`）以及手动入站/上游 TLS 私钥、`file:` Secret、`--admin-token-file` / `--admin-read-token-file` 所在目录，上线与凭据轮换时应按四步完成访问边界验收：
 
 1. **服务账户准备**：
-   - **Windows**：在创建密钥前先重置已有目录的显式 ACE（`icacls "<dir>" /reset /t`），再对根目录关闭继承并仅授予服务账户、`SYSTEM`、`Administrators` `(OI)(CI)F`，显式移除 `BUILTIN\Users`、`Authenticated Users`、`Everyone`：
-     `icacls "<dir>" /inheritance:r /grant:r "<ServiceAccount>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /remove "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0"`
+   - **Windows 新部署**：在普通用户无法修改的可信父目录下新建空目录，移除继承权限，仅授予服务账户、`SYSTEM` 和 `Administrators` 可向文件和子目录继承的完全控制权限 `(OI)(CI)F`。按 [SECURITY.md](../SECURITY.md#1-service-account-preparation) 中的 PowerShell 示例操作，确认目录为空且权限符合预期后才能写入密钥。
+   - **Windows 已有部署**：禁止递归重置已有目录的 ACL，以免密钥临时继承父目录的宽松权限。停止写入并保留原目录的权限，在新的受限目录内重新创建子目录和文件，不复制原 ACL，也不直接移动旧文件。核验整个目录树和两个账户的访问权限后再切换路径，安全清理前持续保护原目录。
    - **Unix**：使用专用服务账户创建 `0700` 目录（`install -d -m 0700 -o <svc> -g <svc> "<dir>"`），并在服务环境与外部密钥写入脚本中设置 `umask 077`。
 2. **目录继承检查**：
-   - 启动或初始化后，在 Windows 上用 `icacls "<dir>\accounts-v1"` 确认新建命名空间子目录继承了 `(I)(OI)(CI)(F)` 且无 `BUILTIN\Users` / `Authenticated Users` / `Everyone` 表项；在 Unix 上用 `stat` 确认新建子目录为 `0700`（`mode & 0o077 == 0`）。
+   - 启动或初始化后，在 Windows 上用 `icacls "<dir>\accounts-v1" /T` 确认新建命名空间子目录继承了 `(I)(OI)(CI)(F)` 且无 `BUILTIN\Users` / `Authenticated Users` / `Everyone` 表项；在 Unix 上用 `stat` 确认新建子目录为 `0700`（`mode & 0o077 == 0`）。
 3. **临时暂存文件（`.tmp`）检查**：
    - 原子轮换通过同目录写 `.gatel-identity-<pid>-<seq>.tmp`（或外部轮换脚本的 `<key>.tmp`）后 `rename` / `mv` 生效。Windows 同卷 `MoveFileEx` / `rename` 会保留 `.tmp` 在暂存目录创建时继承的 DACL，因此必须依赖受限父目录的 `(OI)(CI)` 继承并在该受限目录内生成 `.tmp`，不能仅对旧目标文件改 ACL 或从宽松临时目录移入；Unix 外部轮换工具须确保 `.tmp` 为 `0600`（`umask 077`），否则暂存期间会暴露密钥且 `rename` 后会被 `check_permissions`（`mode & 0o077 == 0`）拒绝加载。
 4. **轮换后双账户实测**：

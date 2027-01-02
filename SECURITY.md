@@ -52,16 +52,22 @@ Before placing production traffic on a host, run the following four-stage verifi
 
 Run Gatel under a dedicated, non-interactive service account and lock down the parent directory before writing keys or starting the process:
 
-- **Windows (NTFS `(OI)(CI)` inherited DACL)** — reset any pre-existing explicit ACEs on an existing directory tree, strip inherited parent ACEs, and grant object-inherit `(OI)` and container-inherit `(CI)` permissions only to the service account, `SYSTEM`, and `Administrators` while explicitly removing `BUILTIN\Users`, `Authenticated Users`, and `Everyone`:
+- **Windows (NTFS)** — use an elevated PowerShell session and a trusted parent directory that ordinary users cannot modify. Substitute the actual service identity. Run this for each **new** storage root. The example stops if the target already exists.
 
   ```powershell
-  icacls "C:\ProgramData\gatel\secrets" /reset /t
-  icacls "C:\ProgramData\gatel\secrets" /inheritance:r /grant:r `
-    "NT SERVICE\gatel:(OI)(CI)F" `
-    "*S-1-5-18:(OI)(CI)F" `
-    "*S-1-5-32-544:(OI)(CI)F" `
-    /remove "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0"
+  $root = 'C:\ProgramData\gatel\secrets'
+  $service = 'NT SERVICE\gatel'
+  New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+  icacls $root /inheritance:r /grant:r `
+    "${service}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+  if ($LASTEXITCODE -ne 0) { throw 'Failed to restrict the new directory' }
+  icacls $root
+  if ($LASTEXITCODE -ne 0) { throw 'Failed to inspect the new directory' }
   ```
+
+  Before writing any secrets, confirm that only the service account, SYSTEM and Administrators have access, each with `(OI)(CI)(F)` and no inherited entries. Stop if any other entry or unexpected child exists.
+
+  **Existing installations** — never recursively reset permissions on a populated tree. A reset can expose keys through permissions inherited from the parent. Stop writers, leave the original ACLs intact, and provision a fresh restricted root as above. Recreate directories and files inside it without copying security descriptors or moving files from the old tree. Verify the new tree and both accounts as described below before switching paths. Keep the original protected until securely retired.
 
 - **Unix (`0700` directory + `0600` files + `umask 077`)** — create the directory with mode `0700` owned by the service account and configure `UMask=0077` in the service unit (and `umask 077` in any external key-provisioning job):
 
@@ -73,14 +79,14 @@ Run Gatel under a dedicated, non-interactive service account and lock down the p
 
 After Gatel initializes ACME storage (`accounts-v1/<hash>/`) or nested secret subdirectories, verify that newly created directories inherited the restricted policy:
 
-- **Windows**: Run `icacls "C:\ProgramData\gatel\secrets\accounts-v1"` and verify every nested directory carries `(I)(OI)(CI)(F)` for the service account, `SYSTEM`, and `Administrators`, with **zero** entries for `BUILTIN\Users`, `NT AUTHORITY\Authenticated Users`, or `Everyone`.
+- **Windows**: Run `icacls "C:\ProgramData\gatel\secrets\accounts-v1" /T` and verify every nested directory carries `(I)(OI)(CI)(F)` for the service account, `SYSTEM`, and `Administrators`, with **zero** entries for `BUILTIN\Users`, `NT AUTHORITY\Authenticated Users`, or `Everyone`.
 - **Unix**: Run `stat -c '%a %U:%G %n' /var/lib/gatel/acme/accounts-v1/*` (or `stat -f '%Lp %Su:%Sg %N'` on macOS/BSD) and confirm `700 gatel:gatel`. `Issuer::new` refuses startup if an existing ACME namespace directory has `mode & 0o077 != 0`.
 
 ### 3. Temporary Staging Files and Atomic Rotation
 
 Atomic credential updates never overwrite an active key file in place:
 
-- **ACME renewals and snapshots**: Gatel writes a sibling `.gatel-identity-<pid>-<seq>.tmp` file in the account namespace directory (or a sibling temporary file for `account-v2-<hash>.key` / `registration-intent.key`), flushes it to disk, and renames it over `certificate-<hash>.identity`.
+- **ACME renewals and snapshots**: Gatel stages each update in the same directory as its destination. For example, it flushes `.gatel-identity-<pid>-<seq>.tmp` to disk and renames it over `certificate-<hash>.identity`.
 - **External TLS key and `file:` secret rotation**: Provisioning tools should stage `<name>.tmp` in the **same restricted target directory**, flush, and atomically rename (`mv` / `MoveFileEx`) into place.
 - **Windows DACL pitfall**: Same-volume `MoveFileEx` / `rename` **preserves the `.tmp` file's DACL** inherited from the directory where `.tmp` was created. Restricting only an existing `.key` file (or staging `.tmp` in `%TEMP%` or another directory readable by `BUILTIN\Users` before moving it into place) leaves the rotated key readable by local users! Always lock down the parent directory with `(OI)(CI)` inheritance and stage `.tmp` files inside that restricted directory.
 - **Unix mode requirement**: Gatel opens `.gatel-identity-*.tmp` with mode `0600`. External rotation scripts must create `.tmp` files with mode `0600` (`umask 077` or `install -m 0600`) before `mv`: `rename` replaces the target inode with the `.tmp` inode, so a `0644` `.tmp` file both leaks key bytes during staging and causes Gatel's `check_permissions` (`mode & 0o077 == 0`) to reject the reload.
@@ -96,13 +102,13 @@ Because rotation creates a brand-new file/inode rather than mutating the old one
    - **Windows** (from a session running as an ordinary local user such as `audit-reader`):
      ```powershell
      Get-ChildItem "C:\ProgramData\gatel\secrets" -ErrorAction Stop
-     Get-Content "C:\ProgramData\gatel\secrets\server.key" -ErrorAction Stop
+     [System.IO.File]::OpenRead("C:\ProgramData\gatel\secrets\server.key").Dispose()
      # Both commands must fail with UnauthorizedAccessException (Access is denied).
      ```
    - **Unix**:
      ```sh
      runuser -u nobody -- ls /var/lib/gatel/acme/accounts-v1
-     runuser -u nobody -- cat /etc/gatel/secrets/server.key
+     runuser -u nobody -- cat /etc/gatel/secrets/server.key >/dev/null
      # Both commands must fail with "Permission denied".
      ```
 

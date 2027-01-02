@@ -54,19 +54,14 @@ Gatel 的取消、账户协调、候选证书验证和 generation 发布边界�
 `certon` 的 `FileStorage` 与 Gatel 的 `AtomicCertStore` 在 Unix 上以 `0700` 创建账户目录、以 `0600` 创建临时文件与私钥记录，并在加载私钥时强制校验 `mode & 0o077 == 0`；在 Windows 上 NTFS ACL 无法映射为 POSIX mode，`certon` 与 Gatel 均依赖部署方在父目录配置的继承 DACL。上线前与续期/轮换验收时，须按以下四步验证 ACME 存储目录（含 `certificate-<hash>.identity`、`account-v2-<hash>.key`、`registration-intent.key`、`account.lock` 及 `.gatel-identity-<pid>-<seq>.tmp`）和手动 TLS 私钥 / `file:` Secret 目录：
 
 1. **服务账户与根目录准备**：
-   - **Windows**：以专用服务账户运行 Gatel，在写入任何密钥或启动进程前先重置已有目录树上的旧显式 ACE，再移除根目录继承权限，仅授予服务账户、`SYSTEM` 与 `Administrators` 对象及容器继承完全控制 `(OI)(CI)F`，并显式移除 `BUILTIN\Users`、`Authenticated Users` 与 `Everyone`：
-     ```powershell
-     icacls "C:\ProgramData\gatel\acme" /reset /t
-     icacls "C:\ProgramData\gatel\acme" /inheritance:r /grant:r `
-       "NT SERVICE\gatel:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" `
-       /remove "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0"
-     ```
+   - **Windows 新部署**：在普通用户无法修改的可信父目录下新建空目录，移除继承权限，仅授予服务账户、`SYSTEM` 和 `Administrators` 可向文件和子目录继承的完全控制权限 `(OI)(CI)F`。按 [SECURITY.md](../SECURITY.md#1-service-account-preparation) 中的 PowerShell 示例操作，确认目录为空且权限符合预期后才能写入密钥。
+   - **Windows 已有部署**：禁止递归重置已有目录的 ACL，以免密钥临时继承父目录的宽松权限。停止写入并保留原目录的权限，在新的受限目录内重新创建子目录和文件，不复制原 ACL，也不直接移动旧文件。核验整个目录树和两个账户的访问权限后再切换路径，安全清理前持续保护原目录。
    - **Unix**：使用专用非特权服务账户创建 `0700` 目录，并在 systemd 单元与外部密钥下发任务中设置 `UMask=0077` / `umask 077`：
      ```sh
      install -d -m 0700 -o gatel -g gatel /var/lib/gatel/acme
      ```
 2. **子目录继承验证**：
-   - Gatel 初始化 `accounts-v1/<hash>/` 子目录后，在 Windows 上执行 `icacls "C:\ProgramData\gatel\acme\accounts-v1"` 核对新建子目录均继承 `(I)(OI)(CI)(F)` 且不含 `BUILTIN\Users`、`Authenticated Users`、`Everyone`；在 Unix 上核对子目录权限为 `0700`（若已有目录满足 `mode & 0o077 != 0`，`Issuer::new` 将直接拒绝启动）。
+   - Gatel 初始化 `accounts-v1/<hash>/` 子目录后，在 Windows 上执行 `icacls "C:\ProgramData\gatel\acme\accounts-v1" /T` 核对新建子目录均继承 `(I)(OI)(CI)(F)` 且不含 `BUILTIN\Users`、`Authenticated Users`、`Everyone`；在 Unix 上核对子目录权限为 `0700`（若已有目录满足 `mode & 0o077 != 0`，`Issuer::new` 将直接拒绝启动）。
 3. **临时暂存文件（`.tmp`）与原子替换边界**：
    - ACME 证书落盘与续期先在同目录创建 `.gatel-identity-<pid>-<seq>.tmp`（`account-v2-<hash>.key` 与 `registration-intent.key` 也由 `certon::FileStorage` 在同目录写临时文件），`sync_all` 后原子 `rename` 覆盖目标文件；外部工具轮换手动 TLS 私钥或 `file:` Secret 时同样应写 `.tmp` 后 `mv` / `MoveFileEx`。
    - **Windows 注意事项**：同卷 `MoveFileEx` / `rename` 会**保留 `.tmp` 创建时从其所在暂存目录继承的 DACL**，不会自动改用目标路径旧文件的 ACL。仅收紧单个 `.key` 文件、或在 `%TEMP%` 等含 `BUILTIN\Users` 读取权限的目录生成 `.tmp` 再移动到密钥目录，都会导致轮换后的新私钥暴露给本机其他账户。必须锁紧父目录 `(OI)(CI)` 继承并在同一受限目录内暂存 `.tmp`。
